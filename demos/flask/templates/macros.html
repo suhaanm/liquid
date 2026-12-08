@@ -1,0 +1,35 @@
+{# Status badge: release 1 uses <span class="badge badge-…">, release 2 uses <mark class="pill pill--…">. #}
+{% macro badge(status) -%}
+{%- if v2 -%}
+<mark class="pill pill--{{ status }}" data-status="{{ status }}">{{ status | capitalize }}</mark>
+{%- else -%}
+<span class="badge badge-{{ status }}">{{ status | capitalize }}</span>
+{%- endif -%}
+{%- endmacro %}
+
+{% macro sort_header(col, state, ui) -%}
+{%- set active = state.sort == col.key -%}
+{%- set next_dir = ('asc' if state.dir == 'desc' else 'desc') if active else ('desc' if col.key in ['createdAt', 'amount'] else 'asc') -%}
+<th scope="col" class="{% if col.num %}num {% endif %}{% if active %}is-sorted{% endif %}" aria-sort="{{ ('ascending' if state.dir == 'asc' else 'descending') if active else 'none' }}" data-col="{{ col.key }}">
+  <button type="button" class="th-sort" hx-get="/orders/rows" hx-vals='{"sort": "{{ col.key }}", "dir": "{{ next_dir }}"}' hx-include="#{{ ui.filters_id }}" hx-target="#{{ ui.body_id }}" hx-swap="innerHTML" hx-indicator="#{{ ui.table_id }}">
+    <span>{{ col.label }}</span>
+    <svg class="sort-icon" viewBox="0 0 12 12" aria-hidden="true">{% if active and state.dir == 'asc' %}<path d="M6 3 9.5 8h-7z"/>{% elif active %}<path d="M6 9 2.5 4h7z"/>{% else %}<path d="M6 1.5 9 5H3zM6 10.5 3 7h6z"/>{% endif %}</svg>
+  </button>
+</th>
+{%- endmacro %}
+
+{% macro order_cell(col, o) -%}
+{%- if col.key == 'id' -%}
+<td class="cell-id"><a class="order-link" href="/orders/{{ o.id }}">{{ o.id }}</a></td>
+{%- elif col.key == 'customer' -%}
+<td class="cell-customer">{{ o.customer.name }}</td>
+{%- elif col.key == 'status' -%}
+<td class="cell-status">{{ badge(o.status) }}</td>
+{%- elif col.key == 'channel' -%}
+<td class="cell-channel">{{ o.channel | capitalize }}</td>
+{%- elif col.key == 'createdAt' -%}
+<td class="cell-date"><time datetime="{{ o.createdAt }}">{{ o.createdAt | date }}</time></td>
+{%- elif col.key == 'amount' -%}
+<td class="num cell-amount">{{ o.amount | money }}</td>
+{%- endif -%}
+{%- endmacro %}

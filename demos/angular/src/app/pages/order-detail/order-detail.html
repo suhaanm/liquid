@@ -1,0 +1,95 @@
+<a class="back-link" routerLink="/orders">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5" /><path d="m12 19-7-7 7-7" /></svg>
+  Back to orders
+</a>
+
+@if (order(); as o) {
+  <section class="order-head">
+    <div class="order-head__main">
+      <div class="order-head__title">
+        <h2>{{ o.id }}</h2>
+        <app-status-badge [status]="o.status" />
+      </div>
+      <p class="order-head__meta">
+        Placed {{ o.createdAt | opsDate }} at {{ o.createdAt | opsTime }} UTC · {{ channel() }} channel · {{ units() }} {{ units() === 1 ? 'unit' : 'units' }}
+      </p>
+    </div>
+    <div class="order-head__side">
+      <div class="order-total">
+        <span class="order-total__label">Order total</span>
+        <span class="order-total__value">{{ o.amount | money }}</span>
+      </div>
+      @if (o.status !== 'shipped') {
+        <button type="button" class="ship-button" [disabled]="shipping()" [attr.aria-busy]="shipping()" (click)="markShipped()">
+          @if (shipping()) {
+            <span class="spinner" aria-hidden="true"></span>
+          } @else {
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h11v10H3z" /><path d="M14 10h4l3 3v3h-7" /><circle cx="7" cy="18" r="1.8" /><circle cx="17" cy="18" r="1.8" /></svg>
+          }
+          Mark as shipped
+        </button>
+      }
+    </div>
+    @if (error()) {
+      <p class="order-head__error">{{ error() }}</p>
+    }
+  </section>
+
+  <div class="detail-grid">
+    <section class="card customer-card">
+      <h3 class="card__title">Customer</h3>
+      <div class="customer-id">
+        <span class="customer-id__avatar" aria-hidden="true">{{ customerInitials() }}</span>
+        <div>
+          <p class="customer-id__name">{{ o.customer.name }}</p>
+          <p class="customer-id__company">{{ o.customer.company }}</p>
+        </div>
+      </div>
+      <dl class="facts">
+        <div class="facts__row"><dt>Name</dt><dd>{{ o.customer.name }}</dd></div>
+        <div class="facts__row"><dt>Email</dt><dd><a [href]="'mailto:' + o.customer.email">{{ o.customer.email }}</a></dd></div>
+        <div class="facts__row"><dt>Company</dt><dd>{{ o.customer.company }}</dd></div>
+        <div class="facts__row"><dt>Country</dt><dd>{{ country() }} ({{ o.country }})</dd></div>
+      </dl>
+    </section>
+
+    <section class="card items-card">
+      <h3 class="card__title">Items</h3>
+      <table class="items-table">
+        <thead>
+          <tr>
+            <th>Item</th>
+            <th>SKU</th>
+            <th class="num">Qty</th>
+            <th class="num">Price</th>
+            <th class="num">Line total</th>
+          </tr>
+        </thead>
+        <tbody>
+          @for (it of o.items; track $index) {
+            <tr>
+              <td class="item-name">{{ it.name }}</td>
+              <td class="sku">{{ it.sku }}</td>
+              <td class="num">{{ it.qty }}</td>
+              <td class="num">{{ it.price | money }}</td>
+              <td class="num strong">{{ it.qty * it.price | money }}</td>
+            </tr>
+          }
+        </tbody>
+        <tfoot>
+          <tr>
+            <td colspan="4" class="num">Total</td>
+            <td class="num strong">{{ o.amount | money }}</td>
+          </tr>
+        </tfoot>
+      </table>
+    </section>
+  </div>
+} @else if (notFound()) {
+  <section class="card missing">
+    <h2>Order not found</h2>
+    <p>There is no order with the id “{{ id() }}”.</p>
+  </section>
+} @else {
+  <section class="card loading" aria-busy="true">Loading order…</section>
+}

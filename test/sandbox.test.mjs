@@ -1,0 +1,27 @@
+import { runFunction } from '../src/server/sandbox.js';
+import assert from 'node:assert/strict';
+const store = new Map();
+const host = {
+  fetch: async (url) => { if (!url.startsWith('https://api.test/')) throw new Error(`host not allowed: ${new URL(url).host}`); return { ok: true, status: 200, headers: {}, url, body: JSON.stringify({ rates: { GBP: 0.79 } }) }; },
+  store: { get: async (k) => store.get(k), set: async (k, v) => { store.set(k, v); return true; }, delete: async (k) => store.delete(k), list: async (p) => [...store].filter(([k]) => k.startsWith(p)).map(([key, value]) => ({ key, value })) },
+  app: { get: async (n) => ({ name: n, items: [1, 2] }), call: async () => ({ ok: true }), list: async () => ['orders'] },
+  notify: async (t, b) => ({ id: 'n1', t, b }), email: async (m) => ({ queued: true, subject: m.subject }),
+};
+const t = async (label, args, check) => { const r = await runFunction({ host, user: { id: 'u1' }, ...args }); try { check(r); console.log('PASS', label, `${r.ms}ms`); } catch (e) { console.log('FAIL', label, JSON.stringify(r)); process.exitCode = 1; } };
+await t('basic return', { code: 'return { sum: input.a + input.b, who: ctx.user.id };', input: { a: 2, b: 3 } }, (r) => assert.deepEqual(r.result, { sum: 5, who: 'u1' }));
+await t('fetch + json', { code: 'const r = await ctx.fetch("https://api.test/fx"); const j = await r.json(); return j.rates.GBP;' }, (r) => assert.equal(r.result, 0.79));
+await t('fetch blocked host', { code: 'await ctx.fetch("https://evil.example/x"); return 1;' }, (r) => { assert.equal(r.ok, false); assert.match(r.error, /not allowed/); });
+await t('store roundtrip', { code: 'await ctx.store.set("k", {n: 1}); const v = await ctx.store.get("k"); const missing = await ctx.store.get("nope", 7); return [v.n, missing];' }, (r) => assert.deepEqual(r.result, [1, 7]));
+await t('notify + email + app', { code: 'const a = await ctx.app.get("orders"); await ctx.notify("Hi", "there"); const e = await ctx.email({subject: "S", text: "T"}); return [a.items.length, e.subject];' }, (r) => assert.deepEqual(r.result, [2, 'S']));
+await t('infinite loop is stopped', { code: 'while (true) {}', limits: { cpuMs: 300 } }, (r) => { assert.equal(r.ok, false); assert.match(r.error, /CPU time/); });
+await t('memory bomb is stopped', { code: 'const a = []; while (true) a.push("x".repeat(100000));', limits: { memoryMB: 8, cpuMs: 4000 } }, (r) => { assert.equal(r.ok, false); assert.match(r.error, /memory|CPU/); });
+await t('thrown error surfaces', { code: 'throw new Error("boom")' }, (r) => { assert.equal(r.ok, false); assert.match(r.error, /boom/); });
+await t('syntax error surfaces', { code: 'return (' }, (r) => { assert.equal(r.ok, false); });
+await t('no node globals', { code: 'return [typeof require, typeof process, typeof fetch, typeof setTimeout];' }, (r) => assert.deepEqual(r.result, ['undefined', 'undefined', 'undefined', 'undefined']));
+await t('console logs captured', { code: 'console.log("hello", {a: 1}); return 1;' }, (r) => assert.equal(r.logs[0].text, 'hello {"a":1}'));
+await t('fetch limit', { code: 'for (let i = 0; i < 20; i++) await ctx.fetch("https://api.test/x"); return 1;', limits: { maxFetches: 3 } }, (r) => { assert.equal(r.ok, false); assert.match(r.error, /limit/); });
+await t('wall timeout with slow host', { code: 'await ctx.sleep(2000); await ctx.sleep(2000); return 1;', limits: { timeoutMs: 1500 } }, (r) => { assert.equal(r.ok, false); assert.match(r.error, /timed out/); });
+await t('async waits do not count as cpu', { code: 'for (let i = 0; i < 3; i++) await ctx.sleep(300); return "ok";', limits: { cpuMs: 200, timeoutMs: 4000 } }, (r) => assert.equal(r.result, 'ok'));
+await t('date works', { code: 'return typeof ctx.now() === "string" && new Date().getFullYear() > 2000;' }, (r) => assert.equal(r.result, true));
+const many = await Promise.all(Array.from({ length: 8 }, (_, i) => runFunction({ host, code: `return ${i} * 2;` })));
+assert.deepEqual(many.map((r) => r.result), [0, 2, 4, 6, 8, 10, 12, 14]); console.log('PASS concurrent runs');

@@ -1,0 +1,133 @@
+{
+  "project": "vanilla",
+  "port": 4400,
+  "identity": {
+    "mode": "open",
+    "owners": [
+      "owner"
+    ]
+  },
+  "functions": {
+    "allowHosts": [
+      "localhost:5100",
+      "127.0.0.1:5100"
+    ],
+    "defaultTimezone": "Europe/London"
+  },
+  "projects": {
+    "vanilla": {
+      "source": {
+        "root": "./vanilla"
+      }
+    },
+    "react": {
+      "source": {
+        "root": "./react/src"
+      }
+    },
+    "next": {
+      "source": {
+        "root": "./next/app"
+      }
+    },
+    "vue": {
+      "source": {
+        "root": "./vue/src"
+      }
+    },
+    "svelte": {
+      "source": {
+        "root": "./svelte/src"
+      }
+    },
+    "flask": {
+      "source": {
+        "root": "./flask"
+      }
+    },
+    "lit": {
+      "source": {
+        "root": "./lit/src"
+      }
+    },
+    "angular": {
+      "source": {
+        "root": "./angular/src"
+      }
+    },
+    "csp": {
+      "source": {
+        "root": "./csp"
+      }
+    },
+    "streamlit": {
+      "source": {
+        "root": "./streamlit"
+      }
+    },
+    "promo": {
+      "source": {
+        "root": "./.promo-repo"
+      }
+    },
+    "shadcn-admin": {
+      "source": {
+        "root": "./real-world/shadcn-admin/src"
+      }
+    },
+    "mosaic": {
+      "source": {
+        "root": "./real-world/mosaic/src"
+      }
+    },
+    "material-kit": {
+      "source": {
+        "root": "./real-world/material-kit/src"
+      }
+    },
+    "docs": {
+      "source": {
+        "root": "./real-world/docs"
+      }
+    },
+    "astro-blog": {
+      "source": {
+        "root": "./real-world/astro-blog/src"
+      }
+    },
+    "django-admin": {
+      "source": {
+        "root": "./real-world/django-admin"
+      }
+    },
+    "stress": {
+      "source": {
+        "root": "./real-world/stress"
+      }
+    },
+    "virtual-grid": {
+      "source": {
+        "root": "./real-world/virtual-grid/src"
+      }
+    }
+  },
+  "connectors": {
+    "ops": {
+      "type": "../examples/connectors/json-file.mjs",
+      "options": {
+        "file": "./shared/orders.json"
+      },
+      "description": "Ops Desk data from the demo's JSON file: orders (with customer and items) and exchange rates",
+      "who": "everyone",
+      "tables": {
+        "orders": {
+          "public": true
+        },
+        "fx": {
+          "public": true
+        },
+        "users": false
+      }
+    }
+  }
+}

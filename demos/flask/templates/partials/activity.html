@@ -1,0 +1,11 @@
+{%- for e in events %}
+<li class="activity-item" data-event-id="{{ e.id }}">
+  <span class="activity-item__dot" aria-hidden="true"></span>
+  <div class="activity-item__body">
+    <p class="activity-item__text">{{ e.text }}</p>
+    <time class="activity-item__time" datetime="{{ e.at }}">{{ e.at | ago }}</time>
+  </div>
+</li>
+{%- else %}
+<li class="activity-empty">No activity yet.</li>
+{%- endfor %}

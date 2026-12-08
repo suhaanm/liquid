@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <script src="http://localhost:4400/liquid.js" data-project="stress" async></script>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Stress Lab · DOM torture test</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar" id="top">
+    <div class="topbar-inner">
+      <a class="brand" href="#top" aria-label="Stress Lab home">
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M3 13h4l3-8 4 14 3-6h4v2h-3l-4 8-4-14-2 6H3z"/></svg>
+        <span>Stress Lab</span>
+      </a>
+      <nav class="topnav" aria-label="Sections">
+        <a href="#grid">Live table</a>
+        <a href="#shadow">Shadow DOM</a>
+        <a href="#frame">Iframe form</a>
+        <a href="#rtl">RTL</a>
+        <a href="#longtext">Long text</a>
+      </nav>
+      <div class="topbar-stats" aria-live="off">
+        <span class="stat"><span class="dot" id="live-dot"></span><span id="tick-count">0</span> ticks</span>
+        <span class="stat"><span id="cell-count">0</span> cell writes</span>
+      </div>
+      <button class="btn btn-ghost" id="toggle-live" type="button" aria-pressed="false">Pause updates</button>
+      <button class="btn btn-primary" id="open-dialog" type="button">New alert…</button>
+    </div>
+  </header>
+
+  <main class="page">
+    <section class="hero">
+      <div>
+        <p class="eyebrow">Liquid zoo · stress</p>
+        <h1>DOM torture test</h1>
+        <p class="lede">One page with everything that tends to break DOM tooling: thousands of live-updating cells, nested open shadow roots, a same-origin iframe with a real form, a right-to-left panel, a modal <code>&lt;dialog&gt;</code>, this sticky header, and very long text.</p>
+      </div>
+      <dl class="kpis">
+        <div><dt>Rows</dt><dd id="kpi-rows">5,000</dd></div>
+        <div><dt>Update interval</dt><dd>250 ms</dd></div>
+        <div><dt>DOM nodes</dt><dd id="kpi-nodes">–</dd></div>
+        <div><dt>Shadow depth</dt><dd>3</dd></div>
+      </dl>
+    </section>
+
+    <section class="card" id="grid" aria-labelledby="grid-title">
+      <div class="card-head">
+        <div>
+          <h2 id="grid-title">Live market table</h2>
+          <p class="muted">5,000 rows, all in the DOM (no virtualization). Every 250 ms, 400 random rows get new price, change and volume values.</p>
+        </div>
+        <div class="card-tools">
+          <label class="search">
+            <span class="sr-only">Filter rows</span>
+            <input id="grid-filter" type="search" placeholder="Filter by symbol or name" autocomplete="off" />
+          </label>
+          <span class="pill" id="grid-visible">5,000 shown</span>
+        </div>
+      </div>
+      <div class="table-scroll" tabindex="0" aria-label="Live market table, scrollable">
+        <table class="grid" id="market-table">
+          <thead>
+            <tr>
+              <th scope="col" class="num">#</th>
+              <th scope="col">Symbol</th>
+              <th scope="col">Company</th>
+              <th scope="col">Sector</th>
+              <th scope="col" class="num">Price</th>
+              <th scope="col" class="num">Change</th>
+              <th scope="col" class="num">Change %</th>
+              <th scope="col" class="num">Volume</th>
+              <th scope="col">Updated</th>
+            </tr>
+          </thead>
+          <tbody id="market-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <div class="two-col">
+      <section class="card" id="shadow" aria-labelledby="shadow-title">
+        <div class="card-head">
+          <div>
+            <h2 id="shadow-title">Team board (nested shadow roots)</h2>
+            <p class="muted"><code>&lt;team-board&gt;</code> → <code>&lt;member-card&gt;</code> → <code>&lt;status-badge&gt;</code>, each with an open shadow root and its own styles. Names come in through slots.</p>
+          </div>
+        </div>
+        <team-board>
+          <member-card status="online" member-id="m1"><span slot="name">Amara Okafor</span><span slot="role">Engineering lead</span></member-card>
+          <member-card status="busy" member-id="m2"><span slot="name">Kenji Watanabe</span><span slot="role">Product designer</span></member-card>
+          <member-card status="away" member-id="m3"><span slot="name">Lucía Fernández</span><span slot="role">Data analyst</span></member-card>
+          <member-card status="offline" member-id="m4"><span slot="name">Noah Schmidt</span><span slot="role">Support engineer</span></member-card>
+        </team-board>
+      </section>
+
+      <section class="card" id="frame" aria-labelledby="frame-title">
+        <div class="card-head">
+          <div>
+            <h2 id="frame-title">Support request (same-origin iframe)</h2>
+            <p class="muted">The form lives in <code>/frame.html</code> and POSTs to the server, which renders a confirmation page inside the frame.</p>
+          </div>
+        </div>
+        <iframe class="embedded" src="/frame.html" title="Support request form" name="support-frame"></iframe>
+      </section>
+    </div>
+
+    <section class="card rtl-panel" id="rtl" dir="rtl" lang="ar" aria-labelledby="rtl-title">
+      <div class="card-head">
+        <div>
+          <h2 id="rtl-title">لوحة الطلبات</h2>
+          <p class="muted">هذه لوحة مكتوبة من اليمين إلى اليسار لاختبار أدوات تعديل الصفحات. يجب أن تبقى المحاذاة وترتيب العناصر صحيحين عند إضافة عناصر جديدة أو تغيير الأنماط.</p>
+        </div>
+        <span class="pill">الإصدار 2.4 من <bdi>Liquid Zoo</bdi></span>
+      </div>
+      <div class="rtl-grid">
+        <table class="mini">
+          <caption>الطلبات الأخيرة</caption>
+          <thead>
+            <tr><th scope="col">رقم الطلب</th><th scope="col">العميل</th><th scope="col">الحالة</th><th scope="col" class="num">المبلغ</th><th scope="col">التاريخ</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>#1042</td><td>سارة أحمد</td><td><span class="tag tag-blue">قيد المعالجة</span></td><td class="num">١٢٥٫٠٠ $</td><td>٢٠٢٦/١٢/٠١</td></tr>
+            <tr><td>#1041</td><td>محمد علي</td><td><span class="tag tag-green">تم التسليم</span></td><td class="num">٨٩٫٥٠ $</td><td>٢٠٢٦/١١/٢٨</td></tr>
+            <tr><td>#1040</td><td>ليلى حسن</td><td><span class="tag tag-amber">تم الشحن</span></td><td class="num">٣١٠٫٠٠ $</td><td>٢٠٢٦/١١/٢٧</td></tr>
+            <tr><td>#1039</td><td>عمر خالد</td><td><span class="tag tag-red">ملغى</span></td><td class="num">٤٥٫٠٠ $</td><td>٢٠٢٦/١١/٢٥</td></tr>
+          </tbody>
+        </table>
+        <form class="rtl-form" onsubmit="event.preventDefault(); this.querySelector('output').value = 'تم الحفظ';">
+          <h3>إعدادات الحساب</h3>
+          <label>الاسم<input name="name" value="سارة أحمد" /></label>
+          <label>البريد الإلكتروني<input name="email" type="email" dir="ltr" value="sara@example.test" /></label>
+          <label>اللغة
+            <select name="lang"><option>العربية</option><option>English</option><option>Français</option></select>
+          </label>
+          <label class="check"><input type="checkbox" name="notify" checked /> إرسال إشعارات بالبريد الإلكتروني</label>
+          <div class="row">
+            <button class="btn btn-primary" type="submit">حفظ</button>
+            <button class="btn btn-ghost" type="reset">إلغاء</button>
+            <output aria-live="polite"></output>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <section class="card" id="longtext" aria-labelledby="long-title">
+      <div class="card-head">
+        <div>
+          <h2 id="long-title">Terms of service (very long text)</h2>
+          <p class="muted">A long generated article, an unbroken 2,000-character token, and a wide preformatted log line.</p>
+        </div>
+        <button class="btn btn-ghost" type="button" data-open-dialog>Create alert from here</button>
+      </div>
+      <div class="token-box">
+        <p class="label">Unbroken string (2,000 characters, no spaces)</p>
+        <p class="token" id="long-token"></p>
+      </div>
+      <pre class="log" id="long-log"></pre>
+      <article class="prose" id="long-article"></article>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <p>Stress Lab is a fixture for the Liquid zoo. No network calls, no dependencies.</p>
+    <p><a href="#top">Back to top</a></p>
+  </footer>
+
+  <dialog id="alert-dialog" aria-labelledby="alert-title">
+    <form method="dialog" class="dialog-form" id="alert-form">
+      <header>
+        <h2 id="alert-title">New price alert</h2>
+        <button class="icon-btn" value="cancel" formnovalidate aria-label="Close">×</button>
+      </header>
+      <label>Symbol
+        <select name="symbol" id="alert-symbol"></select>
+      </label>
+      <div class="row">
+        <label>Condition
+          <select name="condition"><option value="above">Price goes above</option><option value="below">Price goes below</option></select>
+        </label>
+        <label>Threshold
+          <input name="threshold" type="number" step="0.01" min="0" required value="100" />
+        </label>
+      </div>
+      <fieldset>
+        <legend>Notify me by</legend>
+        <label class="check"><input type="checkbox" name="email" checked /> Email</label>
+        <label class="check"><input type="checkbox" name="push" /> Push notification</label>
+      </fieldset>
+      <label>Note<textarea name="note" rows="3" placeholder="Optional"></textarea></label>
+      <footer>
+        <button class="btn btn-ghost" value="cancel" formnovalidate>Cancel</button>
+        <button class="btn btn-primary" value="save">Save alert</button>
+      </footer>
+    </form>
+  </dialog>
+  <div class="toast" id="toast" role="status" hidden></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

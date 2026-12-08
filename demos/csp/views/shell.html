@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en" data-demo-version="{{version}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{title}} · Ops Desk</title>
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/app.css">
+  <style nonce="{{nonce}}">
+    /* Theme tokens: inline, allowed only because this tag carries the request nonce. */
+    :root {
+      --brand: #2f5bea;
+      --brand-strong: #2448c4;
+      --brand-tint: #eef2fe;
+      --rail: #0f172a;
+      --rail-text: #94a3b8;
+      --rail-text-strong: #f1f5f9;
+    }
+  </style>
+  <script nonce="{{nonce}}" src="http://localhost:4400/liquid.js" data-project="csp" async></script>
+  <script nonce="{{nonce}}" type="module" src="/assets/js/app.js"></script>
+</head>
+<body>
+  <div class="layout">
+    <aside class="side-nav">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M4 7.5 12 12l8-4.5M12 12v9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+        </span>
+        <span class="brand-name">Ops Desk</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="nav-list">
+          <li><a class="nav-item" data-route="overview" href="/">
+            <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3" width="6" height="6" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="11" y="3" width="6" height="6" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="3" y="11" width="6" height="6" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="11" y="11" width="6" height="6" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+            <span>Overview</span></a></li>
+          <li><a class="nav-item" data-route="orders" href="/orders">
+            <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h2l1.6 8h8.2L16.5 7H6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/><circle cx="8" cy="16" r="1.3" fill="currentColor"/><circle cx="14" cy="16" r="1.3" fill="currentColor"/></svg>
+            <span><!--v1-->Orders<!--/v1--><!--v2-->Sales orders<!--/v2--></span></a></li>
+          <li><a class="nav-item" data-route="settings" href="/settings">
+            <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h12M4 10h12M4 14h12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="7" cy="6" r="1.8" class="knob" stroke="currentColor" stroke-width="1.6"/><circle cx="13" cy="10" r="1.8" class="knob" stroke="currentColor" stroke-width="1.6"/><circle cx="9" cy="14" r="1.8" class="knob" stroke="currentColor" stroke-width="1.6"/></svg>
+            <span>Settings</span></a></li>
+        </ul>
+      </nav>
+      <div class="side-foot">
+        <span class="env-dot" aria-hidden="true"></span> Production · eu-west
+      </div>
+    </aside>
+    <div class="workspace">
+      <header class="header-bar">
+        <h1 class="page-title" id="page-title">{{title}}</h1>
+        <div class="current-user">
+          <span class="avatar" id="user-avatar" aria-hidden="true"></span>
+          <div class="current-user-text">
+            <span class="current-user-name" id="user-name">&nbsp;</span>
+            <span class="current-user-role" id="user-role"></span>
+          </div>
+        </div>
+      </header>
+      <main class="view" id="view" tabindex="-1">
+        <p class="view-loading">Loading…</p>
+      </main>
+    </div>
+  </div>
+</body>
+</html>

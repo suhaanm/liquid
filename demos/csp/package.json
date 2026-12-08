@@ -1,0 +1,13 @@
+{
+  "name": "ops-desk-csp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Ops Desk demo: vanilla JS SPA behind a strict per-request-nonce CSP, with the shared API, on port 5109",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,0 +1,106 @@
+<ng-template #headRow>
+  <tr>
+    @for (col of columns; track col.key) {
+      <th scope="col" [class.num]="col.key === 'amount'" [class.sorted]="sort().key === col.key" [attr.aria-sort]="ariaSort(col.key)" (click)="sortBy(col.key)">
+        <span class="th-inner">{{ col.label }}<svg class="caret" [class.caret--desc]="sort().key === col.key && sort().dir === 'desc'" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 7.5 6 4.5l3 3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg></span>
+      </th>
+    }
+  </tr>
+</ng-template>
+
+<ng-template #bodyRows>
+  @for (o of rows(); track o.id) {
+    <tr class="order-row" tabindex="0" (click)="open(o.id)" (keydown.enter)="open(o.id)">
+      @for (col of columns; track col.key) {
+        @switch (col.key) {
+          @case ('id') {
+            <td class="cell-id">{{ o.id }}</td>
+          }
+          @case ('customer') {
+            <td class="cell-customer">
+              <span class="customer-name">{{ o.customer.name }}</span>
+              <span class="customer-company">{{ o.customer.company }}</span>
+            </td>
+          }
+          @case ('status') {
+            <td><app-status-badge [status]="o.status" /></td>
+          }
+          @case ('channel') {
+            <td class="cell-muted">{{ o.channel | capitalize }}</td>
+          }
+          @case ('createdAt') {
+            <td class="cell-muted cell-date">{{ o.createdAt | opsDate }}</td>
+          }
+          @case ('amount') {
+            <td class="num cell-amount">{{ o.amount | money }}</td>
+          }
+        }
+      }
+    </tr>
+  } @empty {
+    <tr class="empty-row">
+      <td [attr.colspan]="columns.length">{{ loading() ? 'Loading orders…' : 'No orders match these filters.' }}</td>
+    </tr>
+  }
+</ng-template>
+
+@if (v2) {
+  <div class="sales-page">
+    <div class="filter-bar">
+      <div class="filter-bar__search">
+        <svg class="filter-bar__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+        <input class="filter-bar__input" type="search" placeholder="Find an order" aria-label="Find an order" [value]="q()" (input)="onSearch($any($event.target).value)" />
+      </div>
+      <label class="filter-bar__status">
+        <span class="filter-bar__label">Status</span>
+        <select class="filter-bar__select" aria-label="Status" [value]="status()" (change)="onStatus($any($event.target).value)">
+          @for (s of statuses; track s.value) {
+            <option [value]="s.value" [selected]="s.value === status()">{{ s.label }}</option>
+          }
+        </select>
+      </label>
+    </div>
+
+    <section class="sales-panel">
+      <div class="sales-panel__scroll">
+        <table class="sales-grid">
+          <thead><ng-container *ngTemplateOutlet="headRow" /></thead>
+          <tbody><ng-container *ngTemplateOutlet="bodyRows" /></tbody>
+        </table>
+      </div>
+      <footer class="sales-panel__foot">
+        <span class="sales-panel__count">{{ countLabel() }}</span>
+        @if (loading()) {
+          <span class="sales-panel__busy">Refreshing…</span>
+        }
+      </footer>
+    </section>
+  </div>
+} @else {
+  <div class="orders-page">
+    <div class="orders-toolbar">
+      <div class="search-field">
+        <svg class="search-field__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+        <input class="search-input" type="search" placeholder="Search orders" aria-label="Search orders" [value]="q()" (input)="onSearch($any($event.target).value)" />
+      </div>
+      <select class="status-filter" aria-label="Status" [value]="status()" (change)="onStatus($any($event.target).value)">
+        @for (s of statuses; track s.value) {
+          <option [value]="s.value" [selected]="s.value === status()">{{ s.label }}</option>
+        }
+      </select>
+    </div>
+
+    <div class="orders-card">
+      <table class="orders-table">
+        <thead><ng-container *ngTemplateOutlet="headRow" /></thead>
+        <tbody><ng-container *ngTemplateOutlet="bodyRows" /></tbody>
+      </table>
+      <div class="orders-footer">
+        <span class="orders-count">{{ countLabel() }}</span>
+        @if (loading()) {
+          <span class="orders-busy">Updating…</span>
+        }
+      </div>
+    </div>
+  </div>
+}

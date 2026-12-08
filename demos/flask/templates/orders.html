@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% from "macros.html" import sort_header with context %}
+{% block content %}
+{% set status_select %}
+<select name="status" id="status-filter" class="{{ 'state-picker' if v2 else 'status-select' }}" aria-label="Status"
+        hx-get="/orders/rows" hx-trigger="change" hx-include="closest form" hx-target="#{{ ui.body_id }}" hx-swap="innerHTML">
+  <option value=""{% if not state.status %} selected{% endif %}>All</option>
+  {% for s in statuses %}<option value="{{ s }}"{% if state.status == s %} selected{% endif %}>{{ s | capitalize }}</option>{% endfor %}
+</select>
+{% endset %}
+{% set search_input %}
+<input type="search" name="q" id="{{ ui.search_id }}" class="{{ 'find-input' if v2 else 'search-input' }}" placeholder="{{ ui.search_placeholder }}"
+       value="{{ state.q }}" autocomplete="off" aria-label="{{ ui.search_placeholder }}"
+       hx-get="/orders/rows" hx-trigger="input changed delay:250ms, search" hx-include="closest form" hx-target="#{{ ui.body_id }}" hx-swap="innerHTML">
+{% endset %}
+{% set search_icon %}<svg class="field-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>{% endset %}
+
+{% if v2 %}
+<form id="{{ ui.filters_id }}" class="filter-bar" action="/orders" method="get" role="search"
+      hx-get="/orders/rows" hx-trigger="submit" hx-target="#{{ ui.body_id }}" hx-swap="innerHTML" hx-indicator="#{{ ui.table_id }}">
+  <div class="filter-bar__find">{{ search_icon }}{{ search_input }}</div>
+  <div class="filter-bar__status"><span class="filter-bar__label">Status</span>{{ status_select }}</div>
+  <div id="orders-sort-state"><input type="hidden" name="sort" value="{{ state.sort }}"><input type="hidden" name="dir" value="{{ state.dir }}"></div>
+</form>
+<section class="card sales-card">
+  <div class="sales-card__scroll">
+    <table class="grid sales-grid" id="{{ ui.table_id }}">
+      <thead id="{{ ui.head_id }}"><tr>{% for col in columns %}{{ sort_header(col, state, ui) }}{% endfor %}</tr></thead>
+      <tbody id="{{ ui.body_id }}" class="sales-grid__body">
+        {% include "partials/order_rows.html" %}
+      </tbody>
+    </table>
+  </div>
+  <footer class="sales-card__footer"><span id="{{ ui.count_id }}">{{ orders | length }} {{ 'order' if orders | length == 1 else 'orders' }}</span></footer>
+</section>
+{% else %}
+<form id="{{ ui.filters_id }}" class="toolbar" action="/orders" method="get" role="search"
+      hx-get="/orders/rows" hx-trigger="submit" hx-target="#{{ ui.body_id }}" hx-swap="innerHTML" hx-indicator="#{{ ui.table_id }}">
+  <div class="toolbar__search">{{ search_icon }}{{ search_input }}</div>
+  {{ status_select }}
+  <div id="orders-sort-state"><input type="hidden" name="sort" value="{{ state.sort }}"><input type="hidden" name="dir" value="{{ state.dir }}"></div>
+</form>
+<div class="panel table-panel">
+  <table class="data-table orders-table" id="{{ ui.table_id }}">
+    <thead id="{{ ui.head_id }}"><tr>{% for col in columns %}{{ sort_header(col, state, ui) }}{% endfor %}</tr></thead>
+    <tbody id="{{ ui.body_id }}" class="orders-table__body">
+      {% include "partials/order_rows.html" %}
+    </tbody>
+  </table>
+  <div class="table-footer"><span id="{{ ui.count_id }}">{{ orders | length }} {{ 'order' if orders | length == 1 else 'orders' }}</span></div>
+</div>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,60 @@
+<section class="stats">
+  @for (card of cards(); track card.label) {
+    <article class="stat" [class]="'stat--' + card.tone">
+      <p class="stat__label">{{ card.label }}</p>
+      <p class="stat__value">{{ card.value }}</p>
+      <p class="stat__note">{{ card.note }}</p>
+    </article>
+  }
+</section>
+
+<div class="overview-grid">
+  <section class="panel recent">
+    <div class="panel__head">
+      <h2>Recent orders</h2>
+      <a class="panel__link" routerLink="/orders">See all orders</a>
+    </div>
+    <table class="recent-table">
+      <thead>
+        <tr>
+          <th>Order</th>
+          <th>Customer</th>
+          <th>Status</th>
+          <th>Date</th>
+          <th class="num">Amount</th>
+        </tr>
+      </thead>
+      <tbody>
+        @for (o of recent(); track o.id) {
+          <tr (click)="open(o.id)" (keydown.enter)="open(o.id)" tabindex="0">
+            <td class="order-id">{{ o.id }}</td>
+            <td>{{ o.customer.name }}</td>
+            <td><app-status-badge [status]="o.status" /></td>
+            <td class="muted">{{ o.createdAt | opsDate }}</td>
+            <td class="num strong">{{ o.amount | money }}</td>
+          </tr>
+        } @empty {
+          <tr class="placeholder"><td colspan="5">Loading recent orders…</td></tr>
+        }
+      </tbody>
+    </table>
+  </section>
+
+  <section class="panel activity">
+    <div class="panel__head">
+      <h2>Activity</h2>
+      <span class="live"><span class="live__dot" aria-hidden="true"></span>Live</span>
+    </div>
+    <ol class="feed">
+      @for (e of events(); track e.id) {
+        <li class="feed__item">
+          <span class="feed__marker" aria-hidden="true"></span>
+          <div class="feed__body">
+            <p class="feed__text">{{ e.text }}</p>
+            <time class="feed__time" [attr.datetime]="e.at">{{ e.at | opsTime }} UTC</time>
+          </div>
+        </li>
+      }
+    </ol>
+  </section>
+</div>

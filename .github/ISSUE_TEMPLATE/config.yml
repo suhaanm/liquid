@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation
+    url: https://github.com/suhaanm/liquid/tree/main/docs
+    about: Getting started, AI providers, deploying, configuration and troubleshooting.
+  - name: Report a security vulnerability
+    url: https://github.com/suhaanm/liquid/security/advisories/new
+    about: Please report security problems privately, not in a public issue.

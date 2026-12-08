@@ -1,0 +1,75 @@
+:host {
+  display: inline-flex;
+}
+
+/* v1 pill */
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 10px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.status-pill--pending {
+  background: #fff6e0;
+  border-color: #f3dc9f;
+  color: #8a5a00;
+}
+
+.status-pill--paid {
+  background: #e8f1fd;
+  border-color: #bfd6f6;
+  color: #1d4f91;
+}
+
+.status-pill--shipped {
+  background: #e3f4ec;
+  border-color: #b5e0cb;
+  color: #17694a;
+}
+
+.status-pill--refunded {
+  background: #fdecec;
+  border-color: #f4c3c3;
+  color: #9b2c2c;
+}
+
+/* v2 tag */
+.state-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px 2px 6px;
+  border-left: 3px solid currentColor;
+  border-radius: 4px;
+  font-size: 12px;
+  font-style: normal;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.state-tag[data-state='pending'] {
+  background: #fdf3d8;
+  color: #94610a;
+}
+
+.state-tag[data-state='paid'] {
+  background: #e4eefc;
+  color: #2259a3;
+}
+
+.state-tag[data-state='shipped'] {
+  background: #dff3ea;
+  color: #1a7451;
+}
+
+.state-tag[data-state='refunded'] {
+  background: #fbe5e5;
+  color: #a33131;
+}

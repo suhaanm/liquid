@@ -1,0 +1,1384 @@
+{
+  "orders": [
+    {
+      "id": "ORD-1036",
+      "customer": {
+        "name": "Ethan Okafor",
+        "email": "ethan.okafor@harborfreightco.test",
+        "company": "Harbor Freight Co"
+      },
+      "amount": 476,
+      "currency": "USD",
+      "status": "pending",
+      "createdAt": "2026-11-29T08:30:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-310",
+          "name": "Monitor arm",
+          "qty": 2,
+          "price": 119
+        },
+        {
+          "sku": "SKU-310",
+          "name": "Monitor arm",
+          "qty": 2,
+          "price": 119
+        }
+      ],
+      "country": "FR",
+      "channel": "phone"
+    },
+    {
+      "id": "ORD-1002",
+      "customer": {
+        "name": "Chloe Cohen",
+        "email": "chloe.cohen@juniperhealth.test",
+        "company": "Juniper Health"
+      },
+      "amount": 867,
+      "currency": "USD",
+      "status": "pending",
+      "createdAt": "2026-11-28T21:33:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-204",
+          "name": "Ergo chair",
+          "qty": 3,
+          "price": 289
+        }
+      ],
+      "country": "FR",
+      "channel": "web"
+    },
+    {
+      "id": "ORD-1041",
+      "customer": {
+        "name": "Arjun Nguyen",
+        "email": "arjun.nguyen@fablestudio.test",
+        "company": "Fable Studio"
+      },
+      "amount": 804,
+      "currency": "USD",
+      "status": "shipped",
+      "createdAt": "2026-11-28T19:19:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-415",
+          "name": "USB-C dock",
+          "qty": 3,
+          "price": 149
+        },
+        {
+          "sku": "SKU-415",
+          "name": "USB-C dock",
+          "qty": 2,
+          "price": 149
+        },
+        {
+          "sku": "SKU-522",
+          "name": "Standing mat",
+          "qty": 1,
+          "price": 59
+        }
+      ],
+      "country": "NG",
+      "channel": "partner"
+    },
+    {
+      "id": "ORD-1028",
+      "customer": {
+        "name": "Maya Rossi",
+        "email": "maya.rossi@lumenretail.test",
+        "company": "Lumen Retail"
+      },
+      "amount": 1283,
+      "currency": "USD",
+      "status": "pending",
+      "createdAt": "2026-11-27T20:40:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-522",
+          "name": "Standing mat",
+          "qty": 2,
+          "price": 59
+        },
+        {
+          "sku": "SKU-204",
+          "name": "Ergo chair",
+          "qty": 3,
+          "price": 289
+        },
+        {
+          "sku": "SKU-415",
+          "name": "USB-C dock",
+          "qty": 2,
+          "price": 149
+        }
+      ],
+      "country": "FR",
+      "channel": "web"
+    },
+    {
+      "id": "ORD-1018",
+      "customer": {
+        "name": "Liam Tanaka",
+        "email": "liam.tanaka@harborfreightco.test",
+        "company": "Harbor Freight Co"
+      },
+      "amount": 884,
+      "currency": "USD",
+      "status": "paid",
+      "createdAt": "2026-11-27T18:45:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-730",
+          "name": "Noise headset",
+          "qty": 1,
+          "price": 229
+        },
+        {
+          "sku": "SKU-618",
+          "name": "Webcam 4K",
+          "qty": 3,
+          "price": 179
+        },
+        {
+          "sku": "SKU-522",
+          "name": "Standing mat",
+          "qty": 2,
+          "price": 59
+        }
+      ],
+      "country": "NG",
+      "channel": "web"
+    },
+    {
+      "id": "ORD-1014",
+      "customer": {
+        "name": "Zara Haddad",
+        "email": "zara.haddad@orbital.test",
+        "company": "Orbital"
+      },
+      "amount": 1072,
+      "currency": "USD",
+      "status": "shipped",
+      "createdAt": "2026-11-27T13:39:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-618",
+          "name": "Webcam 4K",
+          "qty": 2,
+          "price": 179
+        },
+        {
+          "sku": "SKU-310",
+          "name": "Monitor arm",
+          "qty": 3,
+          "price": 119
+        },
+        {
+          "sku": "SKU-310",
+          "name": "Monitor arm",
+          "qty": 3,
+          "price": 119
+        }
+      ],
+      "country": "FR",
+      "channel": "web"
+    },
+    {
+      "id": "ORD-1048",
+      "customer": {
+        "name": "Chloe Haddad",
+        "email": "chloe.haddad@quarrytools.test",
+        "company": "Quarry Tools"
+      },
+      "amount": 229,
+      "currency": "USD",
+      "status": "paid",
+      "createdAt": "2026-11-26T06:34:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-730",
+          "name": "Noise headset",
+          "qty": 1,
+          "price": 229
+        }
+      ],
+      "country": "JP",
+      "channel": "phone"
+    },
+    {
+      "id": "ORD-1045",
+      "customer": {
+        "name": "Ethan Okafor",
+        "email": "ethan.okafor@harborfreightco.test",
+        "company": "Harbor Freight Co"
+      },
+      "amount": 395,
+      "currency": "USD",
+      "status": "shipped",
+      "createdAt": "2026-11-25T10:50:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-310",
+          "name": "Monitor arm",
+          "qty": 3,
+          "price": 119
+        },
+        {
+          "sku": "SKU-845",
+          "name": "Cable kit",
+          "qty": 2,
+          "price": 19
+        }
+      ],
+      "country": "BR",
+      "channel": "phone"
+    },
+    {
+      "id": "ORD-1035",
+      "customer": {
+        "name": "Zara Nguyen",
+        "email": "zara.nguyen@orbital.test",
+        "company": "Orbital"
+      },
+      "amount": 843,
+      "currency": "USD",
+      "status": "paid",
+      "createdAt": "2026-11-24T18:20:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-845",
+          "name": "Cable kit",
+          "qty": 2,
+          "price": 19
+        },
+        {
+          "sku": "SKU-522",
+          "name": "Standing mat",
+          "qty": 2,
+          "price": 59
+        },
+        {
+          "sku": "SKU-730",
+          "name": "Noise headset",
+          "qty": 3,
+          "price": 229
+        }
+      ],
+      "country": "JP",
+      "channel": "phone"
+    },
+    {
+      "id": "ORD-1019",
+      "customer": {
+        "name": "Omar Müller",
+        "email": "omar.muller@acmefoods.test",
+        "company": "Acme Foods"
+      },
+      "amount": 149,
+      "currency": "USD",
+      "status": "pending",
+      "createdAt": "2026-11-24T16:13:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-415",
+          "name": "USB-C dock",
+          "qty": 1,
+          "price": 149
+        }
+      ],
+      "country": "GB",
+      "channel": "partner"
+    },
+    {
+      "id": "ORD-1004",
+      "customer": {
+        "name": "Ravi Garcia",
+        "email": "ravi.garcia@northwind.test",
+        "company": "Northwind"
+      },
+      "amount": 149,
+      "currency": "USD",
+      "status": "paid",
+      "createdAt": "2026-11-24T14:48:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-415",
+          "name": "USB-C dock",
+          "qty": 1,
+          "price": 149
+        }
+      ],
+      "country": "US",
+      "channel": "web"
+    },
+    {
+      "id": "ORD-1046",
+      "customer": {
+        "name": "Ethan Haddad",
+        "email": "ethan.haddad@kiteco.test",
+        "company": "Kite & Co"
+      },
+      "amount": 876,
+      "currency": "USD",
+      "status": "refunded",
+      "createdAt": "2026-11-23T07:27:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-415",
+          "name": "USB-C dock",
+          "qty": 2,
+          "price": 149
+        },
+        {
+          "sku": "SKU-204",
+          "name": "Ergo chair",
+          "qty": 2,
+          "price": 289
+        }
+      ],
+      "country": "IN",
+      "channel": "phone"
+    },
+    {
+      "id": "ORD-1022",
+      "customer": {
+        "name": "Sofia Garcia",
+        "email": "sofia.garcia@harborfreightco.test",
+        "company": "Harbor Freight Co"
+      },
+      "amount": 179,
+      "currency": "USD",
+      "status": "shipped",
+      "createdAt": "2026-11-23T06:15:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-618",
+          "name": "Webcam 4K",
+          "qty": 1,
+          "price": 179
+        }
+      ],
+      "country": "JP",
+      "channel": "web"
+    },
+    {
+      "id": "ORD-1043",
+      "customer": {
+        "name": "Omar Haddad",
+        "email": "omar.haddad@juniperhealth.test",
+        "company": "Juniper Health"
+      },
+      "amount": 954,
+      "currency": "USD",
+      "status": "paid",
+      "createdAt": "2026-11-22T10:20:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-415",
+          "name": "USB-C dock",
+          "qty": 2,
+          "price": 149
+        },
+        {
+          "sku": "SKU-415",
+          "name": "USB-C dock",
+          "qty": 2,
+          "price": 149
+        },
+        {
+          "sku": "SKU-618",
+          "name": "Webcam 4K",
+          "qty": 2,
+          "price": 179
+        }
+      ],
+      "country": "DE",
+      "channel": "partner"
+    },
+    {
+      "id": "ORD-1023",
+      "customer": {
+        "name": "Kai Okafor",
+        "email": "kai.okafor@acmefoods.test",
+        "company": "Acme Foods"
+      },
+      "amount": 933,
+      "currency": "USD",
+      "status": "paid",
+      "createdAt": "2026-11-22T04:03:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-204",
+          "name": "Ergo chair",
+          "qty": 2,
+          "price": 289
+        },
+        {
+          "sku": "SKU-845",
+          "name": "Cable kit",
+          "qty": 3,
+          "price": 19
+        },
+        {
+          "sku": "SKU-415",
+          "name": "USB-C dock",
+          "qty": 2,
+          "price": 149
+        }
+      ],
+      "country": "JP",
+      "channel": "partner"
+    },
+    {
+      "id": "ORD-1038",
+      "customer": {
+        "name": "Liam Haddad",
+        "email": "liam.haddad@quarrytools.test",
+        "company": "Quarry Tools"
+      },
+      "amount": 179,
+      "currency": "USD",
+      "status": "refunded",
+      "createdAt": "2026-11-22T03:41:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-618",
+          "name": "Webcam 4K",
+          "qty": 1,
+          "price": 179
+        }
+      ],
+      "country": "US",
+      "channel": "partner"
+    },
+    {
+      "id": "ORD-1003",
+      "customer": {
+        "name": "Ravi Tanaka",
+        "email": "ravi.tanaka@bluefinlabs.test",
+        "company": "Bluefin Labs"
+      },
+      "amount": 914,
+      "currency": "USD",
+      "status": "shipped",
+      "createdAt": "2026-11-21T09:35:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-415",
+          "name": "USB-C dock",
+          "qty": 1,
+          "price": 149
+        },
+        {
+          "sku": "SKU-101",
+          "name": "Desk lamp",
+          "qty": 2,
+          "price": 39
+        },
+        {
+          "sku": "SKU-730",
+          "name": "Noise headset",
+          "qty": 3,
+          "price": 229
+        }
+      ],
+      "country": "JP",
+      "channel": "partner"
+    },
+    {
+      "id": "ORD-1016",
+      "customer": {
+        "name": "Sofia Rossi",
+        "email": "sofia.rossi@acmefoods.test",
+        "company": "Acme Foods"
+      },
+      "amount": 194,
+      "currency": "USD",
+      "status": "pending",
+      "createdAt": "2026-11-21T00:26:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-845",
+          "name": "Cable kit",
+          "qty": 3,
+          "price": 19
+        },
+        {
+          "sku": "SKU-845",
+          "name": "Cable kit",
+          "qty": 1,
+          "price": 19
+        },
+        {
+          "sku": "SKU-522",
+          "name": "Standing mat",
+          "qty": 2,
+          "price": 59
+        }
+      ],
+      "country": "NG",
+      "channel": "web"
+    },
+    {
+      "id": "ORD-1007",
+      "customer": {
+        "name": "Arjun Cohen",
+        "email": "arjun.cohen@orbital.test",
+        "company": "Orbital"
+      },
+      "amount": 578,
+      "currency": "USD",
+      "status": "shipped",
+      "createdAt": "2026-11-20T23:25:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-204",
+          "name": "Ergo chair",
+          "qty": 2,
+          "price": 289
+        }
+      ],
+      "country": "DE",
+      "channel": "web"
+    },
+    {
+      "id": "ORD-1024",
+      "customer": {
+        "name": "Liam Kim",
+        "email": "liam.kim@harborfreightco.test",
+        "company": "Harbor Freight Co"
+      },
+      "amount": 395,
+      "currency": "USD",
+      "status": "pending",
+      "createdAt": "2026-11-20T23:20:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-310",
+          "name": "Monitor arm",
+          "qty": 3,
+          "price": 119
+        },
+        {
+          "sku": "SKU-845",
+          "name": "Cable kit",
+          "qty": 2,
+          "price": 19
+        }
+      ],
+      "country": "NG",
+      "channel": "phone"
+    },
+    {
+      "id": "ORD-1029",
+      "customer": {
+        "name": "Maya Patel",
+        "email": "maya.patel@lumenretail.test",
+        "company": "Lumen Retail"
+      },
+      "amount": 458,
+      "currency": "USD",
+      "status": "pending",
+      "createdAt": "2026-11-20T16:07:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-730",
+          "name": "Noise headset",
+          "qty": 2,
+          "price": 229
+        }
+      ],
+      "country": "FR",
+      "channel": "partner"
+    },
+    {
+      "id": "ORD-1012",
+      "customer": {
+        "name": "Arjun Haddad",
+        "email": "arjun.haddad@northwind.test",
+        "company": "Northwind"
+      },
+      "amount": 952,
+      "currency": "USD",
+      "status": "paid",
+      "createdAt": "2026-11-19T18:03:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-618",
+          "name": "Webcam 4K",
+          "qty": 3,
+          "price": 179
+        },
+        {
+          "sku": "SKU-618",
+          "name": "Webcam 4K",
+          "qty": 2,
+          "price": 179
+        },
+        {
+          "sku": "SKU-845",
+          "name": "Cable kit",
+          "qty": 3,
+          "price": 19
+        }
+      ],
+      "country": "FR",
+      "channel": "web"
+    },
+    {
+      "id": "ORD-1037",
+      "customer": {
+        "name": "Priya Nguyen",
+        "email": "priya.nguyen@acmefoods.test",
+        "company": "Acme Foods"
+      },
+      "amount": 556,
+      "currency": "USD",
+      "status": "paid",
+      "createdAt": "2026-11-19T09:36:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-845",
+          "name": "Cable kit",
+          "qty": 1,
+          "price": 19
+        },
+        {
+          "sku": "SKU-618",
+          "name": "Webcam 4K",
+          "qty": 3,
+          "price": 179
+        }
+      ],
+      "country": "NG",
+      "channel": "phone"
+    },
+    {
+      "id": "ORD-1011",
+      "customer": {
+        "name": "Leo Rossi",
+        "email": "leo.rossi@northwind.test",
+        "company": "Northwind"
+      },
+      "amount": 466,
+      "currency": "USD",
+      "status": "shipped",
+      "createdAt": "2026-11-18T07:38:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-415",
+          "name": "USB-C dock",
+          "qty": 3,
+          "price": 149
+        },
+        {
+          "sku": "SKU-845",
+          "name": "Cable kit",
+          "qty": 1,
+          "price": 19
+        }
+      ],
+      "country": "DE",
+      "channel": "web"
+    },
+    {
+      "id": "ORD-1027",
+      "customer": {
+        "name": "Zara Mensah",
+        "email": "zara.mensah@orbital.test",
+        "company": "Orbital"
+      },
+      "amount": 714,
+      "currency": "USD",
+      "status": "paid",
+      "createdAt": "2026-11-18T05:32:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-845",
+          "name": "Cable kit",
+          "qty": 2,
+          "price": 19
+        },
+        {
+          "sku": "SKU-730",
+          "name": "Noise headset",
+          "qty": 1,
+          "price": 229
+        },
+        {
+          "sku": "SKU-415",
+          "name": "USB-C dock",
+          "qty": 3,
+          "price": 149
+        }
+      ],
+      "country": "BR",
+      "channel": "phone"
+    },
+    {
+      "id": "ORD-1009",
+      "customer": {
+        "name": "Chloe Kim",
+        "email": "chloe.kim@orbital.test",
+        "company": "Orbital"
+      },
+      "amount": 177,
+      "currency": "USD",
+      "status": "paid",
+      "createdAt": "2026-11-17T14:13:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-522",
+          "name": "Standing mat",
+          "qty": 3,
+          "price": 59
+        }
+      ],
+      "country": "DE",
+      "channel": "partner"
+    },
+    {
+      "id": "ORD-1010",
+      "customer": {
+        "name": "Liam Mensah",
+        "email": "liam.mensah@quarrytools.test",
+        "company": "Quarry Tools"
+      },
+      "amount": 257,
+      "currency": "USD",
+      "status": "shipped",
+      "createdAt": "2026-11-16T22:58:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-845",
+          "name": "Cable kit",
+          "qty": 1,
+          "price": 19
+        },
+        {
+          "sku": "SKU-310",
+          "name": "Monitor arm",
+          "qty": 2,
+          "price": 119
+        }
+      ],
+      "country": "NG",
+      "channel": "web"
+    },
+    {
+      "id": "ORD-1042",
+      "customer": {
+        "name": "Priya Garcia",
+        "email": "priya.garcia@kiteco.test",
+        "company": "Kite & Co"
+      },
+      "amount": 376,
+      "currency": "USD",
+      "status": "pending",
+      "createdAt": "2026-11-16T12:50:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-310",
+          "name": "Monitor arm",
+          "qty": 1,
+          "price": 119
+        },
+        {
+          "sku": "SKU-845",
+          "name": "Cable kit",
+          "qty": 1,
+          "price": 19
+        },
+        {
+          "sku": "SKU-310",
+          "name": "Monitor arm",
+          "qty": 2,
+          "price": 119
+        }
+      ],
+      "country": "IN",
+      "channel": "web"
+    },
+    {
+      "id": "ORD-1006",
+      "customer": {
+        "name": "Arjun Silva",
+        "email": "arjun.silva@bluefinlabs.test",
+        "company": "Bluefin Labs"
+      },
+      "amount": 216,
+      "currency": "USD",
+      "status": "shipped",
+      "createdAt": "2026-11-15T05:13:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-101",
+          "name": "Desk lamp",
+          "qty": 1,
+          "price": 39
+        },
+        {
+          "sku": "SKU-522",
+          "name": "Standing mat",
+          "qty": 3,
+          "price": 59
+        }
+      ],
+      "country": "BR",
+      "channel": "partner"
+    },
+    {
+      "id": "ORD-1034",
+      "customer": {
+        "name": "Nora Tanaka",
+        "email": "nora.tanaka@acmefoods.test",
+        "company": "Acme Foods"
+      },
+      "amount": 1115,
+      "currency": "USD",
+      "status": "paid",
+      "createdAt": "2026-11-14T04:36:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-204",
+          "name": "Ergo chair",
+          "qty": 2,
+          "price": 289
+        },
+        {
+          "sku": "SKU-618",
+          "name": "Webcam 4K",
+          "qty": 3,
+          "price": 179
+        }
+      ],
+      "country": "BR",
+      "channel": "partner"
+    },
+    {
+      "id": "ORD-1039",
+      "customer": {
+        "name": "Liam Cohen",
+        "email": "liam.cohen@acmefoods.test",
+        "company": "Acme Foods"
+      },
+      "amount": 358,
+      "currency": "USD",
+      "status": "pending",
+      "createdAt": "2026-11-14T03:58:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-618",
+          "name": "Webcam 4K",
+          "qty": 2,
+          "price": 179
+        }
+      ],
+      "country": "IN",
+      "channel": "partner"
+    },
+    {
+      "id": "ORD-1001",
+      "customer": {
+        "name": "Zara Nguyen",
+        "email": "zara.nguyen@juniperhealth.test",
+        "company": "Juniper Health"
+      },
+      "amount": 149,
+      "currency": "USD",
+      "status": "refunded",
+      "createdAt": "2026-11-14T02:52:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-415",
+          "name": "USB-C dock",
+          "qty": 1,
+          "price": 149
+        }
+      ],
+      "country": "NG",
+      "channel": "phone"
+    },
+    {
+      "id": "ORD-1013",
+      "customer": {
+        "name": "Arjun Patel",
+        "email": "arjun.patel@quarrytools.test",
+        "company": "Quarry Tools"
+      },
+      "amount": 297,
+      "currency": "USD",
+      "status": "pending",
+      "createdAt": "2026-11-13T14:04:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-310",
+          "name": "Monitor arm",
+          "qty": 2,
+          "price": 119
+        },
+        {
+          "sku": "SKU-522",
+          "name": "Standing mat",
+          "qty": 1,
+          "price": 59
+        }
+      ],
+      "country": "GB",
+      "channel": "web"
+    },
+    {
+      "id": "ORD-1025",
+      "customer": {
+        "name": "Noah Patel",
+        "email": "noah.patel@lumenretail.test",
+        "company": "Lumen Retail"
+      },
+      "amount": 1273,
+      "currency": "USD",
+      "status": "pending",
+      "createdAt": "2026-11-12T12:16:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-618",
+          "name": "Webcam 4K",
+          "qty": 3,
+          "price": 179
+        },
+        {
+          "sku": "SKU-415",
+          "name": "USB-C dock",
+          "qty": 3,
+          "price": 149
+        },
+        {
+          "sku": "SKU-204",
+          "name": "Ergo chair",
+          "qty": 1,
+          "price": 289
+        }
+      ],
+      "country": "GB",
+      "channel": "web"
+    },
+    {
+      "id": "ORD-1033",
+      "customer": {
+        "name": "Ava Silva",
+        "email": "ava.silva@lumenretail.test",
+        "company": "Lumen Retail"
+      },
+      "amount": 407,
+      "currency": "USD",
+      "status": "pending",
+      "createdAt": "2026-11-11T01:52:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-204",
+          "name": "Ergo chair",
+          "qty": 1,
+          "price": 289
+        },
+        {
+          "sku": "SKU-522",
+          "name": "Standing mat",
+          "qty": 2,
+          "price": 59
+        }
+      ],
+      "country": "BR",
+      "channel": "partner"
+    },
+    {
+      "id": "ORD-1021",
+      "customer": {
+        "name": "Liam Mensah",
+        "email": "liam.mensah@lumenretail.test",
+        "company": "Lumen Retail"
+      },
+      "amount": 229,
+      "currency": "USD",
+      "status": "shipped",
+      "createdAt": "2026-11-10T07:55:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-730",
+          "name": "Noise headset",
+          "qty": 1,
+          "price": 229
+        }
+      ],
+      "country": "DE",
+      "channel": "web"
+    },
+    {
+      "id": "ORD-1030",
+      "customer": {
+        "name": "Kai Kim",
+        "email": "kai.kim@kiteco.test",
+        "company": "Kite & Co"
+      },
+      "amount": 1343,
+      "currency": "USD",
+      "status": "pending",
+      "createdAt": "2026-11-09T20:47:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-310",
+          "name": "Monitor arm",
+          "qty": 3,
+          "price": 119
+        },
+        {
+          "sku": "SKU-204",
+          "name": "Ergo chair",
+          "qty": 3,
+          "price": 289
+        },
+        {
+          "sku": "SKU-310",
+          "name": "Monitor arm",
+          "qty": 1,
+          "price": 119
+        }
+      ],
+      "country": "JP",
+      "channel": "phone"
+    },
+    {
+      "id": "ORD-1015",
+      "customer": {
+        "name": "Maya Okafor",
+        "email": "maya.okafor@bluefinlabs.test",
+        "company": "Bluefin Labs"
+      },
+      "amount": 984,
+      "currency": "USD",
+      "status": "paid",
+      "createdAt": "2026-11-09T16:25:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-415",
+          "name": "USB-C dock",
+          "qty": 3,
+          "price": 149
+        },
+        {
+          "sku": "SKU-618",
+          "name": "Webcam 4K",
+          "qty": 3,
+          "price": 179
+        }
+      ],
+      "country": "JP",
+      "channel": "phone"
+    },
+    {
+      "id": "ORD-1047",
+      "customer": {
+        "name": "Leo Silva",
+        "email": "leo.silva@acmefoods.test",
+        "company": "Acme Foods"
+      },
+      "amount": 114,
+      "currency": "USD",
+      "status": "pending",
+      "createdAt": "2026-11-09T13:09:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-845",
+          "name": "Cable kit",
+          "qty": 3,
+          "price": 19
+        },
+        {
+          "sku": "SKU-845",
+          "name": "Cable kit",
+          "qty": 3,
+          "price": 19
+        }
+      ],
+      "country": "NG",
+      "channel": "partner"
+    },
+    {
+      "id": "ORD-1026",
+      "customer": {
+        "name": "Sofia Kim",
+        "email": "sofia.kim@orbital.test",
+        "company": "Orbital"
+      },
+      "amount": 635,
+      "currency": "USD",
+      "status": "paid",
+      "createdAt": "2026-11-08T14:09:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-730",
+          "name": "Noise headset",
+          "qty": 2,
+          "price": 229
+        },
+        {
+          "sku": "SKU-522",
+          "name": "Standing mat",
+          "qty": 3,
+          "price": 59
+        }
+      ],
+      "country": "US",
+      "channel": "phone"
+    },
+    {
+      "id": "ORD-1020",
+      "customer": {
+        "name": "Ravi Kim",
+        "email": "ravi.kim@orbital.test",
+        "company": "Orbital"
+      },
+      "amount": 117,
+      "currency": "USD",
+      "status": "paid",
+      "createdAt": "2026-11-08T10:35:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-101",
+          "name": "Desk lamp",
+          "qty": 3,
+          "price": 39
+        }
+      ],
+      "country": "JP",
+      "channel": "web"
+    },
+    {
+      "id": "ORD-1044",
+      "customer": {
+        "name": "Nora Müller",
+        "email": "nora.muller@juniperhealth.test",
+        "company": "Juniper Health"
+      },
+      "amount": 867,
+      "currency": "USD",
+      "status": "paid",
+      "createdAt": "2026-11-08T06:11:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-204",
+          "name": "Ergo chair",
+          "qty": 3,
+          "price": 289
+        }
+      ],
+      "country": "GB",
+      "channel": "phone"
+    },
+    {
+      "id": "ORD-1008",
+      "customer": {
+        "name": "Noah Tanaka",
+        "email": "noah.tanaka@quarrytools.test",
+        "company": "Quarry Tools"
+      },
+      "amount": 1503,
+      "currency": "USD",
+      "status": "pending",
+      "createdAt": "2026-11-06T07:31:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-204",
+          "name": "Ergo chair",
+          "qty": 2,
+          "price": 289
+        },
+        {
+          "sku": "SKU-310",
+          "name": "Monitor arm",
+          "qty": 2,
+          "price": 119
+        },
+        {
+          "sku": "SKU-730",
+          "name": "Noise headset",
+          "qty": 3,
+          "price": 229
+        }
+      ],
+      "country": "DE",
+      "channel": "web"
+    },
+    {
+      "id": "ORD-1017",
+      "customer": {
+        "name": "Isla Mensah",
+        "email": "isla.mensah@fablestudio.test",
+        "company": "Fable Studio"
+      },
+      "amount": 255,
+      "currency": "USD",
+      "status": "refunded",
+      "createdAt": "2026-11-05T03:48:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-101",
+          "name": "Desk lamp",
+          "qty": 2,
+          "price": 39
+        },
+        {
+          "sku": "SKU-522",
+          "name": "Standing mat",
+          "qty": 3,
+          "price": 59
+        }
+      ],
+      "country": "NG",
+      "channel": "web"
+    },
+    {
+      "id": "ORD-1005",
+      "customer": {
+        "name": "Ava Silva",
+        "email": "ava.silva@kiteco.test",
+        "company": "Kite & Co"
+      },
+      "amount": 596,
+      "currency": "USD",
+      "status": "refunded",
+      "createdAt": "2026-11-04T23:06:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-845",
+          "name": "Cable kit",
+          "qty": 1,
+          "price": 19
+        },
+        {
+          "sku": "SKU-730",
+          "name": "Noise headset",
+          "qty": 2,
+          "price": 229
+        },
+        {
+          "sku": "SKU-310",
+          "name": "Monitor arm",
+          "qty": 1,
+          "price": 119
+        }
+      ],
+      "country": "NG",
+      "channel": "phone"
+    },
+    {
+      "id": "ORD-1032",
+      "customer": {
+        "name": "Ravi Kim",
+        "email": "ravi.kim@juniperhealth.test",
+        "company": "Juniper Health"
+      },
+      "amount": 117,
+      "currency": "USD",
+      "status": "shipped",
+      "createdAt": "2026-11-04T21:43:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-101",
+          "name": "Desk lamp",
+          "qty": 3,
+          "price": 39
+        }
+      ],
+      "country": "DE",
+      "channel": "web"
+    },
+    {
+      "id": "ORD-1031",
+      "customer": {
+        "name": "Noah Patel",
+        "email": "noah.patel@harborfreightco.test",
+        "company": "Harbor Freight Co"
+      },
+      "amount": 894,
+      "currency": "USD",
+      "status": "pending",
+      "createdAt": "2026-11-04T10:29:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-415",
+          "name": "USB-C dock",
+          "qty": 3,
+          "price": 149
+        },
+        {
+          "sku": "SKU-415",
+          "name": "USB-C dock",
+          "qty": 3,
+          "price": 149
+        }
+      ],
+      "country": "BR",
+      "channel": "web"
+    },
+    {
+      "id": "ORD-1040",
+      "customer": {
+        "name": "Nora Mensah",
+        "email": "nora.mensah@kiteco.test",
+        "company": "Kite & Co"
+      },
+      "amount": 473,
+      "currency": "USD",
+      "status": "shipped",
+      "createdAt": "2026-11-04T10:15:00.000Z",
+      "items": [
+        {
+          "sku": "SKU-522",
+          "name": "Standing mat",
+          "qty": 2,
+          "price": 59
+        },
+        {
+          "sku": "SKU-845",
+          "name": "Cable kit",
+          "qty": 3,
+          "price": 19
+        },
+        {
+          "sku": "SKU-415",
+          "name": "USB-C dock",
+          "qty": 2,
+          "price": 149
+        }
+      ],
+      "country": "GB",
+      "channel": "partner"
+    }
+  ],
+  "users": [
+    {
+      "id": "u_1",
+      "name": "Sam Rivera",
+      "email": "sam@opsdesk.test",
+      "role": "ops"
+    },
+    {
+      "id": "u_2",
+      "name": "Jo Park",
+      "email": "jo@opsdesk.test",
+      "role": "ops"
+    }
+  ],
+  "fx": {
+    "base": "USD",
+    "rates": {
+      "GBP": 0.79,
+      "EUR": 0.92,
+      "INR": 83.2,
+      "JPY": 151.4
+    },
+    "at": "2026-12-01T00:00:00Z"
+  }
+}

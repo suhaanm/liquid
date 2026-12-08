@@ -1,0 +1,39 @@
+name: Bug report
+description: Something in Liquid doesn't work as it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for reporting. Please remove tokens, keys and personal data from anything you paste. Security problems go through [private reporting](https://github.com/suhaanm/liquid/security/advisories/new) instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did (including what you asked Liquid for), what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. liquid init in a Vite + React app
+        2. liquid dev, open the app, press Alt+L
+        3. Ask "…"
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `liquid doctor`
+      render: text
+  - type: input
+    id: stack
+    attributes:
+      label: Your stack
+      placeholder: "e.g. Next.js 16, Chrome 141, macOS, Liquid 0.1.0, OpenAI gpt-5"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Errors from the browser console or the Liquid server
+      render: text

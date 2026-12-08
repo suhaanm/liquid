@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en" data-demo-version="{{version}}">
+<head>
+<!--#include head-->
+  <title>Settings · Ops Desk</title>
+</head>
+<body class="app">
+<!--#include sidebar-->
+    <div class="app__main">
+      <header class="topbar">
+        <h1 class="topbar__title">Settings</h1>
+<!--#include topbar-user-->
+      </header>
+      <main class="page">
+        <section class="card settings-card">
+          <header class="card__header">
+            <div>
+              <h2 class="card__title">Profile &amp; preferences</h2>
+              <p class="card__subtitle">How you appear to your team and when we contact you.</p>
+            </div>
+          </header>
+          <form class="settings-form" novalidate>
+            <div class="settings-form__field">
+              <label class="settings-form__label" for="display-name">Display name</label>
+              <input class="settings-form__input" id="display-name" name="displayName" type="text" autocomplete="name">
+            </div>
+            <div class="settings-form__field settings-form__field--checkbox">
+              <input class="settings-form__checkbox" id="email-notifications" name="emailNotifications" type="checkbox" checked>
+              <div>
+                <label class="settings-form__label" for="email-notifications">Email notifications</label>
+                <p class="settings-form__hint">Get an email when an order needs attention.</p>
+              </div>
+            </div>
+            <div class="settings-form__field">
+              <label class="settings-form__label" for="timezone">Timezone</label>
+              <select class="settings-form__input settings-form__input--select" id="timezone" name="timezone">
+                <option value="UTC">UTC</option>
+                <option value="Europe/London" selected>Europe/London</option>
+                <option value="Europe/Berlin">Europe/Berlin</option>
+                <option value="America/New_York">America/New_York</option>
+                <option value="America/Los_Angeles">America/Los_Angeles</option>
+                <option value="Asia/Kolkata">Asia/Kolkata</option>
+                <option value="Asia/Tokyo">Asia/Tokyo</option>
+              </select>
+            </div>
+            <div class="settings-form__actions">
+              <button class="button button--primary" type="submit">Save</button>
+              <span class="settings-form__status" role="status"></span>
+            </div>
+          </form>
+        </section>
+      </main>
+    </div>
+  <script type="module" src="/assets/js/settings.js"></script>
+</body>
+</html>

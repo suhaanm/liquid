@@ -1,0 +1,56 @@
+/* Global tokens and base styles. Component styles are scoped (emulated encapsulation). */
+:root {
+  --od-bg: #f6f4ef;
+  --od-surface: #ffffff;
+  --od-border: #e6e1d6;
+  --od-border-strong: #d6d0c3;
+  --od-text: #1d2420;
+  --od-muted: #6b716b;
+  --od-faint: #9aa09a;
+  --od-primary: #0d7c66;
+  --od-primary-strong: #0a6553;
+  --od-primary-soft: #e3f2ee;
+  --od-radius: 10px;
+  --od-shadow: 0 1px 2px rgba(29, 36, 32, 0.05), 0 1px 1px rgba(29, 36, 32, 0.03);
+  --od-font: 'Avenir Next', 'Segoe UI', 'Helvetica Neue', system-ui, -apple-system, Roboto, Arial, sans-serif;
+  --od-mono: 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background: var(--od-bg);
+  color: var(--od-text);
+  font-family: var(--od-font);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+
+a {
+  color: inherit;
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}

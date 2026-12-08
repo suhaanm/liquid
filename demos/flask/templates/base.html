@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en" data-demo-version="{{ demo_version }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} · Ops Desk</title>
+  <script src="http://localhost:4400/liquid.js" data-project="flask" async></script>
+  <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" type="image/svg+xml">
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+  <script src="{{ url_for('static', filename='htmx.min.js') }}" defer></script>
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</head>
+<body class="page-{{ nav or 'misc' }}">
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="/">
+        <span class="brand__mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7.5 12 3l9 4.5-9 4.5z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></svg>
+        </span>
+        <span class="brand__name">Ops Desk</span>
+      </a>
+      <nav class="sidebar__nav" aria-label="Main">
+        <a href="/" class="nav-link{% if nav == 'overview' %} is-active{% endif %}"{% if nav == 'overview' %} aria-current="page"{% endif %}>
+          <svg class="nav-link__icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+          <span class="nav-link__label">Overview</span>
+        </a>
+        <a href="/orders" class="nav-link{% if nav == 'orders' %} is-active{% endif %}"{% if nav == 'orders' %} aria-current="page"{% endif %}>
+          <svg class="nav-link__icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12l1 4H5z"/><path d="M5 7h14v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1z"/><path d="M9 11h6"/></svg>
+          <span class="nav-link__label">{{ ui.orders_label }}</span>
+        </a>
+        <a href="/settings" class="nav-link{% if nav == 'settings' %} is-active{% endif %}"{% if nav == 'settings' %} aria-current="page"{% endif %}>
+          <svg class="nav-link__icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+          <span class="nav-link__label">Settings</span>
+        </a>
+      </nav>
+      <div class="sidebar__footer">Release {{ demo_version }}.0 · Flask</div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <h1 class="topbar__title">{{ title }}</h1>
+        <div class="topbar__user" title="{{ current_user.email }}">
+          <span class="avatar" aria-hidden="true">{{ current_user.name | initials }}</span>
+          <span class="topbar__user-name">{{ current_user.name }}</span>
+        </div>
+      </header>
+      <main class="content" id="content">
+        {% block content %}{% endblock %}
+      </main>
+    </div>
+  </div>
+</body>
+</html>

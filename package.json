@@ -1,0 +1,111 @@
+{
+  "name": "useliquid",
+  "version": "0.1.0",
+  "description": "Let each person reshape your web app by asking. A script tag adds an AI command bar; changes apply live, are tested in the browser, and stay personal until the owner ships them.",
+  "keywords": [
+    "ai",
+    "agent",
+    "personalization",
+    "malleable-software",
+    "liquid-software",
+    "userscripts",
+    "widget",
+    "llm",
+    "claude",
+    "openai",
+    "end-user-programming"
+  ],
+  "homepage": "https://suhaanm.github.io/liquid/",
+  "bugs": {
+    "url": "https://github.com/suhaanm/liquid/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/suhaanm/liquid.git"
+  },
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "liquid": "src/cli/index.js",
+    "useliquid": "src/cli/index.js"
+  },
+  "main": "./src/server/index.js",
+  "exports": {
+    ".": "./src/server/index.js",
+    "./server": "./src/server/index.js",
+    "./client": "./dist/liquid.mjs",
+    "./browser": "./dist/liquid.js",
+    "./react": "./src/adapters/react.js",
+    "./vue": "./src/adapters/vue.js",
+    "./svelte": "./src/adapters/svelte.js",
+    "./next": "./src/adapters/next.js",
+    "./node": "./src/adapters/node.js",
+    "./package.json": "./package.json",
+    "./connectors": "./src/server/data/helpers.js"
+  },
+  "files": [
+    "src",
+    "dist/*.js",
+    "dist/*.mjs",
+    "dist/*.map",
+    "dist/fonts",
+    "dashboard",
+    "python",
+    "examples",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "dev": "node src/cli/index.js dev",
+    "test": "node test/run-all.mjs",
+    "test:unit": "node test/unit.test.mjs && node test/sandbox.test.mjs",
+    "test:package": "node test/package.test.mjs",
+    "prepack": "node scripts/build.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.337",
+    "@anthropic-ai/sdk": "^1.18.0",
+    "acorn": "^8.19.0",
+    "acorn-walk": "^8.3.5",
+    "croner": "^11.1.0",
+    "linkedom": "^0.18.15",
+    "mysql2": "^3.26.1",
+    "node-sql-parser": "^5.4.0",
+    "pg": "^8.23.1",
+    "quickjs-emscripten": "^0.32.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "geist": "^1.9.2",
+    "lucide": "^1.88.0",
+    "mysql-memory-server": "^1.18.0",
+    "playwright": "^1.65.2"
+  },
+  "peerDependencies": {
+    "next": ">=14",
+    "react": ">=18",
+    "vue": ">=3",
+    "playwright": ">=1.40"
+  },
+  "peerDependenciesMeta": {
+    "next": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    },
+    "vue": {
+      "optional": true
+    },
+    "playwright": {
+      "optional": true
+    }
+  },
+  "allowScripts": {
+    "esbuild": true
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "liquid-zoo-virtual-grid",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Liquid zoo: Vite + React + TanStack Table + TanStack Virtual, 10,000 virtualized rows with sortable headers.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "start": "vite",
+    "build": "vite build",
+    "preview": "vite preview --port 5209 --strictPort"
+  },
+  "dependencies": {
+    "@tanstack/react-table": "^8.21.3",
+    "@tanstack/react-virtual": "^3.14.32",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^6.3.1",
+    "vite": "^8.4.1"
+  }
+}

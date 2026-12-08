@@ -1,0 +1,356 @@
+// Runs: one agent session that produces (or repairs) a change. Streams events to the browser,
+// waits for the browser's test results and the person's answers, and records cost.
+import { uid, now, j, pj } from './db.js';
+import { isTransient, resolveAi } from './agent/providers.js';
+import { makeTools, codeTools } from './agent/tools.js';
+import { systemPrompt, userMessage, formatReport } from './agent/prompt.js';
+import { validateChange } from './validate.js';
+import { pageDom } from './agent/pagedom.js';
+import { matchRoute } from '../shared/routes.js';
+
+const TERMINAL = new Set(['ready', 'kept', 'discarded', 'cannot', 'answered', 'error', 'cancelled', 'expired', 'repaired', 'failed']);
+
+export function createRuns({ db, changes, functions, provider = null, providerFor = null, cfgFor, pushUser, hasStream, data = null, personOf = null, log = console }) {
+  const providerOf = (project) => (providerFor ? providerFor(project) : provider);
+  const live = new Map();          // runId -> run
+  const queue = [];                // runs waiting for a slot
+  let active = 0;
+
+  function persist(run) {
+    db.run('UPDATE runs SET status = ?, events = ?, error = ?, cost_usd = ?, turns = ?, input_tokens = ?, output_tokens = ?, change_id = ?, finished_at = ? WHERE id = ?',
+      run.status, j(run.events.slice(-200)), run.error || null, run.costUsd || 0, run.turns || 0, run.inputTokens || 0, run.outputTokens || 0, run.changeId || null, TERMINAL.has(run.status) ? now() : null, run.id);
+  }
+
+  function emit(run, type, data = {}) {
+    const ev = { id: run.events.length + 1, type, data, at: now() };
+    run.events.push(ev);
+    for (const s of run.subscribers) s.send(type, data, ev.id);
+    if (['proposal', 'question', 'cannot', 'done', 'error', 'cancelled', 'status'].includes(type)) persist(run);
+  }
+
+  function setStatus(run, status, label) { run.status = status; emit(run, 'status', { status, label }); }
+
+  function create({ project, user, prompt, changeId = null, context = {}, kind = 'generate', repair = null }) {
+    const id = uid('run_');
+    const run = {
+      id, project, userId: user.id, user, prompt, changeId, refineOf: changeId, context, kind, repair, status: 'queued', events: [], subscribers: new Set(),
+      waiters: { verify: new Map(), reply: null }, attempts: 0, proposal: null, outcome: null, abort: new AbortController(), startedAt: now(), costUsd: 0, turns: 0, lastReport: null,
+    };
+    const ai = resolveAi(cfgFor(project).ai);
+    db.run('INSERT INTO runs (id, project, user_id, kind, change_id, prompt, status, events, started_at, model, provider) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', id, project, user.id, kind, changeId, prompt || '', 'queued', '[]', run.startedAt, ai.model || null, ai.provider);
+    live.set(id, run);
+    queue.push(run);
+    pump();
+    return run;
+  }
+
+  function pump() {
+    while (queue.length) {
+      const run = queue[0];
+      const cfg = cfgFor(run.project);
+      if (active >= (cfg.ai.maxConcurrent || 3)) { for (const r of queue) if (r.status === 'queued') emit(r, 'status', { status: 'queued', label: 'Waiting for a free slot' }); return; }
+      queue.shift();
+      if (run.status === 'cancelled') continue;
+      active++;
+      execute(run).catch((e) => { log.error('[liquid] run crashed', e); finish(run, 'error', { message: e.message }); }).finally(() => { active--; pump(); setTimeout(() => { if (TERMINAL.has(run.status)) live.delete(run.id); }, 15 * 60000).unref(); });
+    }
+  }
+
+  function finish(run, status, data = {}) {
+    if (run.finalized) return;
+    run.finalized = true;
+    run.status = status;
+    if (status === 'error') {
+      // The full error is kept for the owner (dashboard, and owners' own widget); everyone else gets a plain
+      // message, because provider errors can mention the operator's account.
+      run.error = data.detail || data.message;
+      emit(run, 'error', { message: run.user && run.user.owner && data.detail ? data.detail : data.message });
+    }
+    else if (status === 'cancelled') emit(run, 'cancelled', {});
+    persist(run);
+    if (['error', 'cancelled', 'cannot', 'answered', 'expired', 'failed', 'repaired', 'kept', 'discarded'].includes(status)) {
+      for (const s of run.subscribers) { s.send('end', {}); s.close(); }
+      run.subscribers.clear();
+    }
+  }
+
+  function changeForClient(run, id, version, change) {
+    const c = changes.get(id);
+    return { id, title: change.title, summary: change.summary, scope: c ? c.scope : 'user', version: { version, css: change.css, js: change.js, routes: change.routes, anchors: change.anchors, checks: change.checks, server: change.server } };
+  }
+
+  async function execute(run) {
+    const cfg = cfgFor(run.project);
+    setStatus(run, 'running', run.kind === 'repair' ? 'Repairing your change' : 'Thinking');
+    emit(run, 'step', { key: 'ctx', label: run.kind === 'repair' ? 'Looking at what changed in the app' : 'Reading this page', state: 'done' });
+    emit(run, 'step', { key: 'think', label: 'Working out the change', state: 'now' });
+
+    const existing = changes.listForUserSummary(run.project, run.userId).filter((c) => c.id !== run.refineOf);
+    let refining = null;
+    if (run.refineOf) {
+      const c = changes.get(run.refineOf);
+      if (c && (c.user_id === run.userId || run.user.owner)) {
+        const v = changes.versionOf(c.id, c.current_version || changes.latestVersionNumber(c.id));
+        const history = db.all("SELECT prompt FROM runs WHERE change_id = ? AND kind = 'generate' AND prompt != '' ORDER BY started_at", c.id).map((r) => r.prompt).filter((p) => p !== run.prompt);
+        if (v) refining = { id: c.id, title: c.title, version: v.version, routes: v.routes, css: v.css, js: v.js, anchors: v.anchors, checks: v.checks, server: v.server, history: [c.intent, ...history].filter(Boolean).slice(-6) };
+      } else run.refineOf = null;
+    }
+
+    const serverFunctions = !!(cfg.functions && cfg.functions.enabled !== false);
+    const deps = {
+      existing,
+      serverFunctions,
+      getChangeCode: (idOrTitle) => {
+        const row = db.get("SELECT * FROM changes WHERE project = ? AND user_id = ? AND (id = ? OR title = ?) AND status != 'draft'", run.project, run.userId, idOrTitle, idOrTitle);
+        if (!row) return null;
+        const v = changes.versionOf(row.id, row.current_version);
+        return { id: row.id, title: row.title, summary: row.summary, ...(v || {}) };
+      },
+      testFn: async ({ name, code, input }) => {
+        const r = await functions.invoke({ project: run.project, userId: run.userId, changeId: run.changeId || null, name, code, input, dryRun: true, trigger: 'test' });
+        return { ok: r.ok, result: r.result, error: r.error, logs: (r.logs || []).map((l) => `${l.level}: ${l.text}`), simulatedSideEffects: r.simulated, ms: r.ms };
+      },
+      submit: (input) => submit(run, input, cfg),
+      ask: (question, options) => ask(run, question, options, cfg),
+      cannot: (reason, request) => { run.outcome = { type: 'cannot', reason, request }; emit(run, 'cannot', { reason, request }); return 'Recorded and shown to the person. Stop now; no more tool calls.'; },
+    };
+    // Data connectors this person may use (owners see more); the agent explores them as this person.
+    if (data) {
+      const ownerRow = db.get('SELECT owner FROM users WHERE project = ? AND id = ?', run.project, run.userId);
+      const req = { user: personOf(run.project, run.userId), owner: !!(ownerRow && ownerRow.owner), changeId: run.changeId || null, dryRun: true, source: 'agent' };
+      try {
+        const avail = await data.available(run.project, req);
+        deps.data = { connectors: avail.connectors.filter((c) => !c.error), all: avail.connectors, run: (name, op) => data.run(run.project, req, name, op) };
+      } catch (e) { log.warn('[liquid] data connectors unavailable:', e.message); }
+    }
+    const tools = makeTools(run, deps);
+    const root = cfg.source && cfg.source.root;
+    if (root) tools.splice(tools.length - 3, 0, ...codeTools(root));
+
+    const system = systemPrompt({ allowHosts: (cfg.functions && cfg.functions.allowHosts) || [], serverCapabilities: cfg.capabilities || [], hasSource: !!root, serverFunctions, data: deps.data ? deps.data.all : [] });
+    const prompt = userMessage({ prompt: run.prompt, context: run.context, user: { name: run.user.name, timezone: run.user.timezone }, existing, refining, repair: run.repair });
+
+    let result; let steps = 0;
+    const ai = resolveAi(cfg.ai);
+    const provider = providerOf(run.project);
+    for (let attempt = 0; ; attempt++) {
+      result = await provider.run({
+        system, prompt, tools, model: ai.model, effort: cfg.ai.effort, maxTurns: cfg.ai.maxTurns, signal: run.abort.signal,
+        onStep: (s) => { steps++; emit(run, 'step', { key: `t${run.events.length}`, label: s.label, detail: s.detail, state: 'now' }); },
+        onDebug: (d) => { if (process.env.LIQUID_DEBUG) log.error('[agent]', d); },
+      });
+      run.costUsd += result.costUsd || 0; run.turns += result.turns || 0;
+      if (result.usage) { run.inputTokens = (run.inputTokens || 0) + (result.usage.input || 0); run.outputTokens = (run.outputTokens || 0) + (result.usage.output || 0); }
+      // Retry a busy or still-starting AI service, but only before any work happened (nothing to repeat).
+      const retryable = result.error && (result.transient ?? isTransient(result.error)) && !steps && !run.proposal && !run.outcome && run.status !== 'cancelled';
+      if (!retryable || attempt >= 2) break;
+      log.warn(`[liquid] AI service error, retrying (${attempt + 1}/2): ${String(result.error).slice(0, 160)}`);
+      emit(run, 'step', { key: `retry${attempt}`, label: 'The AI service is busy, trying again', state: 'now' });
+      await new Promise((r) => setTimeout(r, (attempt + 1) * 4000).unref?.());
+      if (run.status === 'cancelled') return;
+    }
+    if (run.status === 'cancelled') return;
+    if (result.error === 'cancelled') return finish(run, 'cancelled');
+
+    if (run.kind === 'repair') return finishRepair(run, result);
+
+    if (run.outcome && run.outcome.type === 'cannot') return finish(run, 'cannot');
+    if (run.outcome && run.outcome.type === 'expired') return finish(run, 'expired');
+    if (run.proposal) {
+      const { id, version, change } = run.proposal;
+      run.status = 'ready';
+      emit(run, 'done', { status: 'ready', change: changeForClient(run, id, version, change), summary: change.summary || cleanSummary(result.finalText), report: run.lastReport, verified: run.lastReport ? run.lastReport.ok : false, note: result.error ? `The agent stopped early (${result.error}); this is its last attempt.` : (run.lastReport && !run.lastReport.ok ? 'It did not pass every check. Look at the page before keeping it.' : undefined) });
+      return;
+    }
+    // A plain reply (e.g. "you already have this", or an explanation) is an answer, not a failure.
+    if (!result.error && result.finalText && String(result.finalText).trim()) {
+      emit(run, 'answer', { text: String(result.finalText).trim().slice(0, 2000) });
+      return finish(run, 'answered');
+    }
+    if (result.error) return finish(run, 'error', { message: personError(result.error), detail: String(result.error).slice(0, 600) });
+    finish(run, 'error', { message: 'The agent finished without proposing a change. Try rephrasing the request.' });
+  }
+
+  function personError(raw) {
+    const s = String(raw);
+    if (/ran out of turns/i.test(s)) return 'This took more steps than allowed. Try a smaller or more specific request.';
+    if (isTransient(s)) return 'Liquid’s AI service is busy right now. Try again in a minute.';
+    return 'Liquid’s AI service ran into a problem. Try again, and tell the app’s owner if it keeps happening.';
+  }
+
+  function cleanSummary(text) {
+    if (!text) return '';
+    const t = String(text).replace(/\s+/g, ' ').trim();
+    return t.length > 280 ? t.slice(0, 277) + '…' : t;
+  }
+
+  async function submit(run, input, cfg) {
+    if (run.status === 'cancelled') return 'The person cancelled. Stop.';
+    if (run.attempts >= 5) return 'You have used all 5 attempts. Stop now and summarise what still fails in one sentence.';
+    const { change, errors, warnings } = validateChange(input, { allowServer: !!(cfg.functions && cfg.functions.enabled !== false) });
+    if (errors.length) return `Rejected before testing (nothing was shown to the person):\n- ${errors.join('\n- ')}\nFix these and submit again.`;
+    if (!matchRoute(change.routes, { pathname: new URL(run.context.url || 'http://x/').pathname, hash: new URL(run.context.url || 'http://x/').hash }) && run.kind !== 'repair') {
+      return `Rejected: routes ${JSON.stringify(change.routes)} do not include the current page (${new URL(run.context.url || 'http://x/').pathname}), so it cannot be previewed or tested. Include the current page.`;
+    }
+    run.attempts++;
+    const reason = run.kind === 'repair' ? 'repaired after an app update' : run.refineOf ? 'refined' : 'created';
+    const saved = changes.saveProposal({ project: run.project, userId: run.repair ? run.repair.ownerId : run.userId, changeId: run.changeId || run.refineOf, change, reason, runId: run.id, intent: run.prompt });
+    run.changeId = saved.id;
+    run.proposal = { id: saved.id, version: saved.version, change };
+    const proposalId = uid('prp_');
+    const client = changeForClient(run, saved.id, saved.version, change);
+
+    let report;
+    if (run.kind === 'repair') report = await verifyRepair(run, client, proposalId, cfg);
+    else {
+      emit(run, 'proposal', { proposalId, attempt: run.attempts, change: client });
+      report = await waitVerify(run, proposalId, cfg.ai.verifyTimeoutMs);
+    }
+    if (run.status === 'cancelled') return 'The person cancelled. Stop.';
+    if (!report) {
+      run.lastReport = null;
+      return 'The person\'s browser did not report a test result in time (they may have closed or navigated away). The change is saved as a preview they can keep or undo. Finish now with one short sentence.';
+    }
+    run.lastReport = report;
+    changes.setReport(saved.id, saved.version, report);
+    if (report.offPage && run.kind !== 'repair') {
+      return `The person navigated to ${report.route} before the preview, and this change does not run there, so it could not be tested. Do NOT widen the routes because of this. The change is saved as a preview they can keep or undo. Finish now with one short sentence.`;
+    }
+    const warn = warnings.length ? `\nLint warnings (fix if cheap): ${warnings.join('; ')}` : '';
+    if (report.ok && run.kind === 'repair') activateRepair(run);
+    if (report.ok) return `PASSED in the person's browser:\n${formatReport(report)}${warn}\nDone: finish now with one short sentence for the person, and no more tool calls.`;
+    return `FAILED in the person's browser (attempt ${run.attempts} of 5):\n${formatReport(report)}\nThe preview has been rolled back to your next submission. Investigate (inspect_page / find_elements) and submit a fixed version.`;
+  }
+
+  function waitVerify(run, proposalId, timeoutMs) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { run.waiters.verify.delete(proposalId); resolve(null); }, timeoutMs || 60000);
+      if (timer.unref) timer.unref();
+      run.waiters.verify.set(proposalId, (report) => { clearTimeout(timer); run.waiters.verify.delete(proposalId); resolve(report); });
+    });
+  }
+
+  async function ask(run, question, options, cfg) {
+    if (run.kind === 'repair') return 'No one is available to answer during a repair. Make the most reasonable choice and continue.';
+    run.status = 'waiting';
+    emit(run, 'question', { question, options: options.slice(0, 4) });
+    const answer = await new Promise((resolve) => {
+      const timer = setTimeout(() => { run.waiters.reply = null; resolve(null); }, cfg.ai.replyTimeoutMs || 15 * 60000);
+      run.waiters.reply = (text) => { clearTimeout(timer); run.waiters.reply = null; resolve(text); };
+    });
+    if (answer == null) { run.outcome = { type: 'expired' }; return 'The person did not answer. Stop now without a change.'; }
+    run.status = 'running';
+    emit(run, 'reply-ack', { text: answer });
+    return `The person answered: ${answer}`;
+  }
+
+  // ---------- repair ----------
+  async function verifyRepair(run, client, proposalId, cfg) {
+    const ownerId = run.repair.ownerId;
+    // Prefer a live test in the person's browser when they are online on a page the change applies to.
+    if (hasStream(run.project, run.repair.reporterId)) {
+      pushUser(run.project, run.repair.reporterId, 'verify', { runId: run.id, change: { ...client, proposalId } });
+      const r = await waitVerify(run, proposalId, 45000);
+      if (r) return r;
+    }
+    // Otherwise check the anchors and selectors against the latest snapshot of the page.
+    const dom = pageDom(run.context.snapshot);
+    const anchors = (client.version.anchors || []).filter((a) => !a.route || matchRoute([a.route], { pathname: new URL(run.context.url).pathname })).map((a) => ({ selector: a.selector, text: a.text, description: a.description, found: dom.count(a.selector, a.text) > 0 }));
+    const selectors = Array.from(String(client.version.js || '').matchAll(/ctx\.(?:watch|\$\$?|ready|hide|table)\(\s*(['"`])([^'"`]+)\1/g)).map((m) => m[2]).filter((s) => !s.includes('${'));
+    const missing = selectors.filter((s) => dom.count(s) === 0);
+    const checks = missing.map((s) => ({ type: 'exists', selector: s, status: 'fail', detail: 'not in the latest snapshot of the page', description: 'selector used by the js' }));
+    return { ok: anchors.every((a) => a.found) && !missing.length, offline: true, anchors, checks, errors: [], route: new URL(run.context.url).pathname, applyMs: 0, note: 'Checked against the latest page snapshot (the person was offline).' };
+  }
+
+  // Swap the repaired version in as soon as it passes, so no browser ever re-applies the broken one.
+  function activateRepair(run) {
+    if (run.repairActivated) return;
+    const c = changes.get(run.repair.changeId);
+    if (!c || !run.proposal) return;
+    run.repairActivated = true;
+    changes.activate(c.id, run.proposal.version, { status: 'active' });
+    functions.schedule(c.id);
+    if (c.scope !== 'global') functions.notify(run.project, c.user_id, { title: `Repaired “${c.title}”`, body: 'The app changed and your change stopped fitting. Liquid rewrote it to work with the new version.', source: 'Liquid', changeId: c.id });
+    pushUser(run.project, c.scope === 'global' ? null : c.user_id, 'changes', { id: c.id });
+  }
+
+  function finishRepair(run, result) {
+    const c = changes.get(run.repair.changeId);
+    if (run.proposal && run.lastReport && run.lastReport.ok && c) {
+      activateRepair(run);
+      finish(run, 'repaired');
+      return;
+    }
+    if (c) {
+      if (run.proposal && run.proposal.version > (c.current_version || 0)) changes.discard(c.id, run.proposal.version);
+      const attempts = (c.repair_attempts || 0) + 1;
+      const maxAttempts = cfgFor(run.project).repair.maxAttempts || 2;
+      changes.update(c.id, { repair_attempts: attempts, status: attempts >= maxAttempts ? 'needs-attention' : 'broken' });
+      if (attempts >= maxAttempts && c.scope === 'user') functions.notify(run.project, c.user_id, { title: `“${c.title}” needs your attention`, body: 'The app changed and Liquid could not repair this change automatically. Open Changes and refine it, or turn it off.', source: 'Liquid', changeId: c.id });
+      pushUser(run.project, c.scope === 'global' ? null : c.user_id, 'changes', { id: c.id });
+    }
+    run.error = result.error || 'repair did not pass';
+    finish(run, 'failed');
+  }
+
+  function startRepair({ change, reporter, context, reason, details }) {
+    const v = changes.versionOf(change.id, change.current_version);
+    const cfg = cfgFor(change.project);
+    const user = { id: reporter.id, name: reporter.name, owner: true, timezone: reporter.timezone };
+    changes.update(change.id, { status: 'repairing' });
+    return create({
+      project: change.project, user, prompt: '', changeId: change.id, context, kind: 'repair',
+      repair: { changeId: change.id, ownerId: change.user_id, reporterId: reporter.id, title: change.title, intent: change.intent || change.summary, reason, details, version: v && v.version, model: cfg.ai.model },
+    });
+  }
+
+  return {
+    create, startRepair, live,
+    get: (id) => live.get(id) || null,
+    record: (id) => db.get('SELECT * FROM runs WHERE id = ?', id),
+    subscribe(id, stream, after = 0) {
+      const run = live.get(id);
+      if (!run) {
+        const rec = db.get('SELECT * FROM runs WHERE id = ?', id);
+        if (!rec) return false;
+        for (const ev of pj(rec.events, []).filter((e) => e.id > after)) stream.send(ev.type, ev.data, ev.id);
+        stream.send('end', {}); stream.close();
+        return true;
+      }
+      for (const ev of run.events.filter((e) => e.id > after)) stream.send(ev.type, ev.data, ev.id);
+      if (TERMINAL.has(run.status) && run.status !== 'ready') { stream.send('end', {}); stream.close(); return true; }
+      run.subscribers.add(stream);
+      stream.onclose = () => run.subscribers.delete(stream);
+      return true;
+    },
+    verify(id, proposalId, report) {
+      const run = live.get(id);
+      if (!run) return false;
+      const w = proposalId ? run.waiters.verify.get(proposalId) : run.waiters.verify.values().next().value;
+      if (!w) return false;
+      w(report || { ok: false, errors: [{ message: 'empty report' }] });
+      return true;
+    },
+    reply(id, text) {
+      const run = live.get(id);
+      if (!run || !run.waiters.reply) return false;
+      run.waiters.reply(String(text).slice(0, 2000));
+      return true;
+    },
+    cancel(id) {
+      const run = live.get(id);
+      if (!run) return false;
+      run.status = 'cancelled';
+      run.abort.abort();
+      for (const w of run.waiters.verify.values()) w(null);
+      if (run.waiters.reply) run.waiters.reply(null);
+      if (run.proposal) { const c = changes.get(run.proposal.id); if (c) changes.discard(c.id, run.proposal.version); }
+      finish(run, 'cancelled');
+      return true;
+    },
+    markKept(id) { const run = live.get(id); if (run) finish(run, 'kept'); else db.run("UPDATE runs SET status = 'kept', finished_at = ? WHERE id = ?", now(), id); },
+    markDiscarded(id) { const run = live.get(id); if (run) finish(run, 'discarded'); else db.run("UPDATE runs SET status = 'discarded', finished_at = ? WHERE id = ?", now(), id); },
+    activeFor(project, userId) { return Array.from(live.values()).filter((r) => r.project === project && r.userId === userId && r.kind === 'generate' && !TERMINAL.has(r.status) || (r.project === project && r.userId === userId && r.status === 'ready')); },
+    spentToday(project, userId) { return (db.get('SELECT COALESCE(SUM(cost_usd), 0) AS c FROM runs WHERE project = ? AND user_id = ? AND started_at > ?', project, userId, now() - 86400000) || {}).c || 0; },
+  };
+}

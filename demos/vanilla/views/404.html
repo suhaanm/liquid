@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en" data-demo-version="{{version}}">
+<head>
+<!--#include head-->
+  <title>Not found · Ops Desk</title>
+</head>
+<body class="app">
+<!--#include sidebar-->
+    <div class="app__main">
+      <header class="topbar">
+        <h1 class="topbar__title">Page not found</h1>
+<!--#include topbar-user-->
+      </header>
+      <main class="page">
+        <section class="card empty-state">
+          <h2 class="empty-state__title">We couldn't find <code class="empty-state__path">{{path}}</code></h2>
+          <p class="empty-state__text">Check the address, or head back to the overview.</p>
+          <a class="button button--secondary" href="/">Go to Overview</a>
+        </section>
+      </main>
+    </div>
+  <script type="module" src="/assets/js/shell.js"></script>
+</body>
+</html>

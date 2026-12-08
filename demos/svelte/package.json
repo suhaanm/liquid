@@ -1,0 +1,19 @@
+{
+  "name": "ops-desk-svelte",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Ops Desk demo app (Svelte 5 runes + Vite, tiny history-API router, scoped styles). Test fixture for Liquid.",
+  "type": "module",
+  "scripts": {
+    "start": "vite",
+    "start:v2": "DEMO_VERSION=2 vite",
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "svelte": "^5.60.2",
+    "vite": "^8.4.1"
+  }
+}

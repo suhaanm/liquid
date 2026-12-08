@@ -1,0 +1,30 @@
+# What the AI can see and use
+
+The agent works from four sources, all automatic except the last two which you opt into:
+
+1. **The page**: a compact, privacy-aware snapshot (structure, text, layout boxes, shadow roots; input values
+   and secrets are never sent), the frameworks in use, and your design tokens and exemplar elements so new UI
+   matches your look (it reuses your classes, including Vue/Angular/Svelte scoped-style attributes).
+2. **Your API traffic**: the endpoints the page called, with response shapes and short redacted samples, so
+   changes can call your real API (`ctx.api.get('/api/orders')`, same origin, the person's own session).
+3. **Your source code** (`source.root`): read-only file listing, reading and search. Secret files (`.env*`,
+   keys, credentials, databases) are never readable. This is what lets it understand routes, data models and
+   business logic, and it powers Promote to code.
+4. **What you expose**: hand live state and actions to changes.
+
+   ```js
+   Liquid.expose('cart', { description: 'Items in the cart', get: () => store.cart, call: ({ sku }) => store.add(sku) });
+   // React: useLiquidExpose('cart', { description, get: () => cart, call: addItem })
+   ```
+
+   and, for server functions, **server capabilities**: endpoints on your backend that Liquid calls with a signed
+   request (`X-Liquid-User`, `X-Liquid-Timestamp`, `X-Liquid-Signature`; verify with `liquidCapability()` /
+   `verify_request()`):
+
+   ```json
+   "capabilities": [{ "name": "holdings", "url": "http://localhost:3000/internal/holdings", "method": "GET", "description": "The person's portfolio holdings" }]
+   ```
+
+
+---
+[Docs home](README.md) · [Getting started](getting-started.md) · [AI providers](ai-providers.md) · [Deploying](deploying.md) · [Configuration](configuration.md) · [CLI](cli.md)

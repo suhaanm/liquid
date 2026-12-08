@@ -1,0 +1,34 @@
+<form class="settings-card" (ngSubmit)="save()">
+  <div class="settings-card__head">
+    <h2>Profile and notifications</h2>
+    <p>Your name as teammates see it, and how Ops Desk keeps you posted.</p>
+  </div>
+
+  <div class="settings-card__body">
+    <div class="field">
+      <label class="field__label" for="displayName">Display name</label>
+      <input class="field__control" id="displayName" name="displayName" type="text" [(ngModel)]="displayName" />
+    </div>
+
+    <div class="field field--inline">
+      <input class="field__check" id="emailNotifications" name="emailNotifications" type="checkbox" [(ngModel)]="emailNotifications" />
+      <div>
+        <label class="field__label" for="emailNotifications">Email notifications</label>
+        <p class="field__hint">Send me an email when an order needs attention.</p>
+      </div>
+    </div>
+
+    <div class="field">
+      <label class="field__label" for="timezone">Timezone</label>
+      <select class="field__control" id="timezone" name="timezone" [(ngModel)]="timezone">
+        @for (tz of timezones; track tz) {
+          <option [value]="tz">{{ tz }}</option>
+        }
+      </select>
+    </div>
+  </div>
+
+  <div class="settings-card__foot">
+    <button type="submit" class="save-button" [class.save-button--done]="saved()">{{ saved() ? 'Saved' : 'Save' }}</button>
+  </div>
+</form>

@@ -1,0 +1,120 @@
+name: Release
+
+# Push a tag like v0.2.0 (matching package.json) to publish the npm package, the Docker image and the GitHub release.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to (re)publish, e.g. v0.1.0
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - id: v
+        name: The tag matches package.json
+        run: |
+          tag="${{ inputs.tag || github.ref_name }}"
+          version=$(node -p 'require("./package.json").version')
+          test "$tag" = "v$version" || { echo "::error::tag $tag does not match package.json version $version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"; echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - run: npm test
+      - run: node test/package.test.mjs
+
+  npm:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # npm provenance and trusted publishing
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.tag }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: npm ci
+      - name: Publish useliquid@${{ needs.check.outputs.version }}
+        run: |
+          if npm view "useliquid@${{ needs.check.outputs.version }}" version >/dev/null 2>&1; then
+            echo "useliquid@${{ needs.check.outputs.version }} is already on npm; skipping."
+          else
+            npm publish --provenance --access public
+          fi
+        env:
+          # Leave NPM_TOKEN unset when the package uses npm trusted publishing for this workflow.
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  docker:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.tag }}
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.check.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.check.outputs.tag }}
+            type=raw,value=latest
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  github-release:
+    needs: [check, npm, docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.tag }}
+      - name: Create the GitHub release from CHANGELOG.md
+        run: |
+          v="${{ needs.check.outputs.version }}"; tag="${{ needs.check.outputs.tag }}"
+          awk -v v="$v" '/^## \[/{ if (found) exit; if (index($0, "[" v "]")) { found=1; next } } found && !/^\[[^]]+\]: /' CHANGELOG.md > notes.md
+          printf '\n**Install:** `curl -fsSL https://suhaanm.github.io/liquid/install.sh | sh` · `npm install -g useliquid@%s` · `docker pull ghcr.io/%s:%s`\n' "$v" "${{ github.repository }}" "$v" >> notes.md
+          if gh release view "$tag" >/dev/null 2>&1; then gh release edit "$tag" --notes-file notes.md; else gh release create "$tag" --title "Liquid $v" --notes-file notes.md --verify-tag; fi
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en" data-demo-version="{{version}}">
+<head>
+<!--#include head-->
+  <title>Orders · Ops Desk</title>
+</head>
+<body class="app">
+<!--#include sidebar-->
+    <div class="app__main">
+      <header class="topbar">
+        <h1 class="topbar__title">Orders</h1>
+<!--#include topbar-user-->
+      </header>
+      <main class="page">
+        <section class="card orders-panel">
+<!--v1-->
+          <div class="toolbar">
+            <label class="toolbar__search">
+              <svg class="toolbar__icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="m13.2 13.2 3.3 3.3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              <input class="toolbar__input" type="search" name="q" placeholder="Search orders" aria-label="Search orders" autocomplete="off">
+            </label>
+            <select class="toolbar__select" name="status" aria-label="Filter by status">
+              <option value="">All</option>
+              <option value="pending">Pending</option>
+              <option value="paid">Paid</option>
+              <option value="shipped">Shipped</option>
+              <option value="refunded">Refunded</option>
+            </select>
+          </div>
+          <div class="orders-table">
+            <table class="orders-table__table">
+              <thead class="orders-table__head">
+                <tr>
+                  <th class="orders-table__heading" data-sort="id" aria-sort="none">Order</th>
+                  <th class="orders-table__heading" data-sort="customer" aria-sort="none">Customer</th>
+                  <th class="orders-table__heading" data-sort="status" aria-sort="none">Status</th>
+                  <th class="orders-table__heading" data-sort="channel" aria-sort="none">Channel</th>
+                  <th class="orders-table__heading" data-sort="createdAt" aria-sort="none">Date</th>
+                  <th class="orders-table__heading orders-table__heading--numeric" data-sort="amount" aria-sort="none">Amount</th>
+                </tr>
+              </thead>
+              <tbody class="orders-table__body">
+                <tr><td class="orders-table__empty" colspan="6">Loading orders…</td></tr>
+              </tbody>
+            </table>
+            <footer class="orders-table__footer">&nbsp;</footer>
+          </div>
+<!--/v1-->
+<!--v2-->
+          <div class="filter-bar">
+            <div class="filter-bar__search-box">
+              <svg class="filter-bar__icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="m13.2 13.2 3.3 3.3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              <input class="filter-bar__query" type="search" name="q" placeholder="Find an order" aria-label="Find an order" autocomplete="off">
+            </div>
+            <div class="filter-bar__filters">
+              <select class="filter-bar__status" name="status" aria-label="Filter by status">
+                <option value="">All</option>
+                <option value="pending">Pending</option>
+                <option value="paid">Paid</option>
+                <option value="shipped">Shipped</option>
+                <option value="refunded">Refunded</option>
+              </select>
+            </div>
+          </div>
+          <section class="sales-grid">
+            <div class="sales-grid__viewport">
+              <table class="sales-grid__table">
+                <thead class="sales-grid__head">
+                  <tr>
+                    <th class="sales-grid__col" data-sort="id" aria-sort="none">Order</th>
+                    <th class="sales-grid__col" data-sort="customer" aria-sort="none">Customer</th>
+                    <th class="sales-grid__col sales-grid__col--money" data-sort="amount" aria-sort="none">Total</th>
+                    <th class="sales-grid__col" data-sort="status" aria-sort="none">Status</th>
+                    <th class="sales-grid__col" data-sort="channel" aria-sort="none">Channel</th>
+                    <th class="sales-grid__col" data-sort="createdAt" aria-sort="none">Date</th>
+                  </tr>
+                </thead>
+                <tbody class="sales-grid__body">
+                  <tr><td class="sales-grid__empty" colspan="6">Loading orders…</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="sales-grid__summary">&nbsp;</div>
+          </section>
+<!--/v2-->
+        </section>
+      </main>
+    </div>
+  <script type="module" src="/assets/js/orders.js"></script>
+</body>
+</html>

@@ -1,0 +1,292 @@
+/* ---------- shared table cells (both versions) ---------- */
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+th {
+  padding: 11px 16px;
+  color: var(--od-muted);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+
+th:hover,
+th.sorted {
+  color: var(--od-text);
+}
+
+.th-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  vertical-align: middle;
+}
+
+th.num .th-inner {
+  flex-direction: row-reverse;
+}
+
+.caret {
+  width: 12px;
+  height: 12px;
+  opacity: 0.25;
+  transition: transform 0.15s, opacity 0.15s;
+}
+
+th.sorted .caret {
+  opacity: 1;
+  color: var(--od-primary);
+}
+
+.caret--desc {
+  transform: rotate(180deg);
+}
+
+td {
+  padding: 12px 16px;
+  vertical-align: middle;
+}
+
+.num {
+  text-align: right;
+}
+
+.order-row {
+  cursor: pointer;
+  outline: none;
+}
+
+.cell-id {
+  font-family: var(--od-mono);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.cell-customer {
+  line-height: 1.3;
+}
+
+.customer-name {
+  display: block;
+  font-weight: 500;
+}
+
+.customer-company {
+  display: block;
+  color: var(--od-faint);
+  font-size: 12px;
+}
+
+.cell-muted {
+  color: var(--od-muted);
+}
+
+.cell-date {
+  white-space: nowrap;
+}
+
+.cell-amount {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.empty-row td {
+  padding: 48px 16px;
+  color: var(--od-muted);
+  text-align: center;
+}
+
+/* ---------- v1: orders-toolbar + orders-card ---------- */
+.orders-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.search-field {
+  position: relative;
+  flex: 0 1 360px;
+}
+
+.search-field__icon {
+  position: absolute;
+  left: 11px;
+  top: 50%;
+  width: 16px;
+  height: 16px;
+  color: var(--od-faint);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.search-input,
+.status-filter {
+  height: 38px;
+  background: var(--od-surface);
+  border: 1px solid var(--od-border-strong);
+  border-radius: 8px;
+  outline: none;
+}
+
+.search-input {
+  width: 100%;
+  padding: 0 12px 0 34px;
+}
+
+.status-filter {
+  min-width: 150px;
+  padding: 0 10px;
+}
+
+.search-input:focus,
+.status-filter:focus {
+  border-color: var(--od-primary);
+  box-shadow: 0 0 0 3px rgba(13, 124, 102, 0.15);
+}
+
+.orders-card {
+  background: var(--od-surface);
+  border: 1px solid var(--od-border);
+  border-radius: var(--od-radius);
+  box-shadow: var(--od-shadow);
+  overflow: hidden;
+}
+
+.orders-table thead th {
+  background: #faf9f5;
+  border-bottom: 1px solid var(--od-border);
+}
+
+.orders-table tbody td {
+  border-bottom: 1px solid #f0ece3;
+}
+
+.orders-table .order-row:hover,
+.orders-table .order-row:focus-visible {
+  background: #f7faf8;
+}
+
+.orders-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  background: #faf9f5;
+  color: var(--od-muted);
+  font-size: 13px;
+}
+
+.orders-busy {
+  color: var(--od-faint);
+  font-size: 12px;
+}
+
+/* ---------- v2: filter-bar + sales-panel ---------- */
+.filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 18px;
+  padding: 10px 12px;
+  background: #ebe8df;
+  border-radius: 12px;
+}
+
+.filter-bar__search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  height: 40px;
+  padding: 0 14px;
+  background: var(--od-surface);
+  border-radius: 9px;
+  box-shadow: inset 0 0 0 1px var(--od-border);
+}
+
+.filter-bar__search:focus-within {
+  box-shadow: inset 0 0 0 2px var(--od-primary);
+}
+
+.filter-bar__icon {
+  width: 16px;
+  height: 16px;
+  color: var(--od-muted);
+  flex-shrink: 0;
+}
+
+.filter-bar__input {
+  flex: 1;
+  border: 0;
+  outline: none;
+  background: transparent;
+}
+
+.filter-bar__status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.filter-bar__label {
+  color: var(--od-muted);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.filter-bar__select {
+  height: 40px;
+  min-width: 140px;
+  padding: 0 10px;
+  background: var(--od-surface);
+  border: 0;
+  border-radius: 9px;
+  box-shadow: inset 0 0 0 1px var(--od-border);
+  outline: none;
+}
+
+.sales-panel {
+  background: var(--od-surface);
+  border-radius: 14px;
+  box-shadow: 0 0 0 1px var(--od-border), 0 6px 18px rgba(29, 36, 32, 0.05);
+}
+
+.sales-panel__scroll {
+  overflow-x: auto;
+}
+
+.sales-grid thead th {
+  border-bottom: 2px solid var(--od-text);
+}
+
+.sales-grid tbody tr:nth-child(even) {
+  background: #fbfaf7;
+}
+
+.sales-grid .order-row:hover,
+.sales-grid .order-row:focus-visible {
+  background: var(--od-primary-soft);
+}
+
+.sales-panel__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-top: 1px solid var(--od-border);
+  color: var(--od-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.sales-panel__busy {
+  color: var(--od-primary);
+}

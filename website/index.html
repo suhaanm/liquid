@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Liquid: let each person reshape your web app by asking</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<meta name="description" content="Liquid adds an AI command bar to your web app. Each person asks for the change they want; it is written, tested in their browser and kept just for them. Open source, works with any stack and any AI model.">
+<meta property="og:title" content="Liquid: let each person reshape your web app by asking">
+<meta property="og:description" content="One script tag adds an AI command bar. Changes apply live, are tested in the browser, and stay personal until you ship them.">
+<meta property="og:image" content="https://suhaanm.github.io/liquid/img/hero-medusa-admin.jpg">
+<meta property="og:url" content="https://suhaanm.github.io/liquid/">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="preload" href="fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face{font-family:Geist;src:url(fonts/Geist-Variable.woff2) format("woff2");font-weight:100 900;font-display:swap}
+@font-face{font-family:"Geist Mono";src:url(fonts/GeistMono-Variable.woff2) format("woff2");font-weight:100 900;font-display:swap}
+/* VOICE: a product team's own field guide: calm, precise, confident; screenshots do the talking.
+   IDEA: a printed product sheet: one hero shot, then plates of real screens with short captions.
+   PICTURE: the widget proposing a change inside Medusa's real admin, large, first screen.
+   COLOUR and TYPE: Liquid's own look: near-black and lime (white and ink by day); Geist + Geist Mono.
+   LAYOUT: hero band, then four plates (widget, real projects, console, install), each a captioned grid. */
+:root{color-scheme:light dark;--bg:light-dark(#f7f7f5,#0b0b0b);--panel:light-dark(#ffffff,#141414);--ink:light-dark(#1b1b1b,#ededed);--muted:light-dark(#5f5f5f,#a7a7a7);--line:light-dark(#e4e4e0,#242424);--accent:light-dark(#3f6f00,#bdee63);--chip:light-dark(#eef5e1,#1b2410);--shot:light-dark(0 1px 2px rgba(0,0,0,.06),0 18px 40px -24px rgba(0,0,0,.35)),0 0 0 1px var(--line)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Geist,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:clip;-webkit-font-smoothing:antialiased}
+.band{padding:clamp(28px,4vw,64px) max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+h1,h2,h3{margin:0;font-weight:600;letter-spacing:-.015em;text-wrap:balance}
+h1{font-size:clamp(34px,4.4vw,52px);line-height:1.05}
+h2{font-size:clamp(26px,2.6vw,32px);line-height:1.1}
+h3{font-size:17px;line-height:1.3}
+p{margin:0}
+.lede{font-size:18px;color:var(--muted);max-width:62ch;margin-top:14px}
+.mark{display:inline-flex;align-items:center;gap:10px;font-weight:600;font-size:17px;color:inherit;text-decoration:none}
+.nav{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:clamp(28px,4vw,48px)}
+.nav nav{display:flex;gap:4px;flex-wrap:wrap}
+.nav nav a{color:var(--muted);text-decoration:none;font-size:15px;padding:6px 10px;border-radius:8px}
+.nav nav a:hover{color:var(--ink);background:var(--panel)}
+.nav nav a:focus-visible,.cta a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.get{margin-top:24px;max-width:640px}
+.get pre{font-size:15px}
+.cta{display:flex;flex-wrap:wrap;gap:8px 18px;margin-top:14px;font-size:15px;color:var(--muted)}
+.cta a{color:var(--ink);text-underline-offset:3px}
+a{color:inherit}
+.mark i{width:28px;height:28px;border-radius:50%;background:#111;display:grid;place-items:center;box-shadow:0 0 0 1px var(--line)}
+.hero{display:grid;grid-template-columns:minmax(0,1fr);gap:28px}
+.hero figure{margin:0}
+.hero .shot{width:auto;max-width:100%;max-height:max(420px,calc(100svh - 360px))}
+.hero figcaption{max-width:min(70ch,100%)}
+@media(min-width:1100px){.hero figure{display:grid;grid-template-columns:auto minmax(220px,1fr);gap:32px;align-items:end}.hero figcaption{margin:0 0 6px;font-size:15px;line-height:1.6}}
+figure{margin:0}
+.shot{display:block;width:100%;height:auto;border-radius:14px;box-shadow:var(--shot);cursor:zoom-in;background:var(--panel)}
+figcaption{font-size:14px;color:var(--muted);margin-top:10px;max-width:70ch}
+figcaption b{color:var(--ink);font-weight:500}
+.plate{border-top:1px solid var(--line)}
+.plate header{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);gap:20px 48px;align-items:end;margin-bottom:28px}
+.plate header p{color:var(--muted)}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:28px 24px}
+.grid.three{grid-template-columns:repeat(3,minmax(0,1fr))}
+.wide{grid-column:1/-1}
+.facts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:28px}
+.fact{background:var(--panel);border-radius:12px;padding:16px 18px;box-shadow:0 0 0 1px var(--line)}
+.fact b{display:block;font-size:clamp(24px,2.4vw,30px);font-weight:600;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.fact span{font-size:14px;color:var(--muted)}
+.steps{display:grid;gap:14px;counter-reset:s}
+.step{display:grid;grid-template-columns:36px minmax(0,1fr);gap:16px;background:var(--panel);border-radius:14px;padding:20px;box-shadow:0 0 0 1px var(--line)}
+.step::before{counter-increment:s;content:counter(s);width:32px;height:32px;border-radius:50%;background:var(--chip);color:var(--accent);display:grid;place-items:center;font-weight:600;font-size:15px}
+.step p{color:var(--muted);margin-top:4px}
+.code{position:relative;margin-top:12px}
+pre{margin:0;padding:14px 92px 14px 16px;border-radius:10px;background:light-dark(#f2f2ee,#0e0e0e);box-shadow:inset 0 0 0 1px var(--line);font:14px/1.6 "Geist Mono",ui-monospace,Menlo,monospace;overflow-x:auto;white-space:pre}
+.copy{position:absolute;top:8px;right:8px;min-height:32px;padding:0 12px;border-radius:8px;border:0;background:var(--panel);color:var(--ink);font:500 13px Geist,sans-serif;box-shadow:0 0 0 1px var(--line);cursor:pointer}
+.copy:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+code{font-family:"Geist Mono",ui-monospace,monospace;font-size:.92em;overflow-wrap:anywhere}
+.ease{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:20px}
+.ease div{border-radius:12px;padding:16px 18px;box-shadow:0 0 0 1px var(--line)}
+.ease b{display:block;font-weight:600}
+.ease span{font-size:14px;color:var(--muted)}
+dialog{border:0;padding:0;background:transparent;max-width:min(96vw,1600px);max-height:94vh}
+dialog img{display:block;max-width:100%;max-height:94vh;border-radius:12px}
+dialog::backdrop{background:rgba(0,0,0,.78)}
+.foot{color:var(--muted);font-size:14px;border-top:1px solid var(--line)}
+@media(max-width:900px){.plate header{grid-template-columns:1fr}.grid.three{grid-template-columns:repeat(2,minmax(0,1fr))}.facts{grid-template-columns:repeat(2,minmax(0,1fr))}.ease{grid-template-columns:1fr}}
+@media(max-width:600px){.nav nav a.wide{display:none}.nav nav a{padding:6px 8px}.grid,.grid.three{grid-template-columns:1fr}.step{grid-template-columns:1fr}pre{font-size:13px}}
+@media(prefers-reduced-motion:no-preference){.shot{transition:transform .25s cubic-bezier(.22,1,.36,1)}.shot:hover{transform:translateY(-2px)}}
+</style>
+</head>
+<body>
+<section class="band"><div class="wrap">
+  <header class="nav"><a class="mark" href="./"><i><svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5 L16.4 8.81 A6 6 0 1 1 8.81 16.4 Z" fill="#bdee63"/></svg></i>Liquid</a>
+    <nav aria-label="Main"><a href="#install" class="wide">Install</a><a href="https://github.com/suhaanm/liquid/tree/main/docs">Docs</a><a href="https://www.npmjs.com/package/useliquid" class="wide">npm</a><a href="https://github.com/suhaanm/liquid">GitHub</a></nav></header>
+<div class="hero">
+  <div>
+    <h1>Each person reshapes your app by asking. You stay in control.</h1>
+    <p class="lede">Add one script tag. Anyone using your app presses Alt+L, says what they want, and the AI (Claude, or any model you choose) writes the change, applies it live, tests it in their browser and lets them keep or undo it. It stays theirs until you ship it for everyone. Open source, any stack.</p>
+    <div class="get"><div class="code"><pre>curl -fsSL https://suhaanm.github.io/liquid/install.sh | sh</pre><button class="copy" type="button">Copy</button></div>
+      <div class="cta"><span>Then <code>liquid init</code> and <code>liquid dev</code> in your app.</span><a href="https://github.com/suhaanm/liquid/blob/main/docs/getting-started.md">Getting started</a><a href="https://github.com/suhaanm/liquid">GitHub</a></div></div>
+  </div>
+  <figure><img class="shot" src="img/hero-medusa-admin.jpg" alt="Medusa's admin products page with a new Best sellers panel at the top and Liquid's bar at the bottom offering Undo and Keep" width="1440" height="900">
+    <figcaption><b>Medusa's admin, after "show the best-selling products from the last 30 days".</b> The panel reads the store's Postgres through a read-only connector, matches the admin's own card style, and passed 3 checks in the browser before the Keep button appeared.</figcaption></figure>
+</div></div></section>
+
+<section class="band plate"><div class="wrap">
+  <header><h2>The widget</h2><p>One orb in the corner, one bar at the bottom. Labels live in tooltips, the bar changes shape as the work moves along, and the page stays visible the whole time. Dark by default, light or automatic if you prefer.</p></header>
+  <div class="grid">
+    <figure><img class="shot" src="img/w-open.jpg" alt="The Liquid command bar open with four suggestions" loading="lazy"><figcaption><b>Open.</b> Suggestions come from the page you are on; the crosshair points at an element, the stack opens your changes.</figcaption></figure>
+    <figure><img class="shot" src="img/w-result.jpg" alt="A proposed change highlighting big orders, with Undo and Keep" loading="lazy"><figcaption><b>Tested result.</b> The change is already live on the page; the line under the title says what was checked.</figcaption></figure>
+    <figure><img class="shot" src="img/w-working.jpg" alt="Live progress steps above the bar" loading="lazy"><figcaption><b>Working.</b> One live status line, a timer and Stop; click it for the steps.</figcaption></figure>
+    <figure><img class="shot" src="img/w-question.jpg" alt="A clarifying question with two options" loading="lazy"><figcaption><b>A question</b>, only when the request is genuinely ambiguous, with answers to click.</figcaption></figure>
+    <figure><img class="shot" src="img/w-cannot.jpg" alt="A message that the request needs the app's developer, with a Send request button" loading="lazy"><figcaption><b>Needs the developer.</b> Shared data or permissions become a request the owner sees in the dashboard.</figcaption></figure>
+    <figure><img class="shot" src="img/w-answer.jpg" alt="An answer saying the person already has this change, with formatting" loading="lazy"><figcaption><b>An answer.</b> When nothing needs building ("you already have this"), the AI just says so.</figcaption></figure>
+    <figure><img class="shot" src="img/w-changes-light.jpg" alt="The person's changes with on and off switches, light theme" loading="lazy"><figcaption><b>Your changes</b>, each with a switch; refine, see history or delete from the row. Light theme.</figcaption></figure>
+    <figure><img class="shot" src="img/w-result-light.jpg" alt="The tested result bar in the light theme" loading="lazy"><figcaption><b>Light theme.</b> Same layout, same single green action.</figcaption></figure>
+  </div>
+</div></section>
+
+<section class="band plate"><div class="wrap">
+  <header><h2>Inside real projects</h2><p>Medusa (a Next.js storefront and a React admin on Postgres) and Wagtail's bakery demo (Django templates and the Wagtail editor), both installed with <code>liquid init</code>. People signed in through each app's own login. Every number below was checked against the database.</p></header>
+  <div class="grid three">
+    <figure><img class="shot" src="img/r-store-spend.jpg" alt="Storefront orders page with a Total spent card showing €100" loading="lazy"><figcaption><b>Storefront, signed-in customer.</b> "Show how much I have spent": €100 across 2 orders.</figcaption></figure>
+    <figure><img class="shot" src="img/r-store-stock.jpg" alt="Product page with units left under each size" loading="lazy"><figcaption><b>Product page, any visitor.</b> Stock left per size, from public inventory tables.</figcaption></figure>
+    <figure><img class="shot" src="img/r-store-saved.jpg" alt="Product page with a save for later button" loading="lazy"><figcaption><b>Saved for later.</b> Saved on a product page, listed on the account page, kept per person.</figcaption></figure>
+    <figure><img class="shot" src="img/r-admin-items.jpg" alt="Medusa admin orders list with an Items column" loading="lazy"><figcaption><b>Medusa admin.</b> An Items column, computed from order lines in Postgres.</figcaption></figure>
+    <figure><img class="shot" src="img/r-wagtail-words.jpg" alt="Wagtail page editor with a live word count and reading time beside the form" loading="lazy"><figcaption><b>Wagtail editor.</b> A live word count and reading time beside the form, updating as you type.</figcaption></figure>
+    <figure><img class="shot" src="img/r-wagtail-types.jpg" alt="Wagtail dashboard with a Pages by type card" loading="lazy"><figcaption><b>Wagtail dashboard.</b> Pages by type, in Wagtail's own table style.</figcaption></figure>
+    <figure class="wide"><img class="shot" src="img/r-recipe.jpg" alt="Recipe page with half, 1x, 2x and 3x scale buttons and doubled amounts" loading="lazy"><figcaption><b>The public bakery site, any visitor.</b> Half, double and triple buttons rescale every amount, metric equivalents included (1 cup / 240 mL milk becomes 480 mL).</figcaption></figure>
+  </div>
+  <div class="facts">
+    <div class="fact"><b>16 / 16</b><span>real requests on these two projects, in the final runs</span></div>
+    <div class="fact"><b>26 / 26</b><span>scripted end-to-end checks of the whole loop</span></div>
+    <div class="fact"><b>9 / 9</b><span>stacks, from Lit's shadow DOM to a strict-CSP app</span></div>
+    <div class="fact"><b>59 fps</b><span>with 5,000 live rows watched by a change</span></div>
+  </div>
+</div></section>
+
+<section class="band plate"><div class="wrap">
+  <header><h2>The owner console</h2><p>Everything people changed and asked for, with health, cost and history. Apply a change for everyone, or have the AI implement it in your codebase on a new branch. The Data page shows each connector and logs every read and write; Settings picks the AI model, live.</p></header>
+  <div class="grid">
+    <figure class="wide"><img class="shot" src="img/d-overview-dark.jpg" alt="Dashboard overview with four key figures, a requests chart and recent activity" loading="lazy"><figcaption><b>Overview.</b> People, live changes, kept this week, auto-repairs, and what was asked for.</figcaption></figure>
+    <figure><img class="shot" src="img/d-data-dark.jpg" alt="Data page with the store connector and an access log" loading="lazy"><figcaption><b>Data.</b> The store connector: 145 tables, 3 per person, read-only, every query logged.</figcaption></figure>
+    <figure><img class="shot" src="img/d-change-light.jpg" alt="A change's panel with Apply for everyone and Promote to code" loading="lazy"><figcaption><b>A change.</b> Apply for everyone, promote to code, repair, switch off; code, health and activity tabs.</figcaption></figure>
+    <figure><img class="shot" src="img/d-run-dark.jpg" alt="A run with its outcome, cost and timeline" loading="lazy"><figcaption><b>A run.</b> What was asked, what the AI did step by step, how long it took and what it cost.</figcaption></figure>
+    <figure><img class="shot" src="img/d-functions-dark.jpg" alt="Functions page with a scheduled weekly email" loading="lazy"><figcaption><b>Functions.</b> Sandboxed server code, like the Monday 9am orders email, with Run now.</figcaption></figure>
+    <figure><img class="shot" src="img/d-ai-light.jpg" alt="Settings page with the AI provider card: provider, model, API key, test connection and save" loading="lazy"><figcaption><b>AI provider.</b> Claude, OpenAI, Gemini, OpenRouter, Mistral, local models or any OpenAI-style endpoint. Test, save, and the next request uses it: no restart, no redeploy. (Shown connected to a local OpenAI-compatible test server.)</figcaption></figure>
+    <figure><img class="shot" src="img/d-setup-dark.jpg" alt="Overview with a banner saying requests can't run yet because no AI provider is set up" loading="lazy"><figcaption><b>A fresh server.</b> Until a provider and key are set, the Overview says so and links to Settings; people get a polite message.</figcaption></figure>
+  </div>
+</div></section>
+
+<section class="band plate" id="install"><div class="wrap">
+  <header><h2>Install</h2><p>Node 22.13 or newer, and an AI model: Claude Code signed in on your machine, or an API key for any provider (or a local model), pasted into the dashboard. Then three commands. <code>liquid init</code> shows exactly what it will change before it writes anything.</p></header>
+  <div class="steps">
+    <div class="step"><div><h3>Get the <code>liquid</code> command</h3><p>Installs the <a href="https://www.npmjs.com/package/useliquid">useliquid</a> package into <code>~/.useliquid</code>, no sudo. On Windows, or if you prefer npm: <code>npm install -g useliquid</code>.</p><div class="code"><pre>curl -fsSL https://suhaanm.github.io/liquid/install.sh | sh</pre><button class="copy" type="button">Copy</button></div></div></div>
+    <div class="step"><div><h3>Set up your project</h3><p>Finds every app (monorepos too), adds the script tag in the right file for the stack, offers a read-only connector if <code>.env</code> has a database URL, and writes <code>liquid.config.json</code>.</p><div class="code"><pre>cd ~/code/my-app &amp;&amp; liquid init</pre><button class="copy" type="button">Copy</button></div></div></div>
+    <div class="step"><div><h3>Run it</h3><p>Starts Liquid and prints your dashboard link. Open your app and press Alt+L.</p><div class="code"><pre>liquid dev</pre><button class="copy" type="button">Copy</button></div></div></div>
+    <div class="step"><div><h3>Optional: say who people are, open data to them</h3><p>Point Liquid at your "current user" endpoint, add your id to <code>identity.owners</code>, and mark per-person tables so shoppers or members can use data about themselves.</p><div class="code"><pre>&lt;script src="http://localhost:4400/liquid.js" data-project="web" data-identity="/api/me" async&gt;&lt;/script&gt;
+
+"connectors": { "store": { "url": "env:DATABASE_URL", "who": "everyone",
+  "tables": { "*": true, "product": { "public": true },
+              "order": { "scope": { "column": "email", "value": "email" } } } } }</pre><button class="copy" type="button">Copy</button></div></div></div>
+  </div>
+  <div class="ease">
+    <div><b>Medusa monorepo: 8 lines</b><span>a 6-line admin plugin in <code>medusa-config.ts</code> and 2 lines in the storefront layout, plus a 10-line route for the signed-in customer</span></div>
+    <div><b>Wagtail: 22 lines</b><span>1 line in the base template (with the signed-in user) and admin hooks with a tiny identity endpoint</span></div>
+    <div><b>No code at all</b><span><code>liquid dev --proxy http://localhost:3000</code> injects Liquid in front of any running app</span></div>
+    <div><b>On a server</b><span>deploy Liquid once (<code>ghcr.io/suhaanm/liquid</code>), choose the model in Settings; people's changes never need a redeploy. <a href="https://github.com/suhaanm/liquid/blob/main/docs/deploying.md">Deploying</a></span></div>
+  </div>
+</div></section>
+
+<footer class="band foot"><div class="wrap">Liquid is open source under the MIT license: <a href="https://github.com/suhaanm/liquid">GitHub</a> · <a href="https://github.com/suhaanm/liquid/tree/main/docs">Docs</a> · <a href="https://www.npmjs.com/package/useliquid">npm</a> · <a href="https://github.com/suhaanm/liquid/issues">Issues</a>. Screenshots from local builds on December 8, 2026: Medusa DTC starter, Wagtail bakery demo, and the Ops Desk demo app (for the widget states, driven by Liquid's scripted test agent). Customer names in the store are seeded test data.</div></footer>
+
+<dialog id="zoom" aria-label="Screenshot"><img alt=""></dialog>
+<script>
+{
+  const dlg = document.getElementById('zoom');
+  const big = dlg.querySelector('img');
+  for (const img of document.querySelectorAll('img.shot')) {
+    img.addEventListener('click', () => { big.src = img.src; big.alt = img.alt; try { dlg.showModal(); } catch (e) { window.open(img.src); } });
+  }
+  dlg.addEventListener('click', () => dlg.close());
+  for (const b of document.querySelectorAll('.copy')) {
+    b.addEventListener('click', async () => {
+      const text = b.previousElementSibling.textContent;
+      try { await navigator.clipboard.writeText(text); b.textContent = 'Copied'; }
+      catch (e) { const r = document.createRange(); r.selectNodeContents(b.previousElementSibling); const s = getSelection(); s.removeAllRanges(); s.addRange(r); b.textContent = 'Selected'; }
+      setTimeout(() => { b.textContent = 'Copy'; }, 1600);
+    });
+  }
+}
+</script>
+</body>
+</html>

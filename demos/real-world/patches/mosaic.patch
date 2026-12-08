@@ -1,0 +1,113 @@
+diff --git a/index.html b/index.html
+index ea6946a..e9240c1 100644
+--- a/index.html
++++ b/index.html
+@@ -2,6 +2,7 @@
+ <html lang="en">
+   <head>
+     <meta charset="UTF-8" />
++    <script src="http://localhost:4400/liquid.js" data-project="mosaic" async></script>
+     <link rel="icon" type="image/svg+xml" href="/src/favicon.svg" />
+     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+     <title>Vite App</title>
+diff --git a/package.json b/package.json
+index 947d0ce..4555d20 100644
+--- a/package.json
++++ b/package.json
+@@ -8,6 +8,7 @@
+     "preview": "vite preview"
+   },
+   "dependencies": {
++    "@fontsource/inter": "^5.3.1",
+     "@radix-ui/react-popover": "^1.1.2",
+     "@tailwindcss/forms": "^0.5.7",
+     "chart.js": "^4.4.1",
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index e80f12f..e013ddf 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -8,6 +8,9 @@ importers:
+ 
+   .:
+     dependencies:
++      '@fontsource/inter':
++        specifier: ^5.3.1
++        version: 5.3.1
+       '@radix-ui/react-popover':
+         specifier: ^1.1.2
+         version: 1.1.5(react-dom@19.0.0(react@19.0.0))(react@19.0.0)
+@@ -325,6 +328,9 @@ packages:
+   '@floating-ui/utils@0.2.9':
+     resolution: {integrity: sha512-MDWhGtE+eHw5JW7lq4qhc5yRLS11ERl1c7Z6Xd0a58DozHES6EnNNwUWbMiG4J9Cgj053Bhk8zvlhFYKVhULwg==}
+ 
++  '@fontsource/inter@5.3.1':
++    resolution: {integrity: sha512-RaUCOltVCcHt10SO6RK5+93r+TfQkvgqZNetztdxEfEwb/+nLNGrDryDKg3giaDv5w5b9jL3WGFh4PIBUHhRHw==}
++
+   '@jridgewell/gen-mapping@0.3.8':
+     resolution: {integrity: sha512-imAbBGkb+ebQyxKgzv5Hu2nmROxoDOXHh80evxdoXNOrvAnVx7zimzc1Oo5h9RlfV4vPXaE2iM5pOFbvOCClWA==}
+     engines: {node: '>=6.0.0'}
+@@ -1372,6 +1378,8 @@ snapshots:
+ 
+   '@floating-ui/utils@0.2.9': {}
+ 
++  '@fontsource/inter@5.3.1': {}
++
+   '@jridgewell/gen-mapping@0.3.8':
+     dependencies:
+       '@jridgewell/set-array': 1.2.1
+diff --git a/src/css/style.css b/src/css/style.css
+index 5e5aacf..b15e2d5 100644
+--- a/src/css/style.css
++++ b/src/css/style.css
+@@ -1,4 +1,4 @@
+-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=fallback');
++/* Inter is self-hosted via @fontsource/inter (imported in src/main.jsx) so the app runs offline. */
+ 
+ @import 'tailwindcss';
+ @import './additional-styles/utility-patterns.css' layer(components);
+diff --git a/src/main.jsx b/src/main.jsx
+index 811d6e9..7bc1a4c 100644
+--- a/src/main.jsx
++++ b/src/main.jsx
+@@ -2,6 +2,10 @@ import React from 'react';
+ import ReactDOM from 'react-dom/client';
+ import { BrowserRouter as Router } from 'react-router-dom';
+ import ThemeProvider from './utils/ThemeContext';
++import '@fontsource/inter/400.css';
++import '@fontsource/inter/500.css';
++import '@fontsource/inter/600.css';
++import '@fontsource/inter/700.css';
+ import App from './App';
+ 
+ ReactDOM.createRoot(document.getElementById('root')).render(
+diff --git a/start.sh b/start.sh
+new file mode 100755
+index 0000000..9bc7395
+--- /dev/null
++++ b/start.sh
+@@ -0,0 +1,6 @@
++#!/bin/sh
++# Liquid zoo: mosaic (React + Vite + Tailwind + Chart.js) on http://localhost:5202
++set -e
++cd "$(dirname "$0")"
++[ -d node_modules ] || npx -y pnpm@12 install --frozen-lockfile --config.strict-dep-builds=false
++exec ./node_modules/.bin/vite --port 5202 --strictPort
+diff --git a/vite.config.js b/vite.config.js
+index 8026616..da919b1 100644
+--- a/vite.config.js
++++ b/vite.config.js
+@@ -3,9 +3,13 @@ import react from '@vitejs/plugin-react'
+ 
+ // https://vitejs.dev/config/
+ export default defineConfig({
++  // Liquid zoo: upstream inlined the whole server-side process.env into the client
++  // bundle here (leaks every env var to the browser). An empty object keeps the
++  // same shape without leaking anything.
+   define: {
+-    'process.env': process.env
++    'process.env': {}
+   },
++  server: { port: 5202, strictPort: true },
+   plugins: [react()],
+   build: {
+     commonjsOptions: {

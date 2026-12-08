@@ -1,0 +1,21 @@
+{% extends "admin/base.html" %}
+{% comment %}
+  Liquid zoo: overrides django.contrib.admin's admin/base_site.html (same content as
+  Django 5.2's) and adds the Liquid widget tag to <head> via block extrahead. Every
+  admin page (login, index, changelists, change forms) extends this template.
+{% endcomment %}
+
+{% block title %}{% if subtitle %}{{ subtitle }} | {% endif %}{{ title }} | {{ site_title|default:_('Django site admin') }}{% endblock %}
+
+{% block extrahead %}{{ block.super }}
+<script src="http://localhost:4400/liquid.js" data-project="django-admin" async></script>
+{% endblock %}
+
+{% block branding %}
+<div id="site-name"><a href="{% url 'admin:index' %}">{{ site_header|default:_('Django administration') }}</a></div>
+{% if user.is_anonymous %}
+  {% include "admin/color_theme_toggle.html" %}
+{% endif %}
+{% endblock %}
+
+{% block nav-global %}{% endblock %}

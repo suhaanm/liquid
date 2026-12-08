@@ -1,0 +1,31 @@
+/* Global reset + tokens. Component styles are <style scoped> (data-v-* attributes). */
+:root {
+  --paper: #f6f5f1;
+  --surface: #ffffff;
+  --surface-muted: #fbfaf7;
+  --line: #e6e3da;
+  --line-strong: #d5d1c5;
+  --ink: #1d2320;
+  --ink-2: #3f4642;
+  --ink-3: #7a7c74;
+  --teal: #0f766e;
+  --teal-dark: #0b5d57;
+  --teal-wash: #e5f3f0;
+  --serif: 'Iowan Old Style', 'Palatino Linotype', Palatino, Georgia, serif;
+  --sans: 'Avenir Next', 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif;
+  --mono: 'SF Mono', ui-monospace, Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font: 14px/1.5 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+h1, h2, h3, p, dl, dd { margin: 0; }
+button, input, select { font: inherit; color: inherit; }
+table { border-collapse: collapse; }
+a { color: inherit; }
+:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }

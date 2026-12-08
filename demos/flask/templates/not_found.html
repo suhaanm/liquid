@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="panel empty-state">
+  <p class="empty-state__code">404</p>
+  <h2 class="empty-state__title">{{ title }}</h2>
+  <p class="empty-state__text">{{ message }}</p>
+  <div class="empty-state__actions">
+    <a class="btn btn-secondary" href="/orders">Go to {{ ui.orders_label | lower }}</a>
+    <a class="btn btn-primary" href="/">Back to Overview</a>
+  </div>
+</section>
+{% endblock %}

@@ -1,0 +1,13 @@
+{%- from "macros.html" import order_cell, sort_header with context -%}
+{%- for o in orders %}
+<tr class="{{ 'sales-grid__row' if v2 else 'orders-table__row' }}" data-href="/orders/{{ o.id }}" data-order-id="{{ o.id }}" tabindex="0">
+  {%- for col in columns %}{{ order_cell(col, o) }}{% endfor %}
+</tr>
+{%- else %}
+<tr class="empty-row"><td colspan="{{ columns | length }}">No orders match your filters.</td></tr>
+{%- endfor %}
+{%- if oob %}
+<template><thead id="{{ ui.head_id }}" hx-swap-oob="true"><tr>{% for col in columns %}{{ sort_header(col, state, ui) }}{% endfor %}</tr></thead></template>
+<template><div id="orders-sort-state" hx-swap-oob="true"><input type="hidden" name="sort" value="{{ state.sort }}"><input type="hidden" name="dir" value="{{ state.dir }}"></div></template>
+<template><span id="{{ ui.count_id }}" hx-swap-oob="true">{{ orders | length }} {{ 'order' if orders | length == 1 else 'orders' }}</span></template>
+{%- endif %}

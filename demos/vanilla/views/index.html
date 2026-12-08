@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en" data-demo-version="{{version}}">
+<head>
+<!--#include head-->
+  <title>Overview · Ops Desk</title>
+</head>
+<body class="app">
+<!--#include sidebar-->
+    <div class="app__main">
+      <header class="topbar">
+        <h1 class="topbar__title">Overview</h1>
+<!--#include topbar-user-->
+      </header>
+      <main class="page">
+        <section class="stats" aria-label="Key figures">
+          <article class="stat-card">
+            <h2 class="stat-card__label">Revenue</h2>
+            <p class="stat-card__value" data-stat="revenue">&mdash;</p>
+            <p class="stat-card__meta">Excludes refunded orders</p>
+          </article>
+          <article class="stat-card">
+            <h2 class="stat-card__label">Pending</h2>
+            <p class="stat-card__value" data-stat="pending">&mdash;</p>
+            <p class="stat-card__meta">Awaiting payment</p>
+          </article>
+          <article class="stat-card">
+            <h2 class="stat-card__label">Shipped</h2>
+            <p class="stat-card__value" data-stat="shipped">&mdash;</p>
+            <p class="stat-card__meta">On their way or delivered</p>
+          </article>
+          <article class="stat-card">
+            <h2 class="stat-card__label">Average order</h2>
+            <p class="stat-card__value" data-stat="avgOrder">&mdash;</p>
+            <p class="stat-card__meta">Across non-refunded orders</p>
+          </article>
+        </section>
+
+        <div class="page__columns">
+          <section class="card recent-orders">
+            <header class="card__header">
+              <h2 class="card__title">Recent orders</h2>
+              <a class="card__action" href="/orders">View all</a>
+            </header>
+            <table class="recent-orders__table">
+              <thead>
+                <tr>
+                  <th class="recent-orders__heading">Order</th>
+                  <th class="recent-orders__heading">Customer</th>
+                  <th class="recent-orders__heading">Status</th>
+                  <th class="recent-orders__heading">Date</th>
+                  <th class="recent-orders__heading recent-orders__heading--numeric">Amount</th>
+                </tr>
+              </thead>
+              <tbody class="recent-orders__body">
+                <tr><td class="recent-orders__empty" colspan="5">Loading orders…</td></tr>
+              </tbody>
+            </table>
+          </section>
+
+          <section class="card activity" aria-live="polite">
+            <header class="card__header">
+              <h2 class="card__title">Activity</h2>
+              <span class="activity__live"><span class="activity__pulse" aria-hidden="true"></span>Live</span>
+            </header>
+            <ol class="activity__list">
+              <li class="activity__item activity__item--placeholder">Loading activity…</li>
+            </ol>
+          </section>
+        </div>
+      </main>
+    </div>
+  <script type="module" src="/assets/js/overview.js"></script>
+</body>
+</html>

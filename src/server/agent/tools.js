@@ -1,0 +1,251 @@
+// The agent's tools, defined once and adapted to each provider. Handlers return text for the model.
+import { z } from 'zod';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pageDom } from './pagedom.js';
+import { formatReport } from './prompt.js';
+
+const anchorShape = z.object({ selector: z.string(), text: z.string().optional().describe('an element matching selector must contain this text, e.g. a column header label the change relies on'), description: z.string().optional(), route: z.string().optional() });
+const checkShape = z.object({
+  type: z.enum(['exists', 'absent', 'count', 'text', 'visible', 'hidden', 'style', 'attr', 'js']),
+  selector: z.string().optional(), description: z.string().optional(), route: z.string().optional(),
+  contains: z.string().optional(), equals: z.union([z.string(), z.number()]).optional(), matches: z.string().optional(),
+  min: z.number().optional(), max: z.number().optional(), property: z.string().optional(), name: z.string().optional(), code: z.string().optional(),
+});
+const serverFnShape = z.object({ name: z.string(), description: z.string().optional(), code: z.string(), schedule: z.string().optional(), timezone: z.string().optional() });
+
+export const changeShape = {
+  title: z.string().describe('2-6 words, sentence case'),
+  summary: z.string().describe('one plain sentence for the person'),
+  routes: z.array(z.string()).describe('path patterns where the change runs, e.g. ["/orders", "/orders/*"] or ["**"]'),
+  css: z.string().optional().describe('stylesheet active while the change runs'),
+  js: z.string().optional().describe('body of async function (ctx) { ... }'),
+  anchors: z.array(anchorShape).optional().describe('host-app elements the change depends on'),
+  checks: z.array(checkShape).optional().describe('1-4 assertions proving it works on the current page'),
+  server: z.array(serverFnShape).optional().describe('sandboxed server functions'),
+};
+
+const STEP = {
+  inspect_page: (a) => ({ label: 'Looking closer at the page', detail: a.selector }),
+  find_elements: (a) => ({ label: `Finding “${String(a.text).slice(0, 40)}”` }),
+  list_api_calls: () => ({ label: 'Checking the app’s data' }),
+  get_api_call: (a) => ({ label: 'Reading the app’s data', detail: a.path }),
+  read_change: () => ({ label: 'Reading your existing change' }),
+  test_server_function: (a) => ({ label: `Testing server function`, detail: a.name }),
+  describe_data: (a) => ({ label: 'Looking at the data', detail: a.table || a.connector }),
+  query_data: (a) => ({ label: 'Querying the data', detail: a.connector }),
+  read_file: (a) => ({ label: 'Reading the app’s code', detail: a.path }),
+  search_code: (a) => ({ label: 'Searching the app’s code', detail: a.pattern }),
+  list_files: (a) => ({ label: 'Looking through the app’s files', detail: a.pattern }),
+};
+
+export function stepFor(name, args) {
+  const f = STEP[name];
+  return f ? f(args || {}) : null;
+}
+
+// deps: { emit, submit(change) -> Promise<string>, ask(question, options) -> Promise<string>, cannot(reason, request) -> string,
+//         testFn({name, code, input}) -> Promise<object>, existing: [], getChangeCode(id) -> object|null, serverFunctions: bool }
+export function makeTools(run, deps) {
+  let page = null;
+  const dom = () => (page ||= pageDom(run.context && run.context.snapshot));
+  const endpoints = (run.context && run.context.endpoints) || [];
+  const tools = [
+    {
+      name: 'inspect_page',
+      description: 'Show the snapshot HTML of elements matching a CSS selector (">>>" pierces shadow roots, as in the live page). Use it to see structure, classes and attributes before writing selectors, and to check a selector matches what you expect.',
+      shape: { selector: z.string(), limit: z.number().optional().describe('max elements to show, default 3') },
+      handler: async ({ selector, limit }) => {
+        const r = dom().inspect(selector, { limit: Math.min(10, limit || 3) });
+        return r.count ? `${r.count} match${r.count === 1 ? '' : 'es'}${r.note ? ` (${r.note})` : ''}:\n${r.html}` : r.hint;
+      },
+    },
+    {
+      name: 'find_elements',
+      description: 'Find the deepest elements whose text or label contains the given text. Returns a suggested selector path and HTML for each.',
+      shape: { text: z.string(), selector: z.string().optional().describe('limit the search to elements matching this selector') },
+      handler: async ({ text, selector }) => {
+        const r = dom().find(text, { selector: selector || '*' });
+        if (r.error) return r.error;
+        if (!r.count) return `No element contains "${text}". It may be rendered later, inside a canvas, or worded differently.`;
+        return r.matches.map((m, i) => `${i + 1}. ${m.path}\n${m.html}`).join('\n\n');
+      },
+    },
+    {
+      name: 'get_api_call',
+      description: 'Show the observed request/response shape and a redacted sample for one of the app\'s API endpoints (from the list in the page context).',
+      shape: { path: z.string().describe('the endpoint path, e.g. /api/orders or /api/orders/:id'), method: z.string().optional() },
+      handler: async ({ path: p, method }) => {
+        const e = endpoints.find((x) => (x.path === p || x.example === p || (x.example || '').split('?')[0] === p) && (!method || x.method === method.toUpperCase())) || endpoints.find((x) => x.path.includes(p) || (x.example || '').includes(p));
+        if (!e) return `No observed call matches ${p}. Observed: ${endpoints.map((x) => `${x.method} ${x.path}`).join(', ') || 'none'}. You can still try ctx.api.get(path) if you know the endpoint from the code.`;
+        return JSON.stringify({ method: e.method, path: e.path, example: e.example, query: e.query, status: e.status, request: e.request, responseShape: e.response, sample: e.sample }, null, 1).slice(0, 12000);
+      },
+    },
+    {
+      name: 'read_change',
+      description: 'Read the full code of one of the person\'s existing changes by title or id.',
+      shape: { id: z.string().describe('change id or exact title') },
+      handler: async ({ id }) => {
+        const c = deps.getChangeCode(id);
+        return c ? JSON.stringify(c, null, 1).slice(0, 20000) : `No change "${id}". Their changes: ${deps.existing.map((x) => x.title).join(', ') || 'none'}`;
+      },
+    },
+  ];
+  if (deps.serverFunctions) {
+    tools.push({
+      name: 'test_server_function',
+      description: 'Run a server function once in the sandbox with a test input and see its result, logs or error. Side effects (store writes, notify, email, app actions) are simulated, not performed.',
+      shape: { name: z.string(), code: z.string(), input: z.any().optional() },
+      handler: async ({ name, code, input }) => {
+        const r = await deps.testFn({ name, code, input: input ?? null });
+        return JSON.stringify(r, null, 1).slice(0, 8000);
+      },
+    });
+  }
+  if (deps.data && deps.data.connectors.length) {
+    const names = deps.data.connectors.map((c) => c.name);
+    const pick = (c) => c || names[0];
+    tools.push(
+      {
+        name: 'describe_data',
+        description: `Explore the owner-connected data (${names.join(', ')}). No table: list the tables you can use with row estimates and flags. With a table: its columns and types, links to other tables, and a few sample rows. Acts as this person.`,
+        shape: { connector: z.string().optional().describe(`one of: ${names.join(', ')}`), table: z.string().optional() },
+        handler: async ({ connector, table }) => {
+          const name = pick(connector);
+          if (!table) {
+            const r = await deps.data.run(name, { kind: 'tables' });
+            if (!r.tables.length) return `No tables in "${name}" are available to this person.`;
+            return `${r.tables.length} tables in "${name}":\n` + r.tables.map((t) => `- ${t.name}${t.rowEstimate != null ? ` (~${t.rowEstimate} rows)` : ''}${t.perPerson ? ` [per-person by ${t.perPerson.column}]` : ''}${t.writable ? ' [writable]' : ''}${t.view ? ' [view]' : ''}: ${t.columns.slice(0, 14).map((c) => c.name).join(', ')}${t.columns.length > 14 ? `, … (${t.columns.length} columns)` : ''}`).join('\n').slice(0, 14000);
+          }
+          const r = await deps.data.run(name, { kind: 'describe', table, sample: 3 });
+          return JSON.stringify(r, null, 1).slice(0, 12000);
+        },
+      },
+      {
+        name: 'query_data',
+        description: 'Run a read against a data connector as this person and see the rows (at most 20). Pass sql (one SELECT with $1-style params) or select (the structured form). Use it to check your query returns what the change needs before submitting.',
+        shape: {
+          connector: z.string().optional(),
+          sql: z.string().optional(),
+          params: z.array(z.any()).optional(),
+          select: z.object({ table: z.string(), columns: z.array(z.string()).optional(), where: z.any().optional(), orderBy: z.any().optional(), limit: z.number().optional(), groupBy: z.array(z.string()).optional(), aggregates: z.any().optional() }).optional(),
+        },
+        handler: async ({ connector, sql, params, select }) => {
+          const name = pick(connector);
+          try {
+            const r = sql ? await deps.data.run(name, { kind: 'sql', sql, params: params || [], limit: 20 }) : select ? await deps.data.run(name, { ...select, kind: 'select', limit: Math.min(select.limit || 20, 20) }) : null;
+            if (!r) return 'Pass sql or select.';
+            return JSON.stringify({ count: r.count, truncated: r.truncated, rows: r.rows }, null, 1).slice(0, 12000);
+          } catch (e) { return `Query refused or failed: ${e.message}`; }
+        },
+      },
+    );
+  }
+  tools.push(
+    {
+      name: 'submit_change',
+      description: 'Submit the complete change. It is validated, then applied as a live preview in the person\'s browser, where your anchors and checks run. Returns the test result. Fix and resubmit on failure. After a pass, finish with one short sentence and no more tool calls.',
+      shape: changeShape,
+      handler: async (args) => deps.submit(args),
+    },
+    {
+      name: 'ask_user',
+      description: 'Ask the person one short clarifying question (only when the request is genuinely ambiguous). Waits for their answer and returns it.',
+      shape: { question: z.string(), options: z.array(z.string()).optional().describe('2-4 short answers they can click') },
+      handler: async ({ question, options }) => deps.ask(question, options || []),
+    },
+    {
+      name: 'cannot_do',
+      description: 'Use when the request needs the app itself to change for everyone (backend, shared data, permissions). Explain briefly and write the request for the developer. Then stop.',
+      shape: { reason: z.string().describe('one or two sentences for the person'), request_for_developer: z.string().describe('a clear feature request the developer can act on') },
+      handler: async ({ reason, request_for_developer: req }) => deps.cannot(reason, req),
+    },
+  );
+  return tools;
+}
+
+// Read-only source tools for providers without built-in file tools (the Messages API provider).
+const SECRET_FILE = /(^|\/)(\.env[^/]*|.*\.pem|.*\.key|id_rsa[^/]*|\.npmrc|\.netrc|credentials[^/]*|secrets?[^/]*|.*\.p12|.*\.sqlite3?|.*\.db)$/i;
+const SKIP_DIR = /(^|\/)(node_modules|\.git|\.next|dist|build|\.venv|venv|__pycache__|\.liquid|coverage|\.turbo|\.cache)(\/|$)/;
+
+export function isSecretPath(p) { return SECRET_FILE.test(p) || /(^|\/)\.liquid(\/|$)/.test(p); }
+
+export function safeResolve(root, p) {
+  const abs = path.resolve(root, String(p || '.'));
+  const rel = path.relative(root, abs);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('path is outside the project');
+  if (isSecretPath(rel)) throw new Error('that file may contain secrets and is not readable');
+  return abs;
+}
+
+function walkFiles(root, dir = root, out = [], max = 4000) {
+  let entries = [];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return out; }
+  for (const e of entries) {
+    if (out.length >= max) break;
+    const abs = path.join(dir, e.name);
+    const rel = path.relative(root, abs);
+    if (SKIP_DIR.test(rel)) continue;
+    if (e.isDirectory()) walkFiles(root, abs, out, max);
+    else if (e.isFile() && !isSecretPath(rel)) out.push(rel);
+  }
+  return out;
+}
+
+function globToRegex(glob) {
+  let re = '';
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    if (c === '*' && glob[i + 1] === '*') { re += '.*'; i++; if (glob[i + 1] === '/') i++; }
+    else if (c === '*') re += '[^/]*';
+    else if (c === '?') re += '[^/]';
+    else if (c === '{') { const end = glob.indexOf('}', i); re += `(${glob.slice(i + 1, end).split(',').map((s) => s.replace(/[.+^$()|[\]\\]/g, '\\$&')).join('|')})`; i = end; }
+    else re += c.replace(/[.+^$()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`^${re}$`);
+}
+
+export function codeTools(root) {
+  return [
+    {
+      name: 'list_files',
+      description: 'List project files matching a glob (e.g. "src/**/*.tsx"). Skips node_modules, build output and secret files.',
+      shape: { pattern: z.string() },
+      handler: async ({ pattern }) => { const re = globToRegex(pattern); const files = walkFiles(root).filter((f) => re.test(f)); return files.length ? files.slice(0, 300).join('\n') + (files.length > 300 ? `\n…${files.length - 300} more` : '') : 'No files match.'; },
+    },
+    {
+      name: 'read_file',
+      description: 'Read a project file (read-only). Optional 1-based line offset and limit.',
+      shape: { path: z.string(), offset: z.number().optional(), limit: z.number().optional() },
+      handler: async ({ path: p, offset, limit }) => {
+        const abs = safeResolve(root, p);
+        const st = fs.statSync(abs);
+        if (st.size > 2_000_000) return 'File is too large to read.';
+        const lines = fs.readFileSync(abs, 'utf8').split('\n');
+        const start = Math.max(0, (offset || 1) - 1); const end = Math.min(lines.length, start + (limit || 400));
+        return lines.slice(start, end).map((l, i) => `${String(start + i + 1).padStart(5)}  ${l}`).join('\n') + (end < lines.length ? `\n… ${lines.length - end} more lines` : '');
+      },
+    },
+    {
+      name: 'search_code',
+      description: 'Search project files for a regular expression. Returns matching lines with file and line number.',
+      shape: { pattern: z.string(), glob: z.string().optional() },
+      handler: async ({ pattern, glob }) => {
+        let re; try { re = new RegExp(pattern, 'i'); } catch (e) { return `Bad regex: ${e.message}`; }
+        const g = glob ? globToRegex(glob) : null;
+        const out = [];
+        for (const f of walkFiles(root)) {
+          if (g && !g.test(f)) continue;
+          if (/\.(png|jpe?g|gif|webp|ico|woff2?|ttf|mp4|zip|pdf|lock)$/i.test(f)) continue;
+          let text; try { const abs = path.join(root, f); if (fs.statSync(abs).size > 1_000_000) continue; text = fs.readFileSync(abs, 'utf8'); } catch (_) { continue; }
+          const lines = text.split('\n');
+          for (let i = 0; i < lines.length && out.length < 200; i++) if (re.test(lines[i])) out.push(`${f}:${i + 1}: ${lines[i].trim().slice(0, 200)}`);
+          if (out.length >= 200) break;
+        }
+        return out.length ? out.join('\n') : 'No matches.';
+      },
+    },
+  ];
+}
+
+export { formatReport };

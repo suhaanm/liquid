@@ -1,0 +1,10 @@
+{
+  "name": "liquid-zoo-stress",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Liquid zoo: a dependency-free page that stresses DOM tooling (5,000 live rows, nested shadow roots, iframe form, RTL, <dialog>, sticky header, very long text).",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs"
+  }
+}

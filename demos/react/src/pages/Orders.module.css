@@ -1,0 +1,102 @@
+.page { display: flex; flex-direction: column; gap: 16px; }
+
+/* ---- v1 toolbar ---- */
+.toolbar { display: flex; align-items: center; gap: 12px; }
+.searchWrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 0 1 340px;
+  color: var(--muted);
+}
+.searchWrap svg { position: absolute; left: 12px; pointer-events: none; }
+.search {
+  width: 100%;
+  height: 38px;
+  padding: 0 12px 0 36px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--surface);
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.search:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.15); }
+
+.statusSelect {
+  height: 38px;
+  padding: 0 32px 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%237a809a' stroke-width='2.5'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E") no-repeat right 12px center;
+  appearance: none;
+  cursor: pointer;
+}
+
+/* ---- v1 table card ---- */
+.tableCard { overflow: hidden; }
+.table th:first-child, .table td:first-child { padding-left: 20px; }
+.table th:last-child, .table td:last-child { padding-right: 20px; }
+.row td { height: 52px; }
+.tableFooter {
+  padding: 12px 20px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 13px;
+  color: var(--muted);
+}
+
+/* ---- sorting (shared) ---- */
+.sortable { cursor: pointer; user-select: none; }
+.sortable:hover { color: var(--text); }
+.asc::after, .desc::after {
+  content: '';
+  display: inline-block;
+  margin-left: 6px;
+  border: 4px solid transparent;
+  vertical-align: middle;
+}
+.asc::after { border-bottom-color: currentColor; transform: translateY(-2px); }
+.desc::after { border-top-color: currentColor; transform: translateY(2px); }
+.asc, .desc { color: var(--accent) !important; }
+
+.idLink { color: inherit; text-decoration: none; }
+.idLink:hover { color: var(--accent); }
+
+/* ---- v2 panel (release 2 restructured the orders table) ---- */
+.ordersPanel { overflow: hidden; }
+.filterBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--border);
+}
+.findField {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 1 360px;
+  height: 38px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--surface-2);
+  color: var(--muted);
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.findField:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.15); background: var(--surface); }
+.findInput { flex: 1; min-width: 0; height: 100%; border: 0; background: transparent; outline: none; color: var(--text); }
+.panelScroll { overflow-x: auto; }
+.ledger th:first-child, .ledger td:first-child { padding-left: 20px; }
+.ledger th:last-child, .ledger td:last-child { padding-right: 20px; }
+.ledgerRow td { height: 50px; }
+.panelFooter {
+  display: flex;
+  justify-content: flex-end;
+  padding: 12px 20px;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+}

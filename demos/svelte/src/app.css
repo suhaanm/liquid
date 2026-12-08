@@ -1,0 +1,33 @@
+/* Global reset + tokens. Component styles are Svelte-scoped (hashed svelte-* classes). */
+:root {
+  --bg: #0d0f13;
+  --rail: #0a0c0f;
+  --panel: #15181e;
+  --panel-2: #1b1f27;
+  --panel-3: #222733;
+  --line: #262b35;
+  --line-2: #323845;
+  --text: #e7e9ef;
+  --text-2: #b3b8c5;
+  --muted: #7c8394;
+  --amber: #f5a524;
+  --amber-2: #ffbe4d;
+  --amber-ink: #1a1203;
+  --sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif;
+  --mono: 'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace;
+  color-scheme: dark;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+h1, h2, h3, p, dl, dd { margin: 0; }
+button, input, select { font: inherit; color: inherit; }
+table { border-collapse: collapse; }
+a { color: inherit; }
+::selection { background: rgba(245, 165, 36, 0.35); }
+:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }

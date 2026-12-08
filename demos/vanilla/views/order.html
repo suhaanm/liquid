@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en" data-demo-version="{{version}}">
+<head>
+<!--#include head-->
+  <title>{{orderId}} · Orders · Ops Desk</title>
+</head>
+<body class="app">
+<!--#include sidebar-->
+    <div class="app__main">
+      <header class="topbar">
+        <h1 class="topbar__title">Order details</h1>
+<!--#include topbar-user-->
+      </header>
+      <main class="page order-detail" data-order-id="{{orderId}}">
+        <a class="back-link" href="/orders">
+          <svg class="back-link__icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M12 5 7 10l5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          Back to orders
+        </a>
+
+        <header class="order-header">
+          <div class="order-header__info">
+            <div class="order-header__title-row">
+              <h2 class="order-header__id">{{orderId}}</h2>
+              <span class="order-header__status"></span>
+            </div>
+            <p class="order-header__meta">Loading order…</p>
+          </div>
+          <button class="button button--primary order-header__ship" type="button" hidden>
+            <svg class="button__icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 5.5h9v7h-9zM11.5 8h3l2.5 2.5v2h-5.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><circle cx="6" cy="14.5" r="1.5" fill="currentColor"/><circle cx="14" cy="14.5" r="1.5" fill="currentColor"/></svg>
+            <span class="button__label">Mark as shipped</span>
+          </button>
+        </header>
+
+        <p class="notice notice--error" hidden></p>
+
+        <div class="order-detail__grid">
+          <section class="card customer-card">
+            <header class="card__header"><h3 class="card__title">Customer</h3></header>
+            <dl class="customer-card__list">
+              <div class="customer-card__row"><dt class="customer-card__term">Name</dt><dd class="customer-card__value" data-field="name">&mdash;</dd></div>
+              <div class="customer-card__row"><dt class="customer-card__term">Email</dt><dd class="customer-card__value" data-field="email">&mdash;</dd></div>
+              <div class="customer-card__row"><dt class="customer-card__term">Company</dt><dd class="customer-card__value" data-field="company">&mdash;</dd></div>
+              <div class="customer-card__row"><dt class="customer-card__term">Country</dt><dd class="customer-card__value" data-field="country">&mdash;</dd></div>
+            </dl>
+          </section>
+
+          <section class="card items-card">
+            <header class="card__header"><h3 class="card__title">Items</h3></header>
+            <table class="items-table">
+              <thead>
+                <tr>
+                  <th class="items-table__heading">Item</th>
+                  <th class="items-table__heading">SKU</th>
+                  <th class="items-table__heading items-table__heading--numeric">Qty</th>
+                  <th class="items-table__heading items-table__heading--numeric">Price</th>
+                  <th class="items-table__heading items-table__heading--numeric">Line total</th>
+                </tr>
+              </thead>
+              <tbody class="items-table__body"></tbody>
+              <tfoot>
+                <tr class="items-table__total">
+                  <td class="items-table__cell" colspan="4">Order total</td>
+                  <td class="items-table__cell items-table__cell--numeric" data-field="total">&mdash;</td>
+                </tr>
+              </tfoot>
+            </table>
+          </section>
+        </div>
+      </main>
+    </div>
+  <script type="module" src="/assets/js/order.js"></script>
+</body>
+</html>

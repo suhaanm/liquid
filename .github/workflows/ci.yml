@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Node ${{ matrix.node }} · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, node: 22 }
+          - { os: ubuntu-latest, node: 24 }
+          - { os: macos-latest, node: 24 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Install Chromium for the browser suites
+        run: npx playwright install --with-deps chromium
+      - name: Fast tests (unit, sandbox, providers, API edge cases, data, liquid init, AI settings)
+        run: npm test
+      - name: Change runtime in a real browser
+        run: node test/runtime.test.mjs
+      - name: Dashboard AI settings in a real browser
+        run: node test/e2e-dashboard-ai.mjs
+      - name: Deployed-server flow with a non-Claude model
+        run: node test/e2e-deploy.mjs
+      - name: The npm package, installed with install.sh
+        run: node test/package.test.mjs
+
+  postgres:
+    name: Data connectors · Postgres
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: node test/data.test.mjs
+        env:
+          PG_TEST_URL: postgres://postgres:postgres@localhost:5432/postgres
+
+  installer:
+    name: install.sh · shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck install.sh
+      - run: sh -n install.sh && dash -n install.sh
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: liquid:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Run the image and check it serves
+        run: |
+          docker run -d --name liquid -p 4400:4400 -e LIQUID_ADMIN_TOKEN=ci-token -e LIQUID_ORIGINS=https://app.example.com liquid:ci
+          for i in $(seq 1 30); do curl -fsS http://localhost:4400/health && break; sleep 1; done
+          curl -fsS http://localhost:4400/health | grep -q "\"version\":\"$(node -p 'require("./package.json").version')\""
+          curl -fsS -o /dev/null http://localhost:4400/liquid.js
+          curl -fsS -o /dev/null http://localhost:4400/dashboard
+          curl -fsS -H 'Authorization: Bearer ci-token' http://localhost:4400/v1/admin/overview | grep -q aiProblem
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Origin: https://evil.example' http://localhost:4400/v1/session -X POST)" = 403
+          docker logs liquid

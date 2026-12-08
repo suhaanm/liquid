@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block content %}
+<form class="panel settings-form" method="post" action="/settings"
+      hx-post="/settings" hx-target="#settings-status" hx-swap="innerHTML">
+  <header class="panel__header">
+    <div>
+      <h2 class="panel__title">Preferences</h2>
+      <p class="panel__subtitle">How Ops Desk looks and notifies you.</p>
+    </div>
+  </header>
+  <div class="form-body">
+    <div class="form-field">
+      <label for="display-name" class="form-label">Display name</label>
+      <input type="text" id="display-name" name="displayName" class="text-input" value="{{ form.displayName if form else current_user.name }}" autocomplete="name">
+    </div>
+    <div class="form-field form-field--inline">
+      <input type="checkbox" id="email-notifications" name="emailNotifications" class="checkbox"{% if not form or form.emailNotifications %} checked{% endif %}>
+      <label for="email-notifications" class="form-label">Email notifications</label>
+      <p class="form-hint">Get an email when an order needs attention.</p>
+    </div>
+    <div class="form-field">
+      <label for="timezone" class="form-label">Timezone</label>
+      <select id="timezone" name="timezone" class="select-input">
+        {% for tz in timezones %}<option value="{{ tz }}"{% if form and form.timezone == tz %} selected{% endif %}>{{ tz }}</option>{% endfor %}
+      </select>
+    </div>
+  </div>
+  <footer class="form-actions">
+    <button type="submit" class="btn btn-primary save-button">Save</button>
+    <span id="settings-status" class="save-status" role="status" aria-live="polite">{% if saved %}{% include "partials/settings_status.html" %}{% endif %}</span>
+  </footer>
+</form>
+{% endblock %}

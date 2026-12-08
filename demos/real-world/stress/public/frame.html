@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Support request</title>
+  <link rel="stylesheet" href="/frame.css" />
+</head>
+<body>
+  <form class="frame-card" method="post" action="/frame/submit" id="support-form">
+    <p class="eyebrow">Support desk</p>
+    <h1>Open a support request</h1>
+    <div class="row">
+      <label>Full name<input name="name" required autocomplete="off" placeholder="Jane Doe" /></label>
+      <label>Email<input name="email" type="email" required autocomplete="off" placeholder="jane@example.test" /></label>
+    </div>
+    <div class="row">
+      <label>Topic
+        <select name="topic">
+          <option>Billing</option>
+          <option>Bug report</option>
+          <option>Feature request</option>
+          <option>Account access</option>
+        </select>
+      </label>
+      <label>Order number<input name="order" inputmode="numeric" placeholder="Optional" /></label>
+    </div>
+    <fieldset>
+      <legend>Priority</legend>
+      <label class="inline"><input type="radio" name="priority" value="low" /> Low</label>
+      <label class="inline"><input type="radio" name="priority" value="normal" checked /> Normal</label>
+      <label class="inline"><input type="radio" name="priority" value="urgent" /> Urgent</label>
+    </fieldset>
+    <label>Message<textarea name="message" rows="4" required placeholder="What happened?"></textarea></label>
+    <label class="inline"><input type="checkbox" name="copy" value="yes" checked /> Email me a copy</label>
+    <button type="submit">Send request</button>
+  </form>
+</body>
+</html>

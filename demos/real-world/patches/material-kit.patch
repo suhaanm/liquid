@@ -1,0 +1,43 @@
+diff --git a/.env.local b/.env.local
+new file mode 100644
+index 0000000..22bdd72
+--- /dev/null
++++ b/.env.local
+@@ -0,0 +1,4 @@
++# Liquid zoo: local, non-secret values so the app runs offline with no accounts.
++NEXT_PUBLIC_SITE_URL=http://localhost:5203
++NEXT_PUBLIC_LOG_LEVEL=ALL
++NEXT_TELEMETRY_DISABLED=1
+diff --git a/src/app/layout.tsx b/src/app/layout.tsx
+index f3f5d4c..e229334 100644
+--- a/src/app/layout.tsx
++++ b/src/app/layout.tsx
+@@ -1,5 +1,6 @@
+ import * as React from 'react';
+ import type { Viewport } from 'next';
++import Script from 'next/script';
+ 
+ import '@/styles/global.css';
+ 
+@@ -17,6 +18,8 @@ export default function Layout({ children }: LayoutProps): React.JSX.Element {
+   return (
+     <html lang="en">
+       <body>
++        {/* Liquid zoo: widget tag (next/script injects it into <head> after hydration) */}
++        <Script src="http://localhost:4400/liquid.js" data-project="material-kit" strategy="afterInteractive" />
+         <LocalizationProvider>
+           <UserProvider>
+             <ThemeProvider>{children}</ThemeProvider>
+diff --git a/start.sh b/start.sh
+new file mode 100755
+index 0000000..d05a60b
+--- /dev/null
++++ b/start.sh
+@@ -0,0 +1,7 @@
++#!/bin/sh
++# Liquid zoo: material-kit (Next.js App Router + MUI/emotion) on http://localhost:5203
++set -e
++cd "$(dirname "$0")"
++[ -d node_modules ] || npx -y pnpm@12 install --frozen-lockfile --config.strict-dep-builds=false
++export NEXT_TELEMETRY_DISABLED=1
++exec ./node_modules/.bin/next dev -p 5203

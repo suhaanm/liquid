@@ -1,0 +1,13 @@
+{
+  "name": "ops-desk-vanilla",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Ops Desk demo: multi-page static HTML + vanilla JS (BEM), with the shared API, on port 5101",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

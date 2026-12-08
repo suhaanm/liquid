@@ -1,0 +1,22 @@
+{%- from "macros.html" import badge with context -%}
+<div class="order-header" id="order-header">
+  <div class="order-header__main">
+    <div class="order-header__title">
+      <h2 class="order-id">{{ order.id }}</h2>
+      {{ badge(order.status) }}
+    </div>
+    <p class="order-header__meta">Placed {{ order.createdAt | datetime }} · {{ order.channel | capitalize }} order · {{ order['items'] | length }} {{ 'item' if order['items'] | length == 1 else 'items' }}</p>
+  </div>
+  <div class="order-header__actions">
+    {%- if order.status != 'shipped' %}
+    <form method="post" action="/orders/{{ order.id }}/ship" hx-post="/orders/{{ order.id }}/ship" hx-target="#order-header" hx-swap="outerHTML">
+      <button type="submit" class="btn btn-primary ship-button">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 3h15v13H1z"/><path d="M16 8h4l3 3v5h-7z"/><circle cx="5.5" cy="18.5" r="2.5"/><circle cx="18.5" cy="18.5" r="2.5"/></svg>
+        Mark as shipped
+      </button>
+    </form>
+    {%- elif just_shipped %}
+    <p class="ship-note" role="status">Marked as shipped</p>
+    {%- endif %}
+  </div>
+</div>

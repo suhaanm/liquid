@@ -1,0 +1,87 @@
+diff --git a/.gitignore b/.gitignore
+index be3a7b5..dbb6346 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -24,3 +24,4 @@ __pycache__
+ /bakerydemo/cache
+ !.gitignore
+ bakerydemo/collect_static
++.liquid/
+diff --git a/bakerydemo/base/wagtail_hooks.py b/bakerydemo/base/wagtail_hooks.py
+index 97ea229..5cbeded 100644
+--- a/bakerydemo/base/wagtail_hooks.py
++++ b/bakerydemo/base/wagtail_hooks.py
+@@ -92,3 +92,24 @@ class BakerySnippetViewSetGroup(SnippetViewSetGroup):
+ # When using a SnippetViewSetGroup class to group several SnippetViewSet classes together,
+ # you only need to register the SnippetViewSetGroup class with Wagtail:
+ register_snippet(BakerySnippetViewSetGroup)
++
++# Liquid in the Wagtail admin: each editor can reshape it by asking (added by `liquid init`)
++from django.http import JsonResponse as _LiquidJson
++from django.urls import path as _liquid_path, reverse as _liquid_reverse
++from django.utils.html import format_html as _liquid_html
++from wagtail import hooks as _liquid_hooks
++
++
++def _liquid_identity(request):
++    u = request.user
++    return _LiquidJson({"id": str(u.pk), "name": u.get_full_name() or u.get_username(), "email": u.email or None})
++
++
++@_liquid_hooks.register("register_admin_urls")
++def _liquid_urls():
++    return [_liquid_path("liquid/identity/", _liquid_identity, name="liquid_identity")]
++
++
++@_liquid_hooks.register("insert_global_admin_js")
++def _liquid_script():
++    return _liquid_html('<script src="{}/liquid.js" data-project="{}" data-identity="{}" async></script>', "http://localhost:4430", "bakerydemo-admin", _liquid_reverse("liquid_identity"))
+diff --git a/bakerydemo/templates/base.html b/bakerydemo/templates/base.html
+index 7a2bc5e..a3ae866 100755
+--- a/bakerydemo/templates/base.html
++++ b/bakerydemo/templates/base.html
+@@ -55,6 +55,7 @@
+         <link rel="stylesheet" href="{% static 'css/bootstrap.min.css' %}">
+         <link rel="stylesheet" href="{% static 'css/font-marcellus.css' %}">
+         <link rel="stylesheet" href="{% static 'css/main.css' %}">
++        <script src="http://localhost:4430/liquid.js" data-project="bakerydemo" {% if request.user.is_authenticated %}data-user-id="{{ request.user.pk }}" data-user-name="{{ request.user.get_full_name|default:request.user.get_username }}" data-user-email="{{ request.user.email }}"{% endif %} async></script>
+     </head>
+ 
+     <body class="{% block body_class %}template-{{ self.get_verbose_name|slugify }}{% endblock %}">
+diff --git a/liquid.config.json b/liquid.config.json
+new file mode 100644
+index 0000000..a8aa59e
+--- /dev/null
++++ b/liquid.config.json
+@@ -0,0 +1,31 @@
++{
++  "project": "bakerydemo",
++  "port": 4430,
++  "identity": {
++    "mode": "open",
++    "owners": [
++      "3"
++    ]
++  },
++  "functions": {
++    "allowHosts": []
++  },
++  "projects": {
++    "bakerydemo": {
++      "source": {
++        "root": "."
++      }
++    },
++    "bakerydemo-admin": {
++      "source": {
++        "root": "."
++      }
++    }
++  },
++  "connectors": {
++    "app": {
++      "url": "env:DATABASE_URL",
++      "description": "Django + Wagtail database"
++    }
++  }
++}

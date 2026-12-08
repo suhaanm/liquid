@@ -1,0 +1,59 @@
+# Dependencies and builds
+node_modules/
+dist/
+*.tgz
+.npm-cache/
+
+# Liquid's local data (database, admin token, snapshots)
+.liquid/
+*.db
+*.db-shm
+*.db-wal
+
+# Environments and secrets
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Framework build output in the demo apps
+.next/
+.angular/
+.svelte-kit/
+.astro/
+.docusaurus/
+build/
+out/
+coverage/
+test-results/
+playwright-report/
+
+# Demo and test scratch
+demos/.logs/
+demos/.promo-repo/
+demos/real-world/.logs/
+demos/real-world/.pgdata/
+demos/real-world/django-admin/seed.json
+demos/real-world/django-admin/db.sqlite3
+# Third-party apps cloned by `node demos/real-world/clones.mjs` (patched, not vendored)
+demos/real-world/shadcn-admin/
+demos/real-world/mosaic/
+demos/real-world/material-kit/
+demos/real-world/medusa/
+demos/real-world/bakerydemo/
+
+# Private notes kept out of the public repository
+docs/liquid-software-review.html
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.log
+*.swp
+
+# Local tool settings
+.claude/

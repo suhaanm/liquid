@@ -1,0 +1,27 @@
+[
+  {
+    "name": "shadcn-admin",
+    "repo": "https://github.com/satnaing/shadcn-admin",
+    "commit": "de00d9aecf83d50a2aba9770fdf25c4811b39281"
+  },
+  {
+    "name": "mosaic",
+    "repo": "https://github.com/cruip/tailwind-dashboard-template",
+    "commit": "173f64183e3f5488e8e22d3a3f6a8de75bf63d7a"
+  },
+  {
+    "name": "material-kit",
+    "repo": "https://github.com/devias-io/material-kit-react",
+    "commit": "6423e1a2f092c50d7e1e22f3e43344df02af41de"
+  },
+  {
+    "name": "medusa",
+    "repo": "https://github.com/medusajs/dtc-starter",
+    "commit": "e28c34a1707b413d3af5cf808a683a22c750f729"
+  },
+  {
+    "name": "bakerydemo",
+    "repo": "https://github.com/wagtail/bakerydemo",
+    "commit": "890285b95dcf980215ab9e9942d64ed2b47c48c3"
+  }
+]

@@ -1,0 +1,101 @@
+.settings-card {
+  max-width: 640px;
+  background: var(--od-surface);
+  border: 1px solid var(--od-border);
+  border-radius: var(--od-radius);
+  box-shadow: var(--od-shadow);
+}
+
+.settings-card__head {
+  padding: 18px 24px;
+  border-bottom: 1px solid var(--od-border);
+}
+
+.settings-card__head h2 {
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.settings-card__head p {
+  margin-top: 2px;
+  color: var(--od-muted);
+}
+
+.settings-card__body {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding: 22px 24px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field--inline {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.field__label {
+  font-weight: 600;
+}
+
+.field__hint {
+  color: var(--od-muted);
+  font-size: 13px;
+}
+
+.field__control {
+  height: 40px;
+  padding: 0 12px;
+  background: var(--od-surface);
+  border: 1px solid var(--od-border-strong);
+  border-radius: 8px;
+  outline: none;
+}
+
+.field__control:focus {
+  border-color: var(--od-primary);
+  box-shadow: 0 0 0 3px rgba(13, 124, 102, 0.15);
+}
+
+.field__check {
+  width: 16px;
+  height: 16px;
+  margin-top: 3px;
+  accent-color: var(--od-primary);
+}
+
+.settings-card__foot {
+  display: flex;
+  justify-content: flex-end;
+  padding: 14px 24px;
+  background: #faf9f5;
+  border-top: 1px solid var(--od-border);
+  border-radius: 0 0 var(--od-radius) var(--od-radius);
+}
+
+.save-button {
+  min-width: 96px;
+  height: 38px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--od-primary);
+  color: #fff;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.save-button:hover {
+  background: var(--od-primary-strong);
+}
+
+.save-button--done,
+.save-button--done:hover {
+  background: #22a06b;
+}

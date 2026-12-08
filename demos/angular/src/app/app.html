@@ -1,0 +1,59 @@
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="brand__mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5z" />
+          <path d="m8.5 12 2.5 2.5 4.5-5" />
+        </svg>
+      </span>
+      <span class="brand__name">Ops Desk</span>
+    </div>
+
+    <nav class="nav" aria-label="Main">
+      <a class="nav__link" routerLink="/" routerLinkActive="nav__link--active" [routerLinkActiveOptions]="{ exact: true }" ariaCurrentWhenActive="page">
+        <svg class="nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="9" rx="1.5" /><rect x="14" y="3" width="7" height="5" rx="1.5" /><rect x="14" y="12" width="7" height="9" rx="1.5" /><rect x="3" y="16" width="7" height="5" rx="1.5" />
+        </svg>
+        <span>Overview</span>
+      </a>
+      <a class="nav__link" routerLink="/orders" routerLinkActive="nav__link--active" ariaCurrentWhenActive="page">
+        <svg class="nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6 2h12l2 5H4z" /><path d="M4 7h16v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" /><path d="M9.5 12h5" />
+        </svg>
+        <span>{{ ordersLabel }}</span>
+      </a>
+      <a class="nav__link" routerLink="/settings" routerLinkActive="nav__link--active" ariaCurrentWhenActive="page">
+        <svg class="nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 6h10" /><path d="M18 6h2" /><circle cx="16" cy="6" r="2" /><path d="M4 12h4" /><path d="M12 12h8" /><circle cx="10" cy="12" r="2" /><path d="M4 18h12" /><path d="M20 18h0" /><circle cx="18" cy="18" r="2" />
+        </svg>
+        <span>Settings</span>
+      </a>
+    </nav>
+
+    <div class="sidebar__foot">
+      <span class="status-dot" aria-hidden="true"></span>
+      <div>
+        <p class="sidebar__foot-title">All systems normal</p>
+        <p class="sidebar__foot-sub">Warehouse sync 2 min ago</p>
+      </div>
+    </div>
+  </aside>
+
+  <div class="workspace">
+    <header class="topbar">
+      <h1 class="topbar__title">{{ heading() }}</h1>
+      <div class="topbar__user">
+        <div class="topbar__who">
+          <span class="topbar__name">{{ user()?.name ?? 'Signed out' }}</span>
+          <span class="topbar__role">{{ user()?.role === 'ops' ? 'Operations' : user()?.role }}</span>
+        </div>
+        <span class="avatar" aria-hidden="true">{{ initials() }}</span>
+      </div>
+    </header>
+
+    <main class="content">
+      <router-outlet />
+    </main>
+  </div>
+</div>

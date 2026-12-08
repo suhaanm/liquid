@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% from "macros.html" import badge with context %}
+{% block content %}
+<section class="stat-grid" aria-label="Key figures">
+  <article class="stat-card">
+    <p class="stat-card__label">Revenue</p>
+    <p class="stat-card__value">{{ stats.revenue | money }}</p>
+    <p class="stat-card__meta">Excludes refunded orders</p>
+  </article>
+  <article class="stat-card">
+    <p class="stat-card__label">Pending</p>
+    <p class="stat-card__value">{{ stats.pending }}</p>
+    <p class="stat-card__meta">Awaiting payment</p>
+  </article>
+  <article class="stat-card">
+    <p class="stat-card__label">Shipped</p>
+    <p class="stat-card__value">{{ stats.shipped }}</p>
+    <p class="stat-card__meta">{{ stats.paid }} paid, ready to ship</p>
+  </article>
+  <article class="stat-card">
+    <p class="stat-card__label">Average order</p>
+    <p class="stat-card__value">{{ stats.avgOrder | money }}</p>
+    <p class="stat-card__meta">Across non-refunded orders</p>
+  </article>
+</section>
+
+<div class="overview-grid">
+  <section class="panel activity-panel">
+    <header class="panel__header">
+      <h2 class="panel__title">Activity</h2>
+      <span class="live-indicator"><span class="live-indicator__dot" aria-hidden="true"></span>Live</span>
+    </header>
+    <ul class="activity-list" id="activity-feed" aria-live="polite"
+        hx-get="/partials/activity" hx-trigger="every 5s" hx-swap="innerHTML">
+      {% include "partials/activity.html" %}
+    </ul>
+  </section>
+
+  <section class="panel recent-panel">
+    <header class="panel__header">
+      <h2 class="panel__title">Recent orders</h2>
+      <a class="panel__link" href="/orders">View all</a>
+    </header>
+    <div class="table-scroll">
+      <table class="data-table recent-table">
+        <thead>
+          <tr><th scope="col">Order</th><th scope="col">Customer</th><th scope="col">Status</th><th scope="col">Date</th><th scope="col" class="num">Amount</th></tr>
+        </thead>
+        <tbody>
+          {% for o in recent %}
+          <tr class="recent-table__row" data-href="/orders/{{ o.id }}" tabindex="0">
+            <td class="cell-id"><a class="order-link" href="/orders/{{ o.id }}">{{ o.id }}</a></td>
+            <td>{{ o.customer.name }}</td>
+            <td>{{ badge(o.status) }}</td>
+            <td><time datetime="{{ o.createdAt }}">{{ o.createdAt | date }}</time></td>
+            <td class="num">{{ o.amount | money }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+</div>
+{% endblock %}

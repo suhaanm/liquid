@@ -1,0 +1,194 @@
+diff --git a/.gitignore b/.gitignore
+index 0e3a4f8..929b667 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -54,4 +54,5 @@ yarn-error.log*
+ .Trashes
+ ehthumbs.db
+ Thumbs.db
+-**/.DS_Store
+\ No newline at end of file
++**/.DS_Store
++.liquid/
+diff --git a/apps/backend/medusa-config.ts b/apps/backend/medusa-config.ts
+index 8667bf8..f50d576 100644
+--- a/apps/backend/medusa-config.ts
++++ b/apps/backend/medusa-config.ts
+@@ -2,7 +2,16 @@ import { loadEnv, defineConfig } from '@medusajs/framework/utils'
+ 
+ loadEnv(process.env.NODE_ENV || 'development', process.cwd())
+ 
++// Liquid in the admin: each person can reshape it by asking (added by `liquid init`)
++const liquidAdmin = { name: "liquid", transformIndexHtml: (html: string) => html.replace("</head>", '<script src="http://localhost:4420/liquid.js" data-project="backend" data-identity="/admin/users/me" async></script></head>') }
++
+ module.exports = defineConfig({
++  admin: {
++    vite: (config: any) => ({ ...config, plugins: [...(config.plugins || []), liquidAdmin] }),
++  },
++  // Medusa Cloud's admin plugin is loaded by default but isn't reachable from this pnpm workspace; this local
++  // test install doesn't use Cloud, so it is switched off.
++  plugins: [{ resolve: "@medusajs/cloud", options: { disabled: true } }],
+   projectConfig: {
+     databaseUrl: process.env.DATABASE_URL,
+     http: {
+diff --git a/apps/storefront/src/app/api/liquid/identity/route.ts b/apps/storefront/src/app/api/liquid/identity/route.ts
+new file mode 100644
+index 0000000..cb2d19e
+--- /dev/null
++++ b/apps/storefront/src/app/api/liquid/identity/route.ts
+@@ -0,0 +1,13 @@
++import { retrieveCustomer } from "@lib/data/customer"
++
++// Tells Liquid which customer is signed in, so their changes follow them across devices.
++export async function GET() {
++  const customer = await retrieveCustomer().catch(() => null)
++  if (!customer) return Response.json({ user: null }) // signed out: 200 keeps the browser console clean
++  return Response.json({
++    id: customer.id,
++    email: customer.email,
++    first_name: customer.first_name,
++    last_name: customer.last_name,
++  })
++}
+diff --git a/apps/storefront/src/app/layout.tsx b/apps/storefront/src/app/layout.tsx
+index 98edef3..ed2cdd7 100644
+--- a/apps/storefront/src/app/layout.tsx
++++ b/apps/storefront/src/app/layout.tsx
+@@ -1,6 +1,7 @@
+ import { getBaseURL } from "@lib/util/env"
+ import { Metadata } from "next"
+ import "styles/globals.css"
++import Script from "next/script"
+ 
+ export const metadata: Metadata = {
+   metadataBase: new URL(getBaseURL()),
+@@ -14,6 +15,7 @@ export default function RootLayout(props: { children: React.ReactNode }) {
+       </head>
+       <body>
+         <main className="relative">{props.children}</main>
++        <Script src="http://localhost:4420/liquid.js" data-project="storefront" data-identity="/api/liquid/identity" strategy="afterInteractive" />
+       </body>
+     </html>
+   )
+diff --git a/liquid.config.json b/liquid.config.json
+new file mode 100644
+index 0000000..98a0bc6
+--- /dev/null
++++ b/liquid.config.json
+@@ -0,0 +1,116 @@
++{
++  "project": "backend",
++  "port": 4420,
++  "identity": {
++    "mode": "open",
++    "owners": [
++      "user_01M99Y8NDKP12JGBRFXH1KMAPY"
++    ]
++  },
++  "functions": {
++    "allowHosts": []
++  },
++  "projects": {
++    "backend": {
++      "source": {
++        "root": "apps/backend"
++      }
++    },
++    "storefront": {
++      "source": {
++        "root": "apps/storefront"
++      }
++    }
++  },
++  "connectors": {
++    "store": {
++      "url": "env:DATABASE_URL",
++      "description": "The Medusa store database: products, variants, prices, inventory, customers, carts and orders",
++      "who": "everyone",
++      "tables": {
++        "*": true,
++        "product": {
++          "public": true
++        },
++        "product_variant": {
++          "public": true
++        },
++        "product_category": {
++          "public": true
++        },
++        "product_category_product": {
++          "public": true
++        },
++        "product_collection": {
++          "public": true
++        },
++        "product_tag": {
++          "public": true
++        },
++        "product_tags": {
++          "public": true
++        },
++        "product_type": {
++          "public": true
++        },
++        "product_option": {
++          "public": true
++        },
++        "product_option_value": {
++          "public": true
++        },
++        "product_variant_option": {
++          "public": true
++        },
++        "image": {
++          "public": true
++        },
++        "price": {
++          "public": true
++        },
++        "price_set": {
++          "public": true
++        },
++        "product_variant_price_set": {
++          "public": true
++        },
++        "inventory_item": {
++          "public": true
++        },
++        "inventory_level": {
++          "public": true
++        },
++        "product_variant_inventory_item": {
++          "public": true
++        },
++        "region": {
++          "public": true
++        },
++        "currency": {
++          "public": true
++        },
++        "order": {
++          "scope": {
++            "column": "email",
++            "value": "email"
++          }
++        },
++        "customer": {
++          "scope": {
++            "column": "email",
++            "value": "email"
++          }
++        },
++        "customer_address": {
++          "scope": {
++            "column": "customer_id",
++            "value": "id"
++          }
++        }
++      }
++    }
++  },
++  "envFiles": [
++    "apps/backend/.env"
++  ]
++}

@@ -1,0 +1,37 @@
+# Read when streamlit runs from this folder (start.sh does).
+[server]
+headless = true
+port = 5110
+# Loopback only (like the Flask demo); reach it as http://localhost:5110.
+address = "127.0.0.1"
+fileWatcherType = "none"
+runOnSave = false
+
+[browser]
+gatherUsageStats = false
+# Setting this stops Streamlit's startup lookup of the machine's external IP (an internet request).
+serverAddress = "localhost"
+
+[client]
+toolbarMode = "minimal"
+showSidebarNavigation = false
+showErrorDetails = "full"
+
+[theme]
+base = "light"
+primaryColor = "#4f46e5"
+backgroundColor = "#f6f7f9"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#101828"
+borderColor = "#e4e7ec"
+dataframeHeaderBackgroundColor = "#f9fafb"
+baseRadius = "10px"
+metricValueFontSize = "1.75rem"
+baseFontSize = 15
+showWidgetBorder = true
+
+[theme.sidebar]
+backgroundColor = "#111827"
+secondaryBackgroundColor = "#1f2937"
+textColor = "#cbd5e1"
+primaryColor = "#a5b4fc"

@@ -1,0 +1,76 @@
+/* Shared building blocks (cards, buttons, data tables). */
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+.cardHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--border);
+}
+.cardTitle { font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
+.cardBody { padding: 18px 20px; }
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 16px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s, box-shadow 0.15s, opacity 0.15s;
+  box-shadow: 0 1px 2px rgba(79, 70, 229, 0.3);
+}
+.button:hover { background: var(--accent-hover); }
+.button:disabled { opacity: 0.6; cursor: progress; }
+.buttonSuccess, .buttonSuccess:hover { background: #12804a; box-shadow: none; }
+
+.link {
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: none;
+}
+.link:hover { text-decoration: underline; }
+
+.dataTable { width: 100%; font-size: 13.5px; }
+.dataTable th {
+  padding: 10px 16px;
+  text-align: left;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+.dataTable td {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.dataTable tbody tr:last-child td { border-bottom: 0; }
+.clickRow { cursor: pointer; transition: background 0.12s; }
+.clickRow:hover td { background: #f7f8ff; }
+.num { text-align: right !important; font-variant-numeric: tabular-nums; }
+.strong { color: var(--text) !important; font-weight: 600; }
+.mono { font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; font-size: 12.5px; }
+.empty { padding: 36px 16px !important; text-align: center; color: var(--muted) !important; }
+
+.notice {
+  padding: 40px;
+  text-align: center;
+  color: var(--muted);
+}
+.notice h2 { margin-bottom: 6px; color: var(--text); font-size: 18px; }
