@@ -43,7 +43,34 @@ node test/e2e-real-world.mjs   # real requests on the real-world apps (portals, 
 node test/e2e-real-projects.mjs # real requests on Medusa and Wagtail through their own Liquid servers and logins
 ```
 
-The data tests use Postgres at `PG_TEST_URL` (or `localhost:5433` if one is running) and skip it otherwise.
+The data tests and the cluster tests use Postgres at `PG_TEST_URL` (or `localhost:5433` if one is running) and skip
+otherwise.
+
+`npm test` also runs:
+
+```bash
+node test/identity.test.mjs         # JWKS from a sign-in provider (RS/PS/ES/EdDSA), claims, owner rules, rotation, tenants
+node test/deploy-features.test.mjs  # base path, caching and compression, readiness, rate limits, secrets from files,
+                                    # an outbound proxy, SMTP and signed webhooks, alerts, signed capability calls
+node test/cluster.test.mjs          # two servers on one Postgres: shared secrets and settings, cross-server pushes and runs,
+                                    # schedules in step, exactly-once claims, cleanup after a crash, liquid db copy
+```
+
+and in a browser:
+
+```bash
+node test/e2e-hardening.mjs   # strict CSP + Trusted Types, Liquid under /liquid, blocked event streams (polling),
+                              # session renewal, privacy markers, framework-owned DOM, owner options
+```
+
+The browser suite can also run against Liquid on Postgres, or against two Liquid servers sharing it behind a load
+balancer that alternates every request ([`test/round-robin.mjs`](../test/round-robin.mjs)):
+
+```bash
+node test/round-robin.mjs 4410 http://127.0.0.1:4411 http://127.0.0.1:4412   # then start two servers on 4411 and 4412
+                                                                             # with the same LIQUID_DATABASE_URL
+node test/e2e-mock.mjs
+```
 
 ## Tested stacks
 

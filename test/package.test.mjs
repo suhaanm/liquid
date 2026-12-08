@@ -105,7 +105,11 @@ for (let i = 0; ; i++) {
   await new Promise((res) => setTimeout(res, 200));
 }
 const health = await (await fetch(`${base}/health`)).json();
-assert.equal(health.version, pkg.version); assert.equal(health.provider, 'mock');
+assert.equal(health.version, pkg.version); assert.equal(health.provider, undefined, 'the public health check reveals no configuration');
+const adminTok = fs.readFileSync(path.join(tmp, 'data', 'admin-token'), 'utf8').trim();
+const status = await (await fetch(`${base}/v1/admin/status`, { headers: { Authorization: `Bearer ${adminTok}` } })).json();
+assert.equal(status.provider, 'mock'); assert.match(status.storage, /SQLite/);
+assert.equal((await fetch(`${base}/ready`)).status, 200);
 const js = await fetch(`${base}/liquid.js`); assert.equal(js.status, 200); assert.match(js.headers.get('content-type'), /javascript/);
 assert.match(await js.text(), new RegExp(pkg.version.replace(/\./g, '\\.')), 'the browser bundle carries the package version');
 const dash = await fetch(`${base}/dashboard`); assert.equal(dash.status, 200); assert.match(await dash.text(), /<html/i);

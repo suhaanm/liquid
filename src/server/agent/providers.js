@@ -100,14 +100,48 @@ export const CLAUDE_PRICES = {
   'claude-haiku-5-5': [0.1, 0.5], 'claude-haiku-4-5': [1, 5],
 };
 export const CLAUDE_MODELS = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'];
-const pricesFor = (cfg, model) => (cfg.prices && Number(cfg.prices.input) >= 0 && Number(cfg.prices.output) >= 0 && cfg.prices.input !== '' ? [Number(cfg.prices.input), Number(cfg.prices.output)] : CLAUDE_PRICES[model] || null);
+// Bedrock and gateway ids (global.anthropic.claude-opus-5-5, anthropic/claude-…-v1:0) price as the bare model.
+const bareClaude = (m) => String(m || '').replace(/^.*?(claude-[a-z0-9.-]+?)(-v\d+(:\d+)?)?$/i, '$1');
+const pricesFor = (cfg, model) => (cfg.prices && Number(cfg.prices.input) >= 0 && Number(cfg.prices.output) >= 0 && cfg.prices.input !== '' ? [Number(cfg.prices.input), Number(cfg.prices.output)] : CLAUDE_PRICES[model] || CLAUDE_PRICES[bareClaude(model)] || null);
+
+// Claude through Anthropic's API, a gateway that speaks it (baseUrl, headers), or a cloud: Amazon Bedrock, Google
+// Vertex AI, Microsoft Foundry or Claude Platform on AWS. The cloud clients are separate packages, loaded only when
+// chosen (the Docker image includes them; elsewhere `npm install` the one you use).
+const CLOUD_SDK = {
+  bedrock: { pkg: '@anthropic-ai/bedrock-sdk', name: 'AnthropicBedrock', opts: (c) => ({ ...(c.region ? { awsRegion: c.region } : {}) }) },
+  vertex: { pkg: '@anthropic-ai/vertex-sdk', name: 'AnthropicVertex', opts: (c) => ({ ...(c.region ? { region: c.region } : {}), ...(c.projectId ? { projectId: c.projectId } : {}) }) },
+  foundry: { pkg: '@anthropic-ai/foundry-sdk', name: 'AnthropicFoundry', opts: (c) => ({ ...(c.apiKey ? { apiKey: c.apiKey } : {}), ...(c.resource ? { resource: c.resource } : {}) }) },
+  aws: { pkg: '@anthropic-ai/aws-sdk', name: 'default', opts: () => ({}) },
+};
+export async function anthropicClient(cfg) {
+  const preset = presetFor(cfg.provider) || {};
+  const common = { maxRetries: 3, ...(cfg.requestTimeoutMs ? { timeout: Number(cfg.requestTimeoutMs) } : {}), defaultHeaders: { 'User-Agent': CLIENT_APP, ...(cfg.headers || {}) } };
+  if (preset.cloud) {
+    const sdk = CLOUD_SDK[preset.cloud];
+    let mod;
+    try { mod = await import(sdk.pkg); } catch (_) { throw new Error(`${preset.label} needs the ${sdk.pkg} package on this server: npm install ${sdk.pkg} (the Docker image includes it)`); }
+    const Client = sdk.name === 'default' ? (mod.default || mod.AnthropicAws) : mod[sdk.name];
+    return new Client({ ...sdk.opts(cfg), ...common });
+  }
+  const { default: Anthropic } = await import('@anthropic-ai/sdk');
+  const opts = { ...common };
+  if (cfg.baseUrl) opts.baseURL = cfg.baseUrl;
+  // Gateways differ in how they take the key: x-api-key (Anthropic's own), Authorization: Bearer, or api-key.
+  if (cfg.apiKey) {
+    if ((cfg.authHeader || 'x-api-key') === 'authorization') { opts.authToken = cfg.apiKey; opts.apiKey = null; }
+    else if (cfg.authHeader === 'api-key') { opts.apiKey = null; opts.defaultHeaders = { ...opts.defaultHeaders, 'api-key': cfg.apiKey }; }
+    else opts.apiKey = cfg.apiKey;
+  }
+  return new Anthropic(opts);
+}
 
 function anthropicProvider(cfg) {
   let client = null;
+  const preset = presetFor(cfg.provider) || {};
   return {
-    name: 'anthropic',
+    name: cfg.provider || 'anthropic',
     async run({ system, prompt, tools, model, effort, maxTurns = 40, signal, onStep = () => {} }) {
-      if (!client) { const { default: Anthropic } = await import('@anthropic-ai/sdk'); client = new Anthropic(cfg.apiKey ? { apiKey: cfg.apiKey } : {}); }
+      if (!client) { try { client = await anthropicClient(cfg); } catch (e) { return { finalText: '', costUsd: 0, turns: 0, error: e.message, usage: { input: 0, output: 0 } }; } }
       const toolDefs = tools.map((t) => {
         const schema = z.toJSONSchema(z.object(t.shape));
         delete schema.$schema;
@@ -126,7 +160,8 @@ function anthropicProvider(cfg) {
             tools: toolDefs, messages,
             ...(effort ? { output_config: { effort } } : {}),
           };
-          const fallbackable = /^claude-(opus-5|fable-5|sonnet-5-5)/.test(model);
+          // Anthropic's server-side fallback exists on its own API only, not through clouds or gateways.
+          const fallbackable = !preset.cloud && !cfg.baseUrl && /^claude-(opus-5|fable-5|sonnet-5-5)/.test(model);
           const stream = fallbackable
             ? client.beta.messages.stream({ ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' }, { signal })
             : client.messages.stream(params, { signal });
@@ -136,7 +171,7 @@ function anthropicProvider(cfg) {
           if (signal && signal.aborted) { error = 'cancelled'; break; }
           const isApi = e && typeof e.status === 'number';
           if (!isApi && jsonRetries++ < 2) continue; // unparseable streamed tool input or dropped connection: re-issue the turn
-          error = isApi && e.status === 401 ? 'The Anthropic API key is missing or invalid (add it in Settings → AI provider, or set ANTHROPIC_API_KEY).' : (e.message || String(e));
+          error = isApi && e.status === 401 ? `The ${preset.label || 'Anthropic'} credentials are missing or invalid (${preset.cloud ? 'check the server\'s cloud credentials' : 'add the key in Settings → AI provider, or set ANTHROPIC_API_KEY'}).` : (e.message || String(e));
           break;
         }
         turns++;
@@ -184,6 +219,11 @@ function mockProvider(cfg) {
 export const PROVIDERS = [
   { id: 'agent-sdk', label: 'Claude Code sign-in', group: 'Claude', engine: 'agent-sdk', needsKey: false, effort: true, note: 'Uses the Claude Code login on the machine running Liquid. Good for local use; deployed servers need an API key.' },
   { id: 'anthropic', label: 'Anthropic API', group: 'Claude', engine: 'anthropic', needsKey: true, effort: true, keyEnv: 'ANTHROPIC_API_KEY', keyHint: 'sk-ant-…', keyUrl: 'https://platform.claude.com/settings/keys' },
+  { id: 'bedrock', label: 'Amazon Bedrock', group: 'Claude', engine: 'anthropic', cloud: 'bedrock', needsKey: false, effort: true, fields: ['region'], defaultModel: 'global.anthropic.claude-opus-5-5', note: 'Uses this server\'s AWS credentials (IAM role, environment variables or profile). Model ids look like global.anthropic.claude-sonnet-5-5.' },
+  { id: 'vertex', label: 'Google Vertex AI', group: 'Claude', engine: 'anthropic', cloud: 'vertex', needsKey: false, effort: true, fields: ['region', 'projectId'], note: 'Uses this server\'s Google credentials (workload identity, GOOGLE_APPLICATION_CREDENTIALS). Region and project can also come from CLOUD_ML_REGION and ANTHROPIC_VERTEX_PROJECT_ID.' },
+  { id: 'foundry', label: 'Microsoft Foundry', group: 'Claude', engine: 'anthropic', cloud: 'foundry', needsKey: true, effort: true, keyEnv: 'ANTHROPIC_FOUNDRY_API_KEY', fields: ['resource'], note: 'Claude on Azure: your resource, e.g. my-resource.azure.anthropic.com, and its key.' },
+  { id: 'claude-aws', label: 'Claude Platform on AWS', group: 'Claude', engine: 'anthropic', cloud: 'aws', needsKey: false, effort: true, note: 'Anthropic\'s API through AWS (IAM and AWS billing). Set AWS_REGION and ANTHROPIC_AWS_WORKSPACE_ID on the server.' },
+  { id: 'anthropic-compatible', label: 'Any Anthropic-compatible API', group: 'Claude', engine: 'anthropic', custom: true, needsKey: false, effort: true, note: 'A gateway that speaks Anthropic\'s Messages API (LiteLLM, Portkey, Cloudflare AI Gateway, a company proxy). Set its base URL and how it takes the key.' },
   { id: 'openai', label: 'OpenAI', group: 'Other models', engine: 'openai', baseUrl: 'https://api.openai.com/v1', needsKey: true, keyEnv: 'OPENAI_API_KEY', keyHint: 'sk-…', keyUrl: 'https://platform.openai.com/api-keys', maxTokensParam: 'max_completion_tokens' },
   { id: 'gemini', label: 'Google Gemini', group: 'Other models', engine: 'openai', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', needsKey: true, keyEnv: 'GEMINI_API_KEY', keyUrl: 'https://aistudio.google.com/apikey', strictSchema: true },
   { id: 'openrouter', label: 'OpenRouter', group: 'Other models', engine: 'openai', baseUrl: 'https://openrouter.ai/api/v1', needsKey: true, keyEnv: 'OPENROUTER_API_KEY', keyUrl: 'https://openrouter.ai/keys', note: 'One key for hundreds of models from many labs.' },
@@ -191,6 +231,7 @@ export const PROVIDERS = [
   { id: 'groq', label: 'Groq', group: 'Other models', engine: 'openai', baseUrl: 'https://api.groq.com/openai/v1', needsKey: true, keyEnv: 'GROQ_API_KEY' },
   { id: 'deepseek', label: 'DeepSeek', group: 'Other models', engine: 'openai', baseUrl: 'https://api.deepseek.com/v1', needsKey: true, keyEnv: 'DEEPSEEK_API_KEY' },
   { id: 'xai', label: 'xAI', group: 'Other models', engine: 'openai', baseUrl: 'https://api.x.ai/v1', needsKey: true, keyEnv: 'XAI_API_KEY' },
+  { id: 'azure-openai', label: 'Azure OpenAI', group: 'Other models', engine: 'openai', baseUrl: '', needsKey: true, keyEnv: 'AZURE_OPENAI_API_KEY', authHeader: 'api-key', custom: true, maxTokensParam: 'max_completion_tokens', fields: ['apiVersion'], note: 'Base URL https://<resource>.openai.azure.com/openai/v1 with your deployment name as the model, or a deployment URL plus an API version.' },
   { id: 'together', label: 'Together AI', group: 'Other models', engine: 'openai', baseUrl: 'https://api.together.xyz/v1', needsKey: true, keyEnv: 'TOGETHER_API_KEY' },
   { id: 'ollama', label: 'Ollama', group: 'On your own machines', engine: 'openai', baseUrl: 'http://localhost:11434/v1', needsKey: false, note: 'Open models running locally or on your own server. Pick one that supports tool calling.' },
   { id: 'lmstudio', label: 'LM Studio', group: 'On your own machines', engine: 'openai', baseUrl: 'http://localhost:1234/v1', needsKey: false },
@@ -213,6 +254,15 @@ export function sanitizeSchema(node, strict = false) {
 }
 
 const RETRY_STATUS = new Set([408, 409, 429, 500, 502, 503, 504, 529]);
+
+// base + "/chat/completions", keeping any query string on the base and adding ?api-version= (Azure deployments).
+export function endpointUrl(base, suffix, apiVersion) {
+  if (!base) return '';
+  const u = new URL(base);
+  u.pathname = `${u.pathname.replace(/\/+$/, '')}${suffix}`;
+  if (apiVersion) u.searchParams.set('api-version', apiVersion);
+  return u.toString();
+}
 
 function openAIProvider(cfg) {
   const preset = presetFor(cfg.provider) || presetFor('custom');
@@ -241,7 +291,7 @@ function openAIProvider(cfg) {
           let res;
           try {
             const timeout = AbortSignal.timeout(cfg.requestTimeoutMs || 10 * 60 * 1000);
-            res = await fetch(`${baseUrl}/chat/completions`, { method: 'POST', headers: headersFor(), body: JSON.stringify(body), signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+            res = await fetch(endpointUrl(baseUrl, '/chat/completions', cfg.apiVersion), { method: 'POST', headers: headersFor(), body: JSON.stringify(body), signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
           } catch (e) {
             if (signal && signal.aborted) throw Object.assign(new Error('cancelled'), { cancelled: true });
             if (attempt < 2) { await new Promise((r) => setTimeout(r, 1500 * (attempt + 1))); continue; }
@@ -326,7 +376,14 @@ function bundledClaude() {
 export function claudeExecutable() {
   if (process.env.LIQUID_CLAUDE_PATH) return process.env.LIQUID_CLAUDE_PATH;
   if (bundledClaude()) return undefined;
-  return findOnPath('claude') || undefined;
+  const found = findOnPath('claude');
+  // An npm install on Windows puts a claude.cmd shim on PATH, which can't be started without a shell; the SDK can run
+  // the JavaScript it points at directly.
+  if (found && process.platform === 'win32' && /\.cmd$/i.test(found)) {
+    const js = path.join(path.dirname(found), 'node_modules', '@anthropic-ai', 'claude-code', 'cli.js');
+    if (fs.existsSync(js)) return js;
+  }
+  return found || undefined;
 }
 
 // "auto": Claude Code if this machine has it, otherwise the first provider with a key in the environment.
@@ -346,11 +403,17 @@ export function resolveAi(ai = {}) {
   // "apiKey": "env:MY_KEY" in liquid.config.json keeps the key itself out of the file.
   const ref = typeof out.apiKey === 'string' && out.apiKey.match(/^env:([A-Za-z_][A-Za-z0-9_]*)$/);
   if (ref) out.apiKey = process.env[ref[1]] || '';
-  if (!out.apiKey && preset && preset.keyEnv && process.env[preset.keyEnv]) out.apiKey = process.env[preset.keyEnv];
-  if (!out.apiKey && provider === 'gemini' && process.env.GOOGLE_API_KEY) out.apiKey = process.env.GOOGLE_API_KEY;
+  // A key from the environment only ever goes to that provider's own address, never to a base URL someone changed.
+  const ownEndpoint = !ai.baseUrl || (!!preset && !!preset.baseUrl && String(ai.baseUrl).replace(/\/+$/, '') === preset.baseUrl.replace(/\/+$/, ''));
+  if (!out.apiKey && ownEndpoint && preset && preset.keyEnv && process.env[preset.keyEnv]) out.apiKey = process.env[preset.keyEnv];
+  if (!out.apiKey && ownEndpoint && provider === 'gemini' && process.env.GOOGLE_API_KEY) out.apiKey = process.env.GOOGLE_API_KEY;
   if (!out.baseUrl && preset && preset.baseUrl) out.baseUrl = preset.baseUrl;
   const claude = preset && (preset.engine === 'agent-sdk' || preset.engine === 'anthropic');
-  if (claude && (!out.model || !/^claude-/.test(out.model))) out.model = 'claude-opus-5-5';
+  // Claude model ids: bare (claude-opus-5-5), or Bedrock's prefixed form; a custom Anthropic-compatible gateway may
+  // use its own names.
+  if (claude && !preset.custom && (!out.model || !/claude/.test(out.model))) out.model = preset.defaultModel || 'claude-opus-5-5';
+  if (claude && preset.cloud === 'bedrock' && /^claude-/.test(out.model)) out.model = `global.anthropic.${out.model}`;
+  if (claude && preset.custom && !out.model) out.model = 'claude-opus-5-5';
   if (!claude && out.model && /^claude-/.test(out.model) && provider !== 'openrouter' && provider !== 'custom') out.model = '';
   return out;
 }
@@ -362,6 +425,7 @@ export function aiSetupProblem(ai = {}) {
   const preset = presetFor(r.provider);
   if (!preset) return `Unknown AI provider "${r.provider}"`;
   if (preset.engine === 'agent-sdk' && !onPath('claude') && !process.env.LIQUID_CLAUDE_PATH && !(process.env.ANTHROPIC_API_KEY && bundledClaude())) return 'No AI provider is set up on this server. Choose one and add its API key.';
+  if (preset.cloud) { const pkg = CLOUD_SDK[preset.cloud].pkg; try { createRequire(import.meta.url).resolve(pkg); } catch (_) { return `${preset.label} needs the ${pkg} package on this server (npm install ${pkg}).`; } }
   if (preset.needsKey && !r.apiKey) return `${preset.label} needs an API key.`;
   if (preset.engine === 'openai' && !r.model) return `Choose a model for ${preset.label}.`;
   if (preset.custom && !r.baseUrl) return 'The custom provider needs a base URL.';
@@ -373,9 +437,26 @@ export function createProvider(ai = {}) {
   if (r.provider === 'mock') return mockProvider(r);
   const preset = presetFor(r.provider);
   if (!preset) throw new Error(`Unknown AI provider "${ai.provider}" (use one of: ${PROVIDERS.map((p) => p.id).join(', ')})`);
-  if (preset.engine === 'agent-sdk') return agentSdkProvider(r);
-  if (preset.engine === 'anthropic') return anthropicProvider(r);
-  return openAIProvider(r);
+  const primary = preset.engine === 'agent-sdk' ? agentSdkProvider(r) : preset.engine === 'anthropic' ? anthropicProvider(r) : openAIProvider(r);
+  return ai.fallback && ai.fallback.provider ? withFallback(primary, ai.fallback) : primary;
+}
+
+// A second provider for when the first is down or rate-limited: used only if the first failed with a transient
+// error before any tool ran (so nothing the agent did is repeated).
+function withFallback(primary, fallbackAi) {
+  let fallback = null;
+  return {
+    name: primary.name,
+    async run(opts) {
+      let steps = 0;
+      const r = await primary.run({ ...opts, onStep: (s) => { steps++; (opts.onStep || (() => {}))(s); } });
+      if (!r.error || !r.transient || steps || (opts.signal && opts.signal.aborted)) return r;
+      if (!fallback) fallback = createProvider({ ...fallbackAi, fallback: undefined });
+      const fr = resolveAi(fallbackAi);
+      const r2 = await fallback.run({ ...opts, model: fr.model || opts.model });
+      return { ...r2, costUsd: (r.costUsd || 0) + (r2.costUsd || 0), fellBack: fr.provider, primaryError: r.error };
+    },
+  };
 }
 
 // Model ids the provider offers, for the Settings picker.
@@ -384,8 +465,8 @@ export async function listModels(ai = {}) {
   const preset = presetFor(r.provider);
   if (!preset || preset.engine === 'agent-sdk') return { models: CLAUDE_MODELS };
   if (preset.engine === 'anthropic') {
-    const { default: Anthropic } = await import('@anthropic-ai/sdk');
-    const client = new Anthropic(r.apiKey ? { apiKey: r.apiKey } : {});
+    if (preset.cloud) return { models: preset.cloud === 'bedrock' ? CLAUDE_MODELS.map((m) => `global.anthropic.${m}`) : CLAUDE_MODELS };
+    const client = await anthropicClient(r);
     const models = [];
     for await (const m of client.models.list()) models.push(m.id);
     return { models };
@@ -394,7 +475,8 @@ export async function listModels(ai = {}) {
   if (!base) throw new Error('Set the base URL first');
   const headers = { Accept: 'application/json' };
   if (r.apiKey) { if ((r.authHeader || 'authorization') === 'api-key') headers['api-key'] = r.apiKey; else headers.Authorization = `Bearer ${r.apiKey}`; }
-  const res = await fetch(`${base}/models`, { headers, signal: AbortSignal.timeout(20000) });
+  for (const [k, v] of Object.entries(r.headers || {})) if (k && v != null) headers[k] = String(v);
+  const res = await fetch(endpointUrl(base, '/models', r.apiVersion), { headers, signal: AbortSignal.timeout(20000) });
   const text = await res.text(); let data = null; try { data = JSON.parse(text); } catch (_) {}
   if (!res.ok) throw new Error(`${preset.label} returned ${res.status}: ${(data && data.error && (data.error.message || data.error)) || text.slice(0, 200)}`);
   const list = Array.isArray(data) ? data : (data && (data.data || data.models)) || [];

@@ -4,7 +4,7 @@ import './quiet.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { loadConfigFile, resolveConfig, projectConfig, loadEnvFiles } from '../server/config.js';
+import { loadConfigFile, resolveConfig, projectConfig, loadEnvFiles, loadSecretFiles } from '../server/config.js';
 import { signJwt } from '../server/auth.js';
 import { resolveAi, aiSetupProblem } from '../server/agent/providers.js';
 import { VERSION } from '../version.js';
@@ -42,6 +42,8 @@ ${c.b('Usage')}
   liquid sign <user-id> [--name N] [--email E] [--owner] [--secret S] [--expires 3600]
       Print a signed user token (for testing signed identity).
   liquid doctor [--ai] Check your setup (--ai also sends one small test request to the AI provider).
+  liquid db copy --to <postgres-url> [--from .liquid/liquid.db]
+      Copy Liquid's data from its SQLite file into PostgreSQL (to run several servers).
   liquid token         Print the dashboard link.
   liquid --version     Print the version.
 
@@ -54,11 +56,13 @@ Docs: https://github.com/suhaanm/liquid#readme
 
 async function load(args) {
   loadEnvFiles(process.cwd());
+  loadSecretFiles(process.env);
   const { file, config } = await loadConfigFile(process.cwd(), args.config || null);
   if (Array.isArray(config.envFiles)) loadEnvFiles(process.cwd(), process.env, config.envFiles);
   if (args.project) config.project = args.project;
-  if (args.port && args._[0] === 'dev') config.port = Number(args.port);
   const cfg = resolveConfig(config, { cwd: process.cwd() });
+  if (args.port && ['dev', 'serve', 'start'].includes(args._[0])) cfg.port = Number(args.port);
+  if (args.host && ['dev', 'serve', 'start'].includes(args._[0])) cfg.host = String(args.host);
   return { file, cfg };
 }
 
@@ -72,7 +76,13 @@ function snippet(server, project) {
 async function cmdDev(args) {
   const { file, cfg } = await load(args);
   const { createLiquidServer } = await import('../server/app.js');
-  const app = await createLiquidServer(cfg);
+  const { createLogger } = await import('../server/log.js');
+  const log = createLogger();
+  // A server should not die on one stray promise; it logs it. A thrown exception leaves unknown state, so it exits
+  // (non-zero) after closing what it can, and the process manager restarts it.
+  process.on('unhandledRejection', (e) => log.error('[liquid] unhandled rejection:', e));
+  const app = await createLiquidServer(cfg, { log });
+  process.on('uncaughtException', async (e) => { log.error('[liquid] crashed:', e); try { await Promise.race([app.close({ delayMs: 0, timeoutMs: 3000 }), new Promise((r) => setTimeout(r, 4000))]); } catch (_) {} process.exit(1); });
   let url;
   try { url = await app.listen(); }
   catch (e) { if (e.code === 'EADDRINUSE') { console.error(c.r(`Port ${cfg.port} is in use. Is Liquid already running? Use --port to pick another.`)); process.exit(1); } throw e; }
@@ -86,16 +96,32 @@ async function cmdDev(args) {
   const ai = (app.cfgFor(cfg.project) || cfg).ai;
   const live = resolveAi(ai);
   const problem = aiSetupProblem(ai);
+  const tokenFromEnv = !!(process.env.LIQUID_ADMIN_TOKEN || process.env.LIQUID_ADMIN_TOKENS || cfg.adminToken);
+  const shown = cfg.publicUrl || url;
+  if (log.json) {
+    log.event('info', 'liquid started', { version: VERSION, url, publicUrl: cfg.publicUrl || null, project: cfg.project, storage: app.db.label, server: app.cluster.id, provider: problem ? null : live.provider, model: problem ? null : live.model || null, aiProblem: problem || null });
+  } else {
   console.log(`\n  ${c.b('Liquid')} ${c.d(`v${VERSION}${problem ? '' : ` · ${live.provider}${live.model ? ` · ${live.model}` : ''}${ai.aiSource ? ' (dashboard)' : ''}`}`)}\n`);
-  console.log(`  Server      ${c.c(url)}`);
-  console.log(`  Dashboard   ${c.c(`${url}/dashboard#token=${app.adminToken}`)}`);
+  console.log(`  Server      ${c.c(shown)}${shown !== url ? c.d(`  (listening on ${url})`) : ''}`);
+  // A token set in the environment is never printed: logs on a server are read by more people than its secrets.
+  console.log(`  Dashboard   ${c.c(tokenFromEnv ? `${shown}/dashboard` : `${shown}/dashboard#token=${app.adminToken}`)}${tokenFromEnv ? c.d('  (sign in with your LIQUID_ADMIN_TOKEN)') : ''}`);
+  if (app.db.dialect !== 'sqlite') console.log(`  Storage     ${app.db.label}`);
   if (problem) console.log(`  AI          ${c.y(`${/^No AI provider/.test(problem) ? 'not set up yet' : problem.replace(/\.$/, '')}: open the dashboard → Settings → AI provider`)}`);
   if (proxyUrl) console.log(`  Your app    ${c.c(proxyUrl)}  ${c.d(`(proxy for ${target}, Liquid injected)`)}`);
   console.log(`  Project     ${cfg.project}${file ? c.d(`  (${path.relative(process.cwd(), file)})`) : c.d('  (no config file; defaults)')}`);
   if (!proxyUrl && !file) console.log(`\n  Add to your app's HTML (or run ${c.b('liquid init')}):\n  ${c.g(snippet(url, cfg.project))}`);
   console.log(c.d(`\n  Press Alt+L (⌥L) in the app to open Liquid. Ctrl+C to stop.\n`));
-  const stop = async () => { console.log(c.d('\n  stopping…')); if (proxy) await proxy.close(); await app.close(); process.exit(0); };
-  process.on('SIGINT', stop); process.on('SIGTERM', stop);
+  }
+  let stopping = false;
+  const stop = async (signal) => {
+    if (stopping) { log.warn('[liquid] stopping now'); process.exit(1); }
+    stopping = true;
+    if (!log.json) console.log(c.d('\n  stopping…')); else log.event('info', 'liquid stopping', { signal });
+    if (proxy) await proxy.close();
+    await app.close();
+    process.exit(0);
+  };
+  process.on('SIGINT', () => stop('SIGINT')); process.on('SIGTERM', () => stop('SIGTERM'));
 }
 
 async function cmdProxy(args) {
@@ -108,7 +134,8 @@ async function cmdProxy(args) {
   const proxy = createProxy({ target, liquidServer: server, project: args.project || cfg.project, port: Number(args.port || 4401), host: cfg.host });
   const url = await proxy.listen();
   console.log(`\n  ${c.b('Liquid proxy')}  ${c.c(url)}  →  ${target}\n  ${c.d('Open the proxy URL instead of your app. Ctrl+C to stop.')}\n`);
-  process.on('SIGINT', async () => { await proxy.close(); process.exit(0); });
+  const stopProxy = async () => { await proxy.close(); process.exit(0); };
+  process.on('SIGINT', stopProxy); process.on('SIGTERM', stopProxy);
 }
 
 async function confirm(question, def = true) {
@@ -247,7 +274,7 @@ async function cmdDoctor(args) {
   else if (cfg.connectors && Object.keys(cfg.connectors).length) {
     const { createData } = await import('../server/data/index.js');
     const { openDb } = await import('../server/db.js');
-    const data = createData({ cfgFor: () => cfg, db: openDb(':memory:'), isLoopback: () => true, log: { warn() {}, error() {} } });
+    const data = createData({ cfgFor: () => cfg, db: await openDb(':memory:'), isLoopback: () => true, log: { warn() {}, error() {} } });
     const st = await data.status(args.project || cfg.project);
     for (const conn of st.connectors) {
       if (conn.ok) ok(`data "${conn.name}" (${conn.type}): ${conn.tables} tables, ${conn.readOnly ? 'read-only' : `writable: ${conn.writable.join(', ') || 'none'}`}, ${conn.who === 'everyone' ? `everyone (per-person: ${conn.perPerson.join(', ') || 'none'})` : 'owners only'}, ${conn.hiddenColumns} sensitive columns hidden`);
@@ -267,16 +294,17 @@ async function doctorAi(cfg, args, { ok, warn, bad }) {
   const project = args.project || cfg.project;
   let ai = cfg.ai || {}; let from = 'the config file';
   const dbFile = cfg.dataFile || path.join(cfg.dataDir, 'liquid.db');
-  if (fs.existsSync(dbFile)) {
+  if ((cfg.database && cfg.database.url) || fs.existsSync(dbFile)) {
     let db;
     try {
       const { openDb } = await import('../server/db.js'); const { createSettings } = await import('../server/settings.js');
-      db = openDb(dbFile);
-      const secret = db.kvGet('server_secret');
-      const saved = secret ? createSettings({ db, secret, log: { warn: (m) => warn(String(m).replace('[liquid] ', '')) } }).ai(project) : null;
+      db = await openDb(cfg.database && cfg.database.url ? { ...cfg.database, startupWaitMs: 5000 } : dbFile, { log: { warn() {}, log() {} } });
+      ok(`storage: ${db.label}`);
+      const secret = await db.kvGet('server_secret');
+      const saved = secret ? (await createSettings({ db, secret, log: { warn: (m) => warn(String(m).replace('[liquid] ', '')) } })).ai(project) : null;
       if (saved) { ai = { ...ai, ...saved }; from = saved.source === 'server' ? 'the dashboard for every project' : 'the dashboard for this project'; }
-    } catch (e) { warn(`could not read dashboard settings: ${e.message}`); }
-    finally { try { db && db.close(); } catch (_) {} }
+    } catch (e) { (cfg.database && cfg.database.url ? bad : warn)(`could not read Liquid's storage: ${e.message}`); }
+    finally { try { if (db) await db.close(); } catch (_) {} }
   }
   const auto = !ai.provider || ai.provider === 'auto';
   const r = resolveAi(ai); const preset = presetFor(r.provider);
@@ -289,7 +317,8 @@ async function doctorAi(cfg, args, { ok, warn, bad }) {
     const exe = claudeExecutable();
     if (exe) ok(`Claude Code: ${exe}${process.env.LIQUID_CLAUDE_PATH ? ' (LIQUID_CLAUDE_PATH)' : ' (from PATH)'}`);
     try {
-      const out = execFileSync('claude', ['auth', 'status'], { encoding: 'utf8', timeout: 15000 });
+      // Windows installs `claude.cmd`, which only starts through a shell.
+      const out = execFileSync(exe || 'claude', ['auth', 'status'], { encoding: 'utf8', timeout: 15000, shell: process.platform === 'win32' });
       if (/"loggedIn":\s*true/.test(out)) ok('Claude Code is signed in on this machine');
       else warn('Claude Code is installed but not signed in: run `claude` and log in, or pick an API provider in Settings');
     } catch (_) { bad('Claude Code is not installed here: on a server, choose an API provider in the dashboard (Settings → AI provider)'); }
@@ -308,16 +337,68 @@ async function doctorAi(cfg, args, { ok, warn, bad }) {
   } else console.log(`  ${c.d('  run `liquid doctor --ai` to send one small test request')}`);
 }
 
+// liquid db copy: everything from the SQLite file into a PostgreSQL database (empty, or partly copied before).
+async function cmdDb(args) {
+  const sub = args._[1];
+  if (sub !== 'copy') { console.error('Usage: liquid db copy --to <postgres-url> [--from .liquid/liquid.db]'); process.exit(1); }
+  const { cfg } = await load(args);
+  const from = path.resolve(String(args.from || cfg.dataFile || path.join(cfg.dataDir, 'liquid.db')));
+  const to = String(args.to || process.env.LIQUID_DATABASE_URL || (cfg.database && cfg.database.url) || '');
+  if (!fs.existsSync(from)) { console.error(c.r(`No SQLite database at ${from}`)); process.exit(1); }
+  if (!/^postgres(ql)?:\/\//.test(to)) { console.error(c.r('Pass the PostgreSQL URL: liquid db copy --to postgres://…')); process.exit(1); }
+  const { openDb } = await import('../server/db.js');
+  const quiet = { log() {}, warn: (...a) => console.warn(...a) };
+  const src = await openDb(from, { log: quiet });
+  const dst = await openDb({ ...(cfg.database || {}), url: to }, { log: quiet });
+  console.log(`\n  Copying ${c.b(from)}\n       to ${c.b(dst.label)}\n`);
+  const theirs = await dst.kvGet('server_secret'); const ours = await src.kvGet('server_secret');
+  if (theirs && ours && theirs !== ours) console.log(c.y('  The target already has its own secrets (a Liquid server started on it before). They are kept, so API keys\n  saved in the old dashboard must be entered again, and people sign in again.\n'));
+  const tables = ['users', 'changes', 'versions', 'hidden', 'runs', 'store', 'health', 'snapshots', 'requests', 'notifications', 'outbox', 'fn_runs', 'promotions', 'kv', 'data_log', 'settings'];
+  let total = 0;
+  for (const t of tables) {
+    let last = 0; let n = 0;
+    for (;;) {
+      const rows = await src.all(`SELECT rowid AS _rid, * FROM ${t} WHERE rowid > ? ORDER BY rowid LIMIT 500`, last);
+      if (!rows.length) break;
+      last = rows[rows.length - 1]._rid;
+      await dst.tx(async (q) => {
+        for (const r of rows) {
+          delete r._rid;
+          const cols = Object.keys(r);
+          const res = await q.run(`INSERT INTO ${t} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')}) ON CONFLICT DO NOTHING`, ...cols.map((k) => r[k]));
+          n += res.changes;
+        }
+      });
+    }
+    total += n;
+    console.log(`  ${c.g('✓')} ${t.padEnd(14)} ${n} row${n === 1 ? '' : 's'}`);
+  }
+  // ids copied as they were: move the sequences past them
+  for (const t of ['health', 'data_log']) await dst.run(`SELECT setval(pg_get_serial_sequence('${t}', 'id'), COALESCE((SELECT MAX(id) FROM ${t}), 0) + 1, false)`);
+  await src.close(); await dst.close();
+  console.log(`\n  Copied ${total} rows. Start Liquid with ${c.b('LIQUID_DATABASE_URL')} set to that database.\n`);
+}
+
 async function cmdToken(args) {
   const { cfg } = await load(args);
-  const f = path.join(cfg.dataDir, 'admin-token');
-  if (!fs.existsSync(f)) { console.error('No token yet: start the server once with `liquid dev`.'); process.exit(1); }
-  console.log(`http://localhost:${cfg.port}/dashboard#token=${fs.readFileSync(f, 'utf8').trim()}`);
+  const where = cfg.publicUrl || `http://localhost:${cfg.port}${cfg.basePath || ''}`;
+  if (process.env.LIQUID_ADMIN_TOKEN) { console.log(`${where}/dashboard  (the token is LIQUID_ADMIN_TOKEN)`); return; }
+  let token = null;
+  if (cfg.database && cfg.database.url) {
+    const { openDb } = await import('../server/db.js');
+    const db = await openDb({ ...cfg.database, startupWaitMs: 5000 }, { log: { warn() {}, log() {} } });
+    try { token = await db.kvGet('admin_token'); } finally { await db.close(); }
+  } else {
+    const f = path.join(cfg.dataDir, 'admin-token');
+    if (fs.existsSync(f)) token = fs.readFileSync(f, 'utf8').trim();
+  }
+  if (!token) { console.error('No token yet: start the server once with `liquid dev`.'); process.exit(1); }
+  console.log(`${where}/dashboard#token=${token}`);
 }
 
 const args = parseArgs(process.argv.slice(2));
 const cmd = args._[0];
 if (cmd === 'version' || args.version || args.v) { console.log(VERSION); process.exit(0); }
-const run = { dev: cmdDev, serve: cmdDev, start: cmdDev, proxy: cmdProxy, init: cmdInit, check: cmdCheck, sign: cmdSign, doctor: cmdDoctor, token: cmdToken }[cmd];
+const run = { dev: cmdDev, serve: cmdDev, start: cmdDev, proxy: cmdProxy, init: cmdInit, check: cmdCheck, sign: cmdSign, doctor: cmdDoctor, token: cmdToken, db: cmdDb }[cmd];
 if (!run || args.help || args.h) { console.log(HELP); process.exit(run || !cmd ? 0 : 1); }
 run(args).catch((e) => { console.error(c.r(`\n  ${e.message}\n`)); if (process.env.LIQUID_DEBUG) console.error(e); process.exit(1); });

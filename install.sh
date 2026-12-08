@@ -10,6 +10,8 @@
 #   USELIQUID_HOME=~/.useliquid   where to install
 #   USELIQUID_FULL=1              also install the Claude Code binary that can ship with the Claude Agent SDK (a 190 MB
 #                                 download). Not needed when Claude Code is installed or you use an API key.
+#   USELIQUID_CLOUD=bedrock,vertex also install the client for Claude on that cloud: bedrock (Amazon Bedrock), vertex
+#                                 (Google Vertex AI), foundry (Microsoft Foundry), aws (Claude Platform on AWS)
 #   USELIQUID_NO_MODIFY_PATH=1    don't add Liquid to PATH in your shell profile
 #   USELIQUID_PACKAGE=<spec>      install this npm spec or tarball instead (for testing)
 #
@@ -28,7 +30,7 @@ main() {
 
   case "${1:-}" in
     --uninstall) uninstall; return ;;
-    -h|--help) say "Usage: install.sh [--uninstall]   Settings: USELIQUID_VERSION, USELIQUID_HOME, USELIQUID_FULL=1, USELIQUID_NO_MODIFY_PATH=1"; return ;;
+    -h|--help) say "Usage: install.sh [--uninstall]   Settings: USELIQUID_VERSION, USELIQUID_HOME, USELIQUID_FULL=1, USELIQUID_CLOUD=bedrock,vertex,foundry,aws, USELIQUID_NO_MODIFY_PATH=1"; return ;;
     "") ;;
     *) fail "unknown option $1 (use --uninstall, or no option to install)" ;;
   esac
@@ -55,6 +57,16 @@ main() {
   spec="${USELIQUID_PACKAGE:-useliquid@${USELIQUID_VERSION:-latest}}"
   omit="--omit=optional"
   [ "${USELIQUID_FULL:-}" = "1" ] && omit=""
+  extras=""
+  for c in $(printf '%s' "${USELIQUID_CLOUD:-}" | tr ',' ' '); do
+    case "$c" in
+      bedrock) extras="$extras @anthropic-ai/bedrock-sdk" ;;
+      vertex) extras="$extras @anthropic-ai/vertex-sdk" ;;
+      foundry) extras="$extras @anthropic-ai/foundry-sdk" ;;
+      aws) extras="$extras @anthropic-ai/aws-sdk" ;;
+      *) fail "USELIQUID_CLOUD: unknown cloud \"$c\" (use bedrock, vertex, foundry or aws)" ;;
+    esac
+  done
 
   # A small private npm project of its own in ~/.useliquid/lib, so nothing needs sudo and optional dependencies can be
   # left out (npm ignores --omit for global installs).
@@ -64,7 +76,7 @@ main() {
   say "  ${D}Installing $spec into $home_dir …${X}"
   log=$(mktemp "${TMPDIR:-/tmp}/useliquid-install.XXXXXX")
   # shellcheck disable=SC2086
-  if ! npm install --prefix "$home_dir/lib" --no-audit --no-fund --no-update-notifier --loglevel=error $omit "$spec" >"$log" 2>&1; then
+  if ! npm install --prefix "$home_dir/lib" --no-audit --no-fund --no-update-notifier --loglevel=error $omit "$spec" $extras >"$log" 2>&1; then
     cat "$log" >&2
     rm -f "$log"
     fail "npm could not install $spec (output above)."

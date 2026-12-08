@@ -1,0 +1,70 @@
+# Liquid on Kubernetes: several replicas sharing PostgreSQL, rolling updates without dropping anyone.
+#   kubectl create secret generic liquid \
+#     --from-literal=database-url='postgres://liquid:PASSWORD@postgres:5432/liquid?sslmode=require' \
+#     --from-literal=secret="$(openssl rand -hex 32)" --from-literal=settings-key="$(openssl rand -hex 32)" \
+#     --from-literal=admin-token="$(openssl rand -hex 24)"
+#   kubectl apply -f kubernetes.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: liquid
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: liquid } }
+  strategy: { rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } }
+  template:
+    metadata: { labels: { app: liquid } }
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext: { runAsNonRoot: true, runAsUser: 1000, fsGroup: 1000 }
+      containers:
+        - name: liquid
+          image: ghcr.io/suhaanm/liquid:latest
+          ports: [{ containerPort: 4400, name: http }]
+          env:
+            - { name: LIQUID_DATABASE_URL, valueFrom: { secretKeyRef: { name: liquid, key: database-url } } }
+            - { name: LIQUID_SECRET, valueFrom: { secretKeyRef: { name: liquid, key: secret } } }
+            - { name: LIQUID_SETTINGS_KEY, valueFrom: { secretKeyRef: { name: liquid, key: settings-key } } }
+            - { name: LIQUID_ADMIN_TOKEN, valueFrom: { secretKeyRef: { name: liquid, key: admin-token } } }
+            - { name: LIQUID_PUBLIC_URL, value: "https://app.example.com/liquid" }
+            - { name: LIQUID_ORIGINS, value: "https://app.example.com" }
+            - { name: LIQUID_IDENTITY, value: "signed" }
+            - { name: LIQUID_PROJECT, value: "my-app" }
+            # not-ready first, then 5 s for the load balancer to notice, then drain
+            - { name: LIQUID_SHUTDOWN_DELAY_MS, value: "5000" }
+            - { name: LIQUID_LOG_FORMAT, value: "json" }
+          readinessProbe: { httpGet: { path: /liquid/ready, port: http }, periodSeconds: 5, failureThreshold: 2 }
+          livenessProbe: { httpGet: { path: /liquid/health, port: http }, periodSeconds: 20, failureThreshold: 3 }
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { memory: 1Gi }
+          securityContext: { readOnlyRootFilesystem: true, allowPrivilegeEscalation: false }
+          volumeMounts: [{ name: tmp, mountPath: /tmp }, { name: data, mountPath: /data }]
+      volumes:
+        - { name: tmp, emptyDir: {} }
+        - { name: data, emptyDir: {} }   # PostgreSQL holds the data; this is only scratch space
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: liquid
+spec:
+  selector: { app: liquid }
+  ports: [{ port: 80, targetPort: http, name: http }]
+---
+# Liquid under /liquid on the app's host. Event streams need buffering off and long timeouts.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: liquid
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-body-size: "8m"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: app.example.com
+      http:
+        paths:
+          - { path: /liquid, pathType: Prefix, backend: { service: { name: liquid, port: { name: http } } } }

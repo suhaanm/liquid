@@ -34,8 +34,10 @@ jobs:
       - run: npm run build
       - name: Install Chromium for the browser suites
         run: npx playwright install --with-deps chromium
-      - name: Fast tests (unit, sandbox, providers, API edge cases, data, liquid init, AI settings)
+      - name: Fast tests (unit, sandbox, providers, API edge cases, data, liquid init, AI settings, identity, deployment)
         run: npm test
+      - name: Browser hardening (strict CSP and Trusted Types, base path, blocked streams, privacy, sessions)
+        run: node test/e2e-hardening.mjs
       - name: Change runtime in a real browser
         run: node test/runtime.test.mjs
       - name: Dashboard AI settings in a real browser
@@ -46,7 +48,7 @@ jobs:
         run: node test/package.test.mjs
 
   postgres:
-    name: Data connectors · Postgres
+    name: Postgres · storage, several servers, data connectors
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -63,7 +65,12 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: node test/data.test.mjs
+      - name: Data connectors against Postgres
+        run: node test/data.test.mjs
+        env:
+          PG_TEST_URL: postgres://postgres:postgres@localhost:5432/postgres
+      - name: Liquid's own storage on Postgres, two servers sharing it
+        run: node test/cluster.test.mjs
         env:
           PG_TEST_URL: postgres://postgres:postgres@localhost:5432/postgres
 
@@ -78,6 +85,14 @@ jobs:
   docker:
     name: Docker image
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -98,3 +113,14 @@ jobs:
           curl -fsS -H 'Authorization: Bearer ci-token' http://localhost:4400/v1/admin/overview | grep -q aiProblem
           test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Origin: https://evil.example' http://localhost:4400/v1/session -X POST)" = 403
           docker logs liquid
+      - name: Two containers sharing Postgres, under a base path
+        run: |
+          for p in 4501 4502; do
+            docker run -d --name liquid-$p --network host -e LIQUID_PORT=$p -e LIQUID_BASE_PATH=/liquid -e LIQUID_ADMIN_TOKEN=ci-token \
+              -e LIQUID_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres?schema=liquid liquid:ci
+          done
+          for p in 4501 4502; do for i in $(seq 1 30); do curl -fsS http://localhost:$p/liquid/ready && break; sleep 1; done; done
+          S=$(curl -fsS -X POST -H 'Content-Type: application/json' -d '{"project":"ci","user":{"id":"u1"}}' http://localhost:4501/liquid/v1/session | node -pe 'JSON.parse(require("fs").readFileSync(0)).session')
+          curl -fsS -H "Authorization: Bearer $S" http://localhost:4502/liquid/v1/changes | grep -q changes
+          curl -fsS -H 'Authorization: Bearer ci-token' http://localhost:4502/liquid/v1/admin/status | grep -q '"servers":\[{.*},{'
+          docker logs liquid-4501

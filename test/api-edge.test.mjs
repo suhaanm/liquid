@@ -83,16 +83,16 @@ await t('empty and oversized prompts', async () => {
   assert.equal((await call('POST', '/v1/runs', { prompt: 'x'.repeat(4001) }, { token: bob })).status, 400);
 });
 await t('daily budget', async () => {
-  app.db.run('INSERT INTO runs (id, project, user_id, kind, prompt, status, started_at, cost_usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', 'run_spent', 'edge', 'carl', 'generate', 'x', 'kept', Date.now(), 1.2);
+  await app.db.run('INSERT INTO runs (id, project, user_id, kind, prompt, status, started_at, cost_usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', 'run_spent', 'edge', 'carl', 'generate', 'x', 'kept', Date.now(), 1.2);
   const carl = await session('carl');
   assert.equal((await call('POST', '/v1/runs', { prompt: 'hi' }, { token: carl })).status, 429);
   const boss = await session('boss');
-  app.db.run('INSERT INTO runs (id, project, user_id, kind, prompt, status, started_at, cost_usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', 'run_spent2', 'edge', 'boss', 'generate', 'x', 'kept', Date.now(), 9);
+  await app.db.run('INSERT INTO runs (id, project, user_id, kind, prompt, status, started_at, cost_usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', 'run_spent2', 'edge', 'boss', 'generate', 'x', 'kept', Date.now(), 9);
   assert.notEqual((await call('POST', '/v1/runs', { prompt: 'owners are exempt', context: { url: 'http://localhost:3000/' } }, { token: boss })).status, 429);
 });
 // a change that belongs to ann
-const { id: annChange } = app.changes.saveProposal({ project: 'edge', userId: 'ann', change: { title: 'Ann change', summary: 's', routes: ['**'], css: 'a{}', js: '', anchors: [{ selector: 'table' }], checks: [], server: [{ name: 'f', code: 'return 1' }] }, reason: 'created', runId: null, intent: 'x' });
-app.changes.activate(annChange, 1);
+const { id: annChange } = await app.changes.saveProposal({ project: 'edge', userId: 'ann', change: { title: 'Ann change', summary: 's', routes: ['**'], css: 'a{}', js: '', anchors: [{ selector: 'table' }], checks: [], server: [{ name: 'f', code: 'return 1' }] }, reason: 'created', runId: null, intent: 'x' });
+await app.changes.activate(annChange, 1);
 await t('people cannot see or touch each other\'s changes', async () => {
   const bobList = (await call('GET', '/v1/changes', undefined, { token: bob })).data.changes;
   assert.ok(!bobList.some((c) => c.id === annChange));
@@ -113,15 +113,15 @@ await t('server functions run for the owner of the change, and can be turned off
   assert.equal(r.status, 200); assert.equal(r.data.result, 1);
   assert.equal((await call('POST', `/v1/fn/${annChange}/missing`, {}, { token: ann })).status, 404);
   const nofnUser = await session('dee', {}, 'nofn');
-  const { id: c2 } = app.changes.saveProposal({ project: 'nofn', userId: 'dee', change: { title: 'x', summary: '', routes: ['**'], css: '', js: '', anchors: [], checks: [], server: [{ name: 'f', code: 'return 1' }] }, reason: 'created', runId: null });
-  app.changes.activate(c2, 1);
+  const { id: c2 } = await app.changes.saveProposal({ project: 'nofn', userId: 'dee', change: { title: 'x', summary: '', routes: ['**'], css: '', js: '', anchors: [], checks: [], server: [{ name: 'f', code: 'return 1' }] }, reason: 'created', runId: null });
+  await app.changes.activate(c2, 1);
   assert.equal((await call('POST', `/v1/fn/${c2}/f`, {}, { token: nofnUser })).status, 403);
 });
 await t('health: stale versions and late-loading anchors are ignored', async () => {
   assert.equal((await call('POST', `/v1/changes/${annChange}/health`, { version: 99, status: 'broken' }, { token: ann })).data.stale, true);
   const r = await call('POST', `/v1/changes/${annChange}/health`, { version: 1, status: 'broken', missing: [{ selector: 'table' }], snapshot: '<body><table></table></body>', url: 'http://localhost:3000/' }, { token: ann });
   assert.equal(r.data.ignored, 'anchors present in snapshot');
-  assert.equal(app.changes.get(annChange).status, 'active');
+  assert.equal((await app.changes.get(annChange)).status, 'active');
 });
 await t('admin endpoints need the admin token or an owner session', async () => {
   assert.equal((await call('GET', '/v1/admin/overview?project=edge')).status, 401);

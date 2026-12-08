@@ -34,18 +34,40 @@ export function verifyJwt(token, secret, { clockSkew = 60 } = {}) {
 }
 
 // Signed requests from Liquid's sandbox to the host app's server capabilities.
-export function signRequest(secret, { userId, body = '', timestamp = Date.now() }) {
+// v1 (X-Liquid-Signature) covers timestamp, user and body. v2 (X-Liquid-Signature-V2) also covers the method, the
+// path with its query string, and the person's email and tenant, which travel in their own headers.
+const v2Base = ({ ts, method, path, userId, tenant, email, body }) => `v2\n${ts}\n${String(method || 'GET').toUpperCase()}\n${path || ''}\n${userId}\n${tenant || ''}\n${email || ''}\n${body || ''}`;
+export function signRequest(secret, { userId, body = '', timestamp = Date.now(), method = null, path = null, email = null, tenant = null, name = null }) {
   const sig = crypto.createHmac('sha256', secret).update(`${timestamp}.${userId}.${body}`).digest('hex');
-  return { 'X-Liquid-User': String(userId), 'X-Liquid-Timestamp': String(timestamp), 'X-Liquid-Signature': sig };
+  const out = { 'X-Liquid-User': String(userId), 'X-Liquid-Timestamp': String(timestamp), 'X-Liquid-Signature': sig };
+  if (method && path != null) {
+    if (email) out['X-Liquid-Email'] = String(email);
+    if (tenant) out['X-Liquid-Tenant'] = String(tenant);
+    if (name) out['X-Liquid-Name'] = encodeURIComponent(String(name));
+    out['X-Liquid-Signature-V2'] = crypto.createHmac('sha256', secret).update(v2Base({ ts: timestamp, method, path, userId, tenant, email, body })).digest('hex');
+  }
+  return out;
 }
 
-export function verifyRequestSignature(secret, headers, body = '', { maxAgeMs = 5 * 60 * 1000 } = {}) {
+const hexEqual = (a, b) => a.length === String(b).length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(String(b)));
+
+// Returns { userId, email?, tenant?, name? } when the request really came from your Liquid server, else null.
+// Pass method and path (with the query string) to check the stronger v2 signature when Liquid sent one.
+export function verifyRequestSignature(secret, headers, body = '', { maxAgeMs = 5 * 60 * 1000, method = null, path = null } = {}) {
   const get = (k) => headers[k] ?? headers[k.toLowerCase()];
   const user = get('X-Liquid-User'); const ts = Number(get('X-Liquid-Timestamp')); const sig = get('X-Liquid-Signature');
-  if (!user || !ts || !sig) return null;
+  if (!user || !ts || !sig || !secret) return null;
   if (Math.abs(Date.now() - ts) > maxAgeMs) return null;
+  const v2 = get('X-Liquid-Signature-V2');
+  if (v2 && method && path != null) {
+    const email = get('X-Liquid-Email') || null; const tenant = get('X-Liquid-Tenant') || null;
+    const expected = crypto.createHmac('sha256', secret).update(v2Base({ ts, method, path, userId: user, tenant, email, body })).digest('hex');
+    if (!hexEqual(expected, v2)) return null;
+    const name = get('X-Liquid-Name'); let decoded = null; try { decoded = name ? decodeURIComponent(name) : null; } catch (_) {}
+    return { userId: user, email, tenant, name: decoded, v2: true };
+  }
   const expected = crypto.createHmac('sha256', secret).update(`${ts}.${user}.${body}`).digest('hex');
-  if (expected.length !== String(sig).length || !crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(String(sig)))) return null;
+  if (!hexEqual(expected, sig)) return null;
   return { userId: user };
 }
 

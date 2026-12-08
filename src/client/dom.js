@@ -13,7 +13,8 @@ export function patchAttachShadow(onRoot) {
   const orig = Element.prototype.attachShadow;
   Element.prototype.attachShadow = function (init) {
     const root = orig.call(this, init);
-    try { shadowRoots.set(this, root); onRoot && onRoot(root); } catch (_) { /* never break the host app */ }
+    // Liquid's own widget is never watched (its timers would trigger scans of the page for nothing).
+    try { shadowRoots.set(this, root); if (onRoot && !this.hasAttribute(UI_ATTR)) onRoot(root); } catch (_) { /* never break the host app */ }
     return root;
   };
 }
@@ -371,6 +372,53 @@ export function isVisible(el) {
   if (el.checkVisibility) return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) && el.getClientRects().length > 0;
   const s = getComputedStyle(el);
   return s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity) > 0 && el.getClientRects().length > 0;
+}
+
+// ---------- HTML under Trusted Types ----------
+// Pages that enforce Trusted Types (require-trusted-types-for 'script') refuse plain strings in innerHTML. Liquid
+// first tries a plain string (no policy is created on pages that don't need one), then a policy named "liquid"
+// (or data-trusted-types), which the page's trusted-types directive must allow.
+let ttName = 'liquid'; let ttPolicy; let ttTried = false;
+export function setTrustedTypesPolicyName(n) { ttName = n || 'liquid'; ttTried = false; ttPolicy = undefined; }
+function policy() {
+  if (!ttTried) {
+    ttTried = true;
+    try { ttPolicy = window.trustedTypes && window.trustedTypes.createPolicy ? window.trustedTypes.createPolicy(ttName, { createHTML: (x) => x }) : null; } catch (_) { ttPolicy = null; }
+  }
+  return ttPolicy;
+}
+// Whether this origin enforces Trusted Types, learned once (and remembered) so later pages skip the plain attempt
+// and its console message.
+let ttEnforced = (() => { try { return localStorage.getItem('liquid:tt') === '1'; } catch (_) { return false; } })();
+export function setHTML(el, html) {
+  const s = String(html ?? '');
+  if (!ttEnforced) {
+    try { el.innerHTML = s; return; } catch (e) {
+      if (!(typeof window !== 'undefined' && window.trustedTypes) || !/trusted/i.test(String(e && e.message))) throw e;
+      ttEnforced = true;
+      try { localStorage.setItem('liquid:tt', '1'); } catch (_) {}
+    }
+  }
+  const p = policy();
+  if (!p) throw new Error(`This page enforces Trusted Types and does not allow Liquid's "${ttName}" policy. Add "${ttName}" to the trusted-types directive of its Content-Security-Policy, or set data-trusted-types to a policy name it allows.`);
+  el.innerHTML = p.createHTML(s);
+}
+
+// True for an element a UI framework renders and will reconcile later. Replacing its children would leave the
+// framework holding detached nodes (React then throws NotFoundError on its next update).
+export function frameworkOwned(el) {
+  if (!el || el.nodeType !== 1) return false;
+  for (const k in el) { if (k.startsWith('__reactFiber$') || k.startsWith('__reactProps$') || k === '__vnode' || k === '__vueParentComponent' || k === '__ngContext__' || k === '__svelte_meta' || k === '__k' || k === '_$owner') return true; }
+  return false;
+}
+
+// Text a person sees: textContent, minus anything Liquid has hidden.
+export function visibleText(el) {
+  if (!el || !el.querySelector || !el.querySelector('[data-liquid-hidden]')) return (el && el.textContent) || '';
+  let out = '';
+  const walk = (n) => { for (const c of n.childNodes) { if (c.nodeType === 3) out += c.data; else if (c.nodeType === 1 && !c.hasAttribute('data-liquid-hidden')) walk(c); } };
+  walk(el);
+  return out;
 }
 
 // ---------- styles that work under strict Content-Security-Policies ----------

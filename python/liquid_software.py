@@ -65,22 +65,31 @@ def verify_token(token, secret=None, clock_skew=60):
     return claims
 
 
-def verify_request(headers, body="", secret=None, max_age_ms=5 * 60 * 1000):
-    """Check that a request to one of your capability endpoints came from your Liquid server.
-    Returns {"user_id": ...} or None."""
+def verify_request(headers, body="", secret=None, max_age_ms=5 * 60 * 1000, method=None, path=None):
+    """Return {"user_id", "email", "tenant"} when the request really came from your Liquid server, else None.
+
+    Pass method and path (with the query string, e.g. request.full_path) to check the stronger v2 signature,
+    which also covers them and the person's email and tenant.
+    """
     secret = secret or os.environ.get("LIQUID_SECRET")
-    get = (lambda k: headers.get(k) or headers.get(k.lower())) if hasattr(headers, "get") else (lambda k: None)
+    get = lambda k: headers.get(k) or headers.get(k.lower())
     user, ts, sig = get("X-Liquid-User"), get("X-Liquid-Timestamp"), get("X-Liquid-Signature")
     if not (user and ts and sig and secret):
         return None
     try:
         ts_i = int(ts)
-    except ValueError:
+    except (TypeError, ValueError):
         return None
-    if abs(time.time() * 1000 - ts_i) > max_age_ms:
+    if abs(int(time.time() * 1000) - ts_i) > max_age_ms:
         return None
-    if isinstance(body, bytes):
-        body = body.decode("utf-8")
+    v2 = get("X-Liquid-Signature-V2")
+    if v2 and method and path is not None:
+        email, tenant = get("X-Liquid-Email") or "", get("X-Liquid-Tenant") or ""
+        base = f"v2\n{ts_i}\n{method.upper()}\n{path}\n{user}\n{tenant}\n{email}\n{body or ''}"
+        expected = hmac.new(secret.encode(), base.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, v2):
+            return None
+        return {"user_id": user, "email": email or None, "tenant": tenant or None}
     expected = hmac.new(secret.encode(), f"{ts_i}.{user}.{body or ''}".encode(), hashlib.sha256).hexdigest()
     return {"user_id": user} if hmac.compare_digest(expected, sig) else None
 

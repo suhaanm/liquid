@@ -13,6 +13,8 @@ function h(tag, props, ...children) {
     if (k === 'class') el.className = v;
     else if (k === 'text') el.textContent = v;
     else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
+    // through the CSSOM: a style="" attribute is refused by a strict style-src policy, el.style is not
+    else if (k === 'style') el.style.cssText = String(v);
     else el.setAttribute(k, v === true ? '' : String(v));
   }
   for (const c of children.flat(Infinity)) if (c != null && c !== false) el.append(c instanceof Node ? c : document.createTextNode(String(c)));
@@ -20,7 +22,10 @@ function h(tag, props, ...children) {
 }
 const fill = (el, ...kids) => el.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false));
 const ago = (t) => { const s = Math.round((Date.now() - new Date(t).getTime()) / 1000); return s < 45 ? 'now' : s < 3600 ? `${Math.round(s / 60)}m` : s < 86400 ? `${Math.round(s / 3600)}h` : `${Math.round(s / 86400)}d`; };
-const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+// Every label can be renamed or translated by its English text: labels: { "Keep": "Behalten", "Undo": "Rückgängig" }.
+let labels = {};
+const L = (en) => (labels && typeof labels[en] === 'string' ? labels[en] : en);
 
 function highlight(code) {
   const frag = document.createDocumentFragment();
@@ -53,6 +58,8 @@ const STEP_ICON = { done: () => icon('check', 14), fail: () => icon('x', 14), no
 function shouldLoadFonts(settings) {
   if (settings.fonts === true || settings.fonts === false) return settings.fonts;
   if (settings.nonce) return false; // nonce-based policies rarely list other origins for fonts
+  // A policy sent as a header can't be read from the page; a blocked font is remembered instead (see below).
+  try { if (localStorage.getItem('liquid:fonts-blocked') === '1') return false; } catch (_) {}
   let origin = '';
   try { origin = new URL(settings.server, location.href).origin; } catch (_) { return false; }
   for (const meta of document.querySelectorAll('meta[http-equiv="Content-Security-Policy" i]')) {
@@ -65,30 +72,44 @@ function shouldLoadFonts(settings) {
 }
 
 export function mountWidget(core) {
+  labels = (core.settings && core.settings.labels) || {};
   const settings = core.settings;
   // Fonts must be declared at document level to be usable inside the shadow root. Pages with a strict
   // Content-Security-Policy usually block fonts from other origins, and asking anyway only fills the app's
   // console with violations, so those get the system font stack instead (`fonts: true` forces Geist).
-  try { if (shouldLoadFonts(settings)) addStyles(document, fontFaces(settings.server), 'liquid-fonts'); } catch (_) {}
+  try {
+    if (shouldLoadFonts(settings)) {
+      addStyles(document, fontFaces(settings.server), 'liquid-fonts');
+      document.addEventListener('securitypolicyviolation', (e) => { if (/^font-src|^default-src/.test(e.violatedDirective || e.effectiveDirective || '') && String(e.blockedURI || '').includes('/fonts/geist')) { try { localStorage.setItem('liquid:fonts-blocked', '1'); } catch (_) {} } });
+    }
+  } catch (_) {}
   const host = document.createElement('liquid-widget');
   host.setAttribute(UI_ATTR, '');
-  host.style.cssText = 'all: initial; position: fixed; z-index: 2147483600; top: 0; left: 0; width: 0; height: 0;';
+  host.style.cssText = `all: initial; position: fixed; z-index: ${Number(settings.zIndex) || 2147483600}; top: 0; left: 0; width: 0; height: 0;`;
   const root = host.attachShadow({ mode: 'open' });
   addStyles(root, css, 'ui');
 
   const mq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
   const light = () => settings.theme === 'light' || (settings.theme === 'auto' && mq && !mq.matches);
   const shell = h('div', { class: `lq${light() ? ' light' : ''}` });
+  // An accent colour of the owner's choosing (data-accent="#4f46e5"), for the orb, buttons and highlights.
+  if (settings.accent) {
+    shell.style.setProperty('--accent', settings.accent);
+    shell.style.setProperty('--accent-2', settings.accent);
+    const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(settings.accent);
+    if (hex) { const v = hex[1].length === 3 ? hex[1].split('').map((c) => c + c).join('') : hex[1]; const [r, g, b] = [0, 2, 4].map((i) => parseInt(v.slice(i, i + 2), 16)); shell.style.setProperty('--accent-soft', `rgba(${r}, ${g}, ${b}, .14)`); shell.style.setProperty('--accent-ink', (r * 299 + g * 587 + b * 114) / 1000 > 150 ? '#11130c' : '#ffffff'); }
+  }
   root.appendChild(shell);
   if (mq && mq.addEventListener) mq.addEventListener('change', () => shell.classList.toggle('light', light()));
 
   const ui = { open: false, mode: 'input', sheet: null, menu: false, picked: null, refine: null, run: null, steps: [], card: null, startedAt: 0, prompt: '', lastPrompt: '', expanded: null, editing: null, confirm: null, sel: -1, suggestions: [] };
 
   // ---------- launcher orb ----------
-  let corner = (() => { try { return localStorage.getItem('liquid:corner') || settings.position || 'bottom-right'; } catch (_) { return settings.position || 'bottom-right'; } })();
+  // A position the owner fixed (data-lock-position) wins over where a person dragged the orb.
+  let corner = (() => { if (settings.lockPosition) return settings.position || 'bottom-right'; try { return localStorage.getItem('liquid:corner') || settings.position || 'bottom-right'; } catch (_) { return settings.position || 'bottom-right'; } })();
   const pip = h('span', { class: 'pip', hidden: true });
-  const orb = h('button', { class: 'orb', 'data-el': 'launcher', 'aria-label': 'Change this app', 'aria-expanded': 'false' }, icon('logo', 20), pip);
-  const shortcutText = String(settings.shortcut || 'alt+l').split('+').map((k) => ({ alt: isMac ? '⌥' : 'Alt', shift: '⇧', ctrl: isMac ? '⌃' : 'Ctrl', meta: '⌘', cmd: '⌘', mod: isMac ? '⌘' : 'Ctrl' }[k.toLowerCase()] || k.toUpperCase())).join(isMac ? '' : '+');
+  const orb = h('button', { class: 'orb', 'data-el': 'launcher', 'aria-label': L('Change this app'), 'aria-expanded': 'false' }, icon('logo', 20), pip);
+  const shortcutText = String(settings.shortcut || 'alt+l').split('+').map((k) => ({ alt: isMac ? '⌥' : 'Alt', shift: isMac ? '⇧' : 'Shift', ctrl: isMac ? '⌃' : 'Ctrl', meta: isMac ? '⌘' : 'Win', cmd: '⌘', mod: isMac ? '⌘' : 'Ctrl' }[k.toLowerCase()] || k.toUpperCase())).join(isMac ? '' : '+');
   const tip = h('div', { class: 'tip', role: 'tooltip' }, 'Change this app', h('kbd', { text: shortcutText }));
   shell.append(orb, tip);
   // Stay clear of anything already fixed in our corner (chat bubbles, devtools buttons, cookie bars).
@@ -137,7 +158,10 @@ export function mountWidget(core) {
   };
   const avoid = () => { if (drag || picking) return; const next = measureLift(); if (Math.abs(next - lift) > 2) { lift = next; placeOrb(); } };
   placeOrb();
-  setTimeout(avoid, 800); setInterval(avoid, 2500); window.addEventListener('resize', avoid);
+  // Re-measured now and then, but only while the orb is showing and the tab is visible (it reads layout).
+  setTimeout(avoid, 800);
+  const avoidTimer = setInterval(() => { if (!ui.open && document.visibilityState === 'visible' && host.style.display !== 'none' && !orb.hidden) avoid(); }, 2500);
+  window.addEventListener('resize', avoid);
   orb.addEventListener('mouseenter', () => {
     const r = orb.getBoundingClientRect();
     tip.style.top = `${r.top + r.height / 2 - 15}px`;
@@ -163,12 +187,12 @@ export function mountWidget(core) {
 
   // ---------- dock ----------
   const sheetEl = h('div', { class: 'sheet glass', 'data-el': 'sheet', hidden: true });
-  const barEl = h('div', { class: 'bar glass', role: 'group', 'aria-label': 'Liquid' });
-  const dock = h('div', { class: 'dock', role: 'dialog', 'aria-label': 'Change this app', 'data-el': 'dock' }, sheetEl, barEl);
+  const barEl = h('div', { class: 'bar glass', role: 'group', 'aria-label': L('Liquid') });
+  const dock = h('div', { class: 'dock', role: 'dialog', 'aria-label': L('Change this app'), 'data-el': 'dock' }, sheetEl, barEl);
   const toastsEl = h('div', { class: 'toasts', 'aria-live': 'polite' });
   shell.append(dock, toastsEl);
 
-  const input = h('textarea', { rows: 1, 'data-el': 'input', placeholder: 'Change anything…', 'aria-label': 'Describe a change', spellcheck: 'true' });
+  const input = h('textarea', { rows: 1, 'data-el': 'input', placeholder: L('Change anything…'), 'aria-label': L('Describe a change'), spellcheck: 'true' });
   const grow = () => { input.style.height = 'auto'; input.style.height = `${Math.min(110, input.scrollHeight)}px`; };
   input.addEventListener('input', () => { grow(); refreshSend(); if (ui.mode === 'input') { ui.sheet = input.value.trim() ? (ui.sheet === 'suggest' ? null : ui.sheet) : (ui.sheet || 'suggest'); ui.sel = -1; renderSheet(); } });
   input.addEventListener('focus', () => { if (ui.mode === 'input' && !input.value.trim() && !ui.sheet) { ui.sheet = 'suggest'; renderSheet(); } });
@@ -239,7 +263,8 @@ export function mountWidget(core) {
   const combo = String(settings.shortcut || 'alt+l').toLowerCase().split('+');
   const key = combo.pop();
   document.addEventListener('keydown', (e) => {
-    const want = { alt: combo.includes('alt'), shift: combo.includes('shift'), ctrl: combo.includes('ctrl'), meta: combo.includes('meta') || combo.includes('cmd') || combo.includes('mod') };
+    // "mod" is ⌘ on a Mac and Ctrl everywhere else.
+    const want = { alt: combo.includes('alt'), shift: combo.includes('shift'), ctrl: combo.includes('ctrl') || (combo.includes('mod') && !isMac), meta: combo.includes('meta') || combo.includes('cmd') || (combo.includes('mod') && isMac) };
     const keyOk = (e.code || '').toLowerCase() === `key${key}` || (e.key || '').toLowerCase() === key;
     if (keyOk && e.altKey === want.alt && e.shiftKey === want.shift && e.ctrlKey === want.ctrl && e.metaKey === want.meta) { e.preventDefault(); e.stopPropagation(); toggle(); return; }
     if (!ui.open || picking) return;
@@ -263,8 +288,8 @@ export function mountWidget(core) {
       const markName = safe ? 'shield' : ui.mode === 'question' ? 'info' : 'logo';
       parts.push(h('div', { class: `mark${safe ? ' warn' : ''}`, title: safe ? 'Safe mode: your changes are off' : null }, icon(markName, 18, { stroke: 1.9 })));
       const tags = [];
-      if (ui.picked) tags.push(h('span', { class: 'tag mono', title: ui.picked.desc }, h('span', { text: ui.picked.label }), h('button', { 'aria-label': 'Remove element', onclick: () => { ui.picked = null; renderBar(); } }, icon('x', 12))));
-      if (ui.refine) tags.push(h('span', { class: 'tag', title: 'Refining this change' }, icon('refine', 12), h('span', { text: ui.refine.title }), h('button', { 'aria-label': 'Stop refining', onclick: () => { ui.refine = null; setPlaceholder(); renderBar(); } }, icon('x', 12))));
+      if (ui.picked) tags.push(h('span', { class: 'tag mono', title: ui.picked.desc }, h('span', { text: ui.picked.label }), h('button', { 'aria-label': L('Remove element'), onclick: () => { ui.picked = null; renderBar(); } }, icon('x', 12))));
+      if (ui.refine) tags.push(h('span', { class: 'tag', title: L('Refining this change') }, icon('refine', 12), h('span', { text: ui.refine.title }), h('button', { 'aria-label': L('Stop refining'), onclick: () => { ui.refine = null; setPlaceholder(); renderBar(); } }, icon('x', 12))));
       parts.push(h('div', { class: 'field' }, tags, input));
       setPlaceholder();
       if (ui.mode === 'input') {
@@ -280,34 +305,34 @@ export function mountWidget(core) {
     } else if (ui.mode === 'working') {
       const now = [...ui.steps].reverse().find((s) => s.state === 'now') || ui.steps[ui.steps.length - 1];
       parts.push(h('div', { class: 'mark busy' }, icon('logo', 18)));
-      parts.push(h('div', { class: 'status', 'data-el': 'status', title: 'Show steps', onclick: () => setSheet('steps') }, h('span', { class: 'txt', text: now ? now.label : 'Working' }), h('span', { class: 't', 'data-el': 'elapsed', text: `${Math.round((Date.now() - ui.startedAt) / 1000)}s` })));
+      parts.push(h('div', { class: 'status', 'data-el': 'status', title: L('Show steps'), onclick: () => setSheet('steps') }, h('span', { class: 'txt', text: now ? now.label : 'Working' }), h('span', { class: 't', 'data-el': 'elapsed', text: `${Math.round((Date.now() - ui.startedAt) / 1000)}s` })));
       parts.push(iconBtn('stop', 'Stop', async () => { const r = ui.run; reset(); if (r) await r.cancel(); toast('Stopped.'); }, { el: 'stop' }));
     } else if (ui.mode === 'result') {
       const c = ui.card.change; const r = ui.card.report; const ok = r && r.ok;
       parts.push(h('div', { class: `mark ${ok ? 'ok' : r && r.offPage ? '' : 'warn'}` }, icon(ok ? 'ok' : r && r.offPage ? 'info' : 'warn', 19)));
-      parts.push(h('div', { class: 'result', 'data-el': 'proposal', title: 'Details', onclick: () => setSheet('details') },
+      parts.push(h('div', { class: 'result', 'data-el': 'proposal', title: L('Details'), onclick: () => setSheet('details') },
         h('span', { class: 'ttl', 'data-el': 'title', text: c.title }),
         h('span', { class: `sub ${ok ? 'ok' : r && !r.offPage ? 'warn' : ''}`, 'data-el': 'tested', text: subline(r, c) })));
       parts.push(iconBtn('refine', 'Refine', () => { ui.refine = { id: c.id, title: c.title }; ui.mode = 'input'; ui.sheet = null; renderBar(); renderSheet(); input.focus(); }, { el: 'refine' }));
-      parts.push(h('button', { class: 'btn sec', 'data-el': 'undo', onclick: () => undo(), title: 'Undo' }, icon('undo', 15), h('span', { class: 'label', text: 'Undo' })));
-      parts.push(h('button', { class: 'btn pri', 'data-el': 'keep', onclick: (e) => keep(e.currentTarget), title: `Keep (${isMac ? '⌘' : 'Ctrl'}↵)` }, icon('check', 15, { stroke: 2.2 }), h('span', { text: 'Keep' })));
+      parts.push(h('button', { class: 'btn sec', 'data-el': 'undo', onclick: () => undo(), title: L('Undo') }, icon('undo', 15), h('span', { class: 'label', text: L('Undo') })));
+      parts.push(h('button', { class: 'btn pri', 'data-el': 'keep', onclick: (e) => keep(e.currentTarget), title: `Keep (${isMac ? '⌘' : 'Ctrl'}↵)` }, icon('check', 15, { stroke: 2.2 }), h('span', { text: L('Keep') })));
     } else if (ui.mode === 'cannot') {
       parts.push(h('div', { class: 'mark warn' }, icon('info', 19)));
-      parts.push(h('div', { class: 'result', 'data-el': 'cannot', onclick: () => setSheet('cannot') }, h('span', { class: 'ttl', text: 'This needs the app’s developer' }), h('span', { class: 'sub', text: ui.card.reason })));
+      parts.push(h('div', { class: 'result', 'data-el': 'cannot', onclick: () => setSheet('cannot') }, h('span', { class: 'ttl', text: L('This needs the app’s developer') }), h('span', { class: 'sub', text: ui.card.reason })));
       parts.push(iconBtn('x', 'Dismiss', () => reset(), { el: 'dismiss' }));
-      parts.push(h('button', { class: 'btn pri', 'data-el': 'send-request', onclick: (e) => sendRequest(e.currentTarget) }, icon('mail', 15), h('span', { text: 'Send request' })));
+      parts.push(h('button', { class: 'btn pri', 'data-el': 'send-request', onclick: (e) => sendRequest(e.currentTarget) }, icon('mail', 15), h('span', { text: L('Send request') })));
     } else if (ui.mode === 'answer') {
       const { first, rest } = splitAnswer(ui.card.text);
       parts.push(h('div', { class: 'mark' }, icon('info', 19)));
       // With the full answer open above, the bar keeps just its first sentence.
-      parts.push(h('div', { class: 'result', 'data-el': 'answer', title: 'Read all', onclick: () => setSheet('answer') }, h('span', { class: 'ttl', text: first }), rest && ui.sheet !== 'answer' ? h('span', { class: 'sub', text: rest }) : null));
+      parts.push(h('div', { class: 'result', 'data-el': 'answer', title: L('Read all'), onclick: () => setSheet('answer') }, h('span', { class: 'ttl', text: first }), rest && ui.sheet !== 'answer' ? h('span', { class: 'sub', text: rest }) : null));
       parts.push(iconBtn('x', 'Dismiss', () => reset(), { el: 'dismiss' }));
-      parts.push(h('button', { class: 'btn sec', 'data-el': 'reply', onclick: () => { reset(); input.focus(); } }, icon('send', 15), h('span', { class: 'label', text: 'Ask something else' })));
+      parts.push(h('button', { class: 'btn sec', 'data-el': 'reply', onclick: () => { reset(); input.focus(); } }, icon('send', 15), h('span', { class: 'label', text: L('Ask something else') })));
     } else if (ui.mode === 'error') {
       parts.push(h('div', { class: 'mark bad' }, icon('alert', 19)));
-      parts.push(h('div', { class: 'result', 'data-el': 'error' }, h('span', { class: 'ttl', text: 'That didn’t work' }), h('span', { class: 'sub', text: ui.card.message || 'Something went wrong' })));
+      parts.push(h('div', { class: 'result', 'data-el': 'error' }, h('span', { class: 'ttl', text: L('That didn’t work') }), h('span', { class: 'sub', text: ui.card.message || 'Something went wrong' })));
       parts.push(iconBtn('x', 'Dismiss', () => reset(), { el: 'dismiss' }));
-      if (ui.lastPrompt) parts.push(h('button', { class: 'btn sec', 'data-el': 'retry', onclick: () => { input.value = ui.lastPrompt; reset(); send(); } }, icon('restore', 15), h('span', { class: 'label', text: 'Try again' })));
+      if (ui.lastPrompt) parts.push(h('button', { class: 'btn sec', 'data-el': 'retry', onclick: () => { input.value = ui.lastPrompt; reset(); send(); } }, icon('restore', 15), h('span', { class: 'label', text: L('Try again') })));
     }
     if (ui.menu) parts.push(menu());
     fill(barEl, parts);
@@ -341,11 +366,11 @@ export function mountWidget(core) {
   // ---------- menu ----------
   function menu() {
     const m = h('div', { class: 'menu glass', role: 'menu', 'data-el': 'menu' },
-      h('div', { class: 'rowi', role: 'menuitemcheckbox', 'aria-checked': String(core.paused), onclick: async () => { await core.pause(!core.paused); ui.menu = false; renderBar(); renderSheet(); toast(core.paused ? 'Your changes are paused.' : 'Your changes are back on.'); } }, h('span', { class: 'ic' }, icon('pause', 15)), h('span', { class: 'lbl', text: 'Pause my changes' }), h('span', { class: 'sw', 'aria-checked': String(core.paused) })),
+      h('div', { class: 'rowi', role: 'menuitemcheckbox', 'aria-checked': String(core.paused), onclick: async () => { await core.pause(!core.paused); ui.menu = false; renderBar(); renderSheet(); toast(core.paused ? 'Your changes are paused.' : 'Your changes are back on.'); } }, h('span', { class: 'ic' }, icon('pause', 15)), h('span', { class: 'lbl', text: L('Pause my changes') }), h('span', { class: 'sw', 'aria-checked': String(core.paused) })),
       h('div', { class: 'rowi', role: 'menuitem', onclick: () => core.setSafeMode(!core.state.safeMode) }, h('span', { class: 'ic' }, icon('shield', 15)), h('span', { class: 'lbl', text: core.state.safeMode ? 'Leave safe mode' : 'Reload in safe mode' })),
-      core.owner ? h('div', { class: 'rowi', role: 'menuitem', onclick: () => window.open(core.dashboardUrl(), '_blank', 'noopener') }, h('span', { class: 'ic' }, icon('external', 15)), h('span', { class: 'lbl', text: 'Owner dashboard' })) : null,
+      core.owner ? h('div', { class: 'rowi', role: 'menuitem', onclick: () => window.open(core.dashboardUrl(), '_blank', 'noopener') }, h('span', { class: 'ic' }, icon('external', 15)), h('span', { class: 'lbl', text: L('Owner dashboard') })) : null,
       h('div', { class: 'divider' }),
-      h('div', { class: 'rowi', style: 'cursor:default' }, h('span', { class: 'lbl', style: 'color:var(--faint)', text: 'Open Liquid' }), h('kbd', { text: shortcutText })));
+      h('div', { class: 'rowi', style: 'cursor:default' }, h('span', { class: 'lbl', style: 'color:var(--faint)', text: L('Open Liquid') }), h('kbd', { text: shortcutText })));
     m.addEventListener('pointerdown', (e) => e.stopPropagation());
     return m;
   }
@@ -374,7 +399,7 @@ export function mountWidget(core) {
 
   function sheetSuggest() {
     ui.suggestions = suggestionsFor();
-    return h('div', { role: 'listbox', 'aria-label': 'Suggestions' }, ui.suggestions.map((t, i) => h('div', { class: `rowi${i === ui.sel ? ' sel' : ''}`, role: 'option', 'aria-selected': String(i === ui.sel), 'data-el': 'suggestion', onclick: () => useSuggestion(t) }, h('span', { class: 'ic' }, icon('spark', 15)), h('span', { class: 'lbl', text: t }), i === ui.sel ? h('span', { class: 'ic' }, icon('enter', 14)) : null)));
+    return h('div', { role: 'listbox', 'aria-label': L('Suggestions') }, ui.suggestions.map((t, i) => h('div', { class: `rowi${i === ui.sel ? ' sel' : ''}`, role: 'option', 'aria-selected': String(i === ui.sel), 'data-el': 'suggestion', onclick: () => useSuggestion(t) }, h('span', { class: 'ic' }, icon('spark', 15)), h('span', { class: 'lbl', text: t }), i === ui.sel ? h('span', { class: 'ic' }, icon('enter', 14)) : null)));
   }
 
   function sheetSteps() {
@@ -390,11 +415,11 @@ export function mountWidget(core) {
       h('p', { text: ui.card.summary || c.summary || '' }),
       checks.length ? h('div', { class: 'chips' }, checks.slice(0, 6).map((k) => h('span', { class: `chip ${k.ok ? 'ok' : 'bad'}` }, icon(k.ok ? 'check' : 'x', 12), k.t.slice(0, 48)))) : null,
       h('div', { class: 'chips' },
-        h('span', { class: 'chip', title: 'Pages' }, (v.routes || ['**']).join(', ')),
+        h('span', { class: 'chip', title: L('Pages') }, (v.routes || ['**']).join(', ')),
         (v.server || []).length ? h('span', { class: 'chip' }, `${v.server.length} server function${v.server.length === 1 ? '' : 's'}`) : null,
         blocks.length ? h('button', { class: 'chip', 'data-el': 'show-code', onclick: (e) => { codeBox.hidden = !codeBox.hidden; if (!codeBox.hidden && !codeBox.firstChild) for (const [label, code] of blocks) { const p = h('pre', { 'aria-label': label }); p.append(highlight(`// ${label}\n${code}`)); codeBox.append(p); } e.currentTarget.classList.toggle('ok', !codeBox.hidden); } }, icon('code', 12), 'Code') : null),
       codeBox,
-      core.owner ? h('p', { style: 'font-size:12.5px;color:var(--faint)', text: 'You own this app: once kept, you can apply it for everyone or promote it to code from your changes.' }) : null);
+      core.owner ? h('p', { style: 'font-size:12.5px;color:var(--faint)', text: L('You own this app: once kept, you can apply it for everyone or promote it to code from your changes.') }) : null);
   }
 
   function sheetQuestion() {
@@ -453,11 +478,11 @@ export function mountWidget(core) {
     const all = core.changes();
     const mine = all.filter((c) => c.scope !== 'global');
     const global = all.filter((c) => c.scope === 'global');
-    const head = h('div', { class: 'head' }, h('span', { class: 'h', text: 'Your changes' }), h('span', { class: 'sp' }),
+    const head = h('div', { class: 'head' }, h('span', { class: 'h', text: L('Your changes') }), h('span', { class: 'sp' }),
       iconBtn(core.paused ? 'eye' : 'pause', core.paused ? 'Resume my changes' : 'Pause my changes', async () => { await core.pause(!core.paused); renderSheet(); }, { on: core.paused, el: 'pause' }),
       iconBtn('more', 'More', (e) => { e.stopPropagation(); ui.menu = !ui.menu; renderBar(); }, { el: 'more' }));
-    if (!mine.length && !global.length) return h('div', null, head, h('div', { class: 'empty', text: 'Nothing yet. Ask for a change and it will live here.' }));
-    return h('div', { 'data-el': 'changes-list' }, head, mine.map((c) => changeRow(c, false)), global.length ? [h('div', { class: 'head', 'data-el': 'owner-section' }, h('span', { class: 'h', text: 'Everyone' })), global.map((c) => changeRow(c, true))] : null);
+    if (!mine.length && !global.length) return h('div', null, head, h('div', { class: 'empty', text: L('Nothing yet. Ask for a change and it will live here.') }));
+    return h('div', { 'data-el': 'changes-list' }, head, mine.map((c) => changeRow(c, false)), global.length ? [h('div', { class: 'head', 'data-el': 'owner-section' }, h('span', { class: 'h', text: L('Everyone') })), global.map((c) => changeRow(c, true))] : null);
   }
 
   function changeRow(c, isGlobal) {
@@ -470,7 +495,7 @@ export function mountWidget(core) {
     }
     let label;
     if (ui.editing === c.id) {
-      label = h('input', { class: 'edit', value: c.title, 'aria-label': 'Name' });
+      label = h('input', { class: 'edit', value: c.title, 'aria-label': L('Name') });
       const save = async () => { const t = label.value.trim(); ui.editing = null; if (t && t !== c.title) await core.rename(c.id, t); renderSheet(); };
       label.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') save(); if (e.key === 'Escape') { ui.editing = null; renderSheet(); } });
       label.addEventListener('blur', save);
@@ -497,15 +522,15 @@ export function mountWidget(core) {
     if (ui.expanded === c.id && ui.versions) {
       box.push(h('div', { class: 'sub-list' }, ui.versions.slice(0, 8).map((v) => h('div', { class: 'rowi', 'data-el': 'version' },
         h('span', { class: 'lbl', text: `v${v.version} · ${v.reason || 'edit'}` }), h('span', { class: 'meta', text: ago(v.createdAt) }),
-        v.version === (c.version && c.version.version) ? h('span', { class: 'meta', style: 'color:var(--ok)', text: 'live' }) : iconBtn('restore', `Restore v${v.version}`, async () => { await core.restore(c.id, v.version); ui.expanded = null; toast(`Restored v${v.version}.`, 'ok'); renderSheet(); })))));
+        v.version === (c.version && c.version.version) ? h('span', { class: 'meta', style: 'color:var(--ok)', text: L('live') }) : iconBtn('restore', `Restore v${v.version}`, async () => { await core.restore(c.id, v.version); ui.expanded = null; toast(`Restored v${v.version}.`, 'ok'); renderSheet(); })))));
     }
     return box;
   }
 
   function sheetInbox() {
     const list = core.state.notifications;
-    const head = h('div', { class: 'head' }, h('span', { class: 'h', text: 'Notifications' }));
-    if (!list.length) return h('div', null, head, h('div', { class: 'empty', text: 'No notifications.' }));
+    const head = h('div', { class: 'head' }, h('span', { class: 'h', text: L('Notifications') }));
+    if (!list.length) return h('div', null, head, h('div', { class: 'empty', text: L('No notifications.') }));
     return h('div', { 'data-el': 'inbox-list' }, head, list.slice(0, 40).map((n) => {
       const row = h('div', { class: `rowi${ui.expanded === n.id ? ' sel' : ''}`, onclick: () => { ui.expanded = ui.expanded === n.id ? null : n.id; if (!n.read) core.markRead(n.id); renderSheet(); renderBar(); } },
         h('span', { class: `dot ${n.read ? 'off' : 'active'}` }), h('span', { class: 'lbl', text: n.title }), h('span', { class: 'meta', text: ago(n.createdAt) }));
@@ -605,7 +630,7 @@ export function mountWidget(core) {
     const wasOpen = ui.open;
     shell.classList.remove('open');
     const box = h('div', { class: 'pick-box' }); const tag = h('div', { class: 'pick-tag' });
-    const hint = h('div', { class: 'pick-hint' }, icon('target', 15), 'Click what you mean', h('kbd', { text: 'Esc' }));
+    const hint = h('div', { class: 'pick-hint' }, icon('target', 15), 'Click what you mean', h('kbd', { text: L('Esc') }));
     shell.append(box, tag, hint);
     let current = null;
     const target = (e) => { const t = e.composedPath().find((n) => n.nodeType === 1 && n !== host && !(n.closest && n.closest(`[${UI_ATTR}]`))); return t && t !== document.documentElement && t !== document.body ? t : null; };
@@ -642,10 +667,19 @@ export function mountWidget(core) {
   core.on('resume', (runs) => { if (!ui.run && runs.length) attach(runs[runs.length - 1], true); });
   core.on('route', () => { if (ui.open && (ui.sheet === 'changes' || ui.sheet === 'suggest')) renderSheet(); });
 
+  // No orb (data-orb="false"): the shortcut and Liquid.open() still work, for apps with their own button.
+  if (settings.orb === false) { orb.hidden = true; tip.hidden = true; }
+  // Routes the owner excluded (data-exclude): Liquid steps aside entirely.
+  core.on('excluded', (ex) => { if (ex && ui.open) close(); host.style.display = ex ? 'none' : ''; });
+  if (core.excluded) host.style.display = 'none';
+
   const mount = () => { if (!host.isConnected) (document.documentElement || document.body).appendChild(host); };
   if (document.documentElement) mount(); else document.addEventListener('DOMContentLoaded', mount, { once: true });
-  setInterval(mount, 1500);
+  const mountTimer = setInterval(mount, 1500);
 
   renderBar(); renderSheet();
-  return { open, close, toast, host };
+  return {
+    open, close, toast, host,
+    destroy() { clearInterval(mountTimer); clearInterval(avoidTimer); clearInterval(tick); window.removeEventListener('resize', avoid); host.remove(); },
+  };
 }

@@ -5,6 +5,12 @@ import { templatePath } from '../shared/routes.js';
 
 const MAX_ENDPOINTS = 60;
 const SECRET_KEY = /pass(word)?|secret|token|auth|session|cookie|ssn|social|card|cvv|cvc|iban|account.?num|routing|otp|pin$|private.?key|api.?key/i;
+// Personal details are shown to the agent as a shape, never as the value.
+const PERSONAL_KEY = /e.?mail|phone|mobile|tel$|address|street|postcode|zip|birth|dob|passport|licen[cs]e|tax.?id|national.?id/i;
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const PHONE = /^\+?[\d\s().-]{7,20}$/;
+const MAX_BODY = 1_000_000; // bigger responses are counted, not read
+let liquidPrefix = '';
 const endpoints = new Map();
 let allowedOrigins = new Set();
 let liquidOrigin = '';
@@ -28,11 +34,13 @@ export function sampleOf(value, depth = 0) {
   if (typeof value === 'object') {
     if (depth > 4) return '{…}';
     const o = {};
-    for (const [k, v] of Object.entries(value).slice(0, 30)) o[k] = SECRET_KEY.test(k) ? '[redacted]' : sampleOf(v, depth + 1);
+    for (const [k, v] of Object.entries(value).slice(0, 30)) o[k] = SECRET_KEY.test(k) ? '[redacted]' : PERSONAL_KEY.test(k) && v != null && typeof v !== 'object' ? `[${typeof v}]` : sampleOf(v, depth + 1);
     return o;
   }
   if (typeof value === 'string') {
     if (/^eyJ[\w-]+\.[\w-]+\./.test(value) || /^(sk|pk|rk)_(live|test)_/.test(value)) return '[redacted]';
+    if (EMAIL.test(value)) return '[email]';
+    if (PHONE.test(value) && /\d{7}/.test(value.replace(/\D/g, ''))) return '[phone]';
     return value.length > 60 ? value.slice(0, 57) + '…' : value;
   }
   return value;
@@ -41,7 +49,7 @@ export function sampleOf(value, depth = 0) {
 function record(method, url, status, contentType, reqBody, resData) {
   let u;
   try { u = new URL(url, location.href); } catch (_) { return; }
-  if (liquidOrigin && u.origin === liquidOrigin) return;
+  if (liquidPrefix && (u.href === liquidPrefix || u.href.startsWith(`${liquidPrefix}/`))) return;
   if (u.origin !== location.origin && !allowedOrigins.has(u.origin)) return;
   if (/\.(js|mjs|css|map|png|jpe?g|gif|svg|webp|woff2?|ttf|ico)$/i.test(u.pathname)) return;
   if (/\/(@vite|@fs|__vite|_next\/static|_next\/webpack|sockjs-node|hot-update)/.test(u.pathname)) return;
@@ -54,7 +62,8 @@ function record(method, url, status, contentType, reqBody, resData) {
     method: method.toUpperCase(),
     path: template,
     origin: u.origin === location.origin ? undefined : u.origin,
-    example: u.pathname + (u.search ? u.search.slice(0, 120) : ''),
+    // query values can hold personal details (search terms, emails): only the names are kept
+    example: u.pathname + (u.search ? `?${Array.from(u.searchParams.keys()).slice(0, 12).map((k) => `${k}=…`).join('&')}` : ''),
     query: Array.from(new Set([...(prev.query || []), ...u.searchParams.keys()])).slice(0, 12),
     status,
     contentType: (contentType || '').split(';')[0],
@@ -69,10 +78,29 @@ function record(method, url, status, contentType, reqBody, resData) {
   while (endpoints.size > MAX_ENDPOINTS) endpoints.delete(endpoints.keys().next().value);
 }
 
+// application/json and +json only: never streams (ndjson, event streams), which would never finish.
+const isJson = (ct) => /^application\/([\w.-]+\+)?json\b/i.test(ct.trim());
+
+// A response body read only up to MAX_BODY bytes; null when larger (the reader is cancelled).
+async function readCapped(res) {
+  const reader = res.body.getReader();
+  const chunks = []; let n = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    n += value.length;
+    if (n > MAX_BODY) { try { reader.cancel(); } catch (_) {} return null; }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(n); let at = 0;
+  for (const c of chunks) { all.set(c, at); at += c.length; }
+  return new TextDecoder().decode(all);
+}
+
 export function installNetworkObserver({ liquidServer, apiOrigins = [] } = {}) {
   if (installed || typeof window === 'undefined') return;
   installed = true;
-  try { liquidOrigin = new URL(liquidServer).origin; } catch (_) {}
+  try { const lu = new URL(liquidServer); liquidOrigin = lu.origin; liquidPrefix = lu.href.replace(/\/$/, ''); } catch (_) {}
   allowedOrigins = new Set(apiOrigins.map((o) => { try { return new URL(o).origin; } catch (_) { return o; } }));
   const origFetch = window.fetch;
   if (typeof origFetch === 'function') {
@@ -86,8 +114,8 @@ export function installNetworkObserver({ liquidServer, apiOrigins = [] } = {}) {
           try {
             const ct = res.headers.get('content-type') || '';
             const len = Number(res.headers.get('content-length') || 0);
-            if (ct.includes('json') && len < 2_000_000) {
-              res.clone().json().then((data) => record(method, url, res.status, ct, body, data), () => record(method, url, res.status, ct, body));
+            if (isJson(ct) && len < MAX_BODY && res.body) {
+              readCapped(res.clone()).then((text) => { let data; try { data = text == null ? undefined : JSON.parse(text); } catch (_) {} record(method, url, res.status, ct, body, data); }, () => record(method, url, res.status, ct, body));
             } else record(method, url, res.status, ct, body);
           } catch (_) { /* observation must never affect the app */ }
         }, () => {});
@@ -106,7 +134,7 @@ export function installNetworkObserver({ liquidServer, apiOrigins = [] } = {}) {
           try {
             const ct = this.getResponseHeader('content-type') || '';
             let data;
-            if (ct.includes('json')) { if (this.responseType === 'json') data = this.response; else if (!this.responseType || this.responseType === 'text') data = JSON.parse(this.responseText); }
+            if (isJson(ct)) { if (this.responseType === 'json') data = this.response; else if ((!this.responseType || this.responseType === 'text') && this.responseText.length < MAX_BODY) data = JSON.parse(this.responseText); }
             record(meta.method, meta.url, this.status, ct, typeof body === 'string' ? body : undefined, data);
           } catch (_) {}
         });

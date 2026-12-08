@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 // Who may read or write what through a connector. Every connector, built in or plugin, is wrapped by
 // this policy: table and column allowlists, sensitive columns hidden by default, rows scoped to the
 // signed-in person, read-only unless a table opts into writes, and owners-only unless opened up.
@@ -18,11 +19,27 @@ export function inferType(url = '') {
 
 // Values like "env:DATABASE_URL" or "{{env:DATABASE_URL}}" are read from the environment, so secrets
 // stay out of liquid.config.json.
+// "file:/path" reads a file (a CA certificate, a key), and nested options are resolved all the way down, so
+// { "ssl": { "ca": "file:/etc/ssl/rds-ca.pem" } } works.
 export function resolveEnv(v, env = process.env) {
+  if (Array.isArray(v)) return v.map((x) => resolveEnv(x, env));
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, resolveEnv(x, env)]));
   if (typeof v !== 'string') return v;
   const m = v.match(/^env:([A-Za-z_][A-Za-z0-9_]*)$/);
   if (m) return env[m[1]] || '';
+  const f = v.match(/^file:(.+)$/);
+  if (f) { try { return fs.readFileSync(f[1], 'utf8'); } catch (e) { throw new Error(`cannot read ${f[1]}: ${e.message}`); } }
   return v.replace(/\{\{env:([A-Za-z_][A-Za-z0-9_]*)\}\}/g, (_, n) => env[n] || '');
+}
+
+// "ssl": "require" (encrypted, any certificate; managed databases with their own CA), "verify" (system CAs or
+// NODE_EXTRA_CA_CERTS), false, or an object passed to the driver ({ ca, rejectUnauthorized }).
+export function sslOption(v) {
+  if (v === undefined || v === null || v === '') return undefined;
+  if (v === false || v === 'off' || v === 'disable' || v === 'false') return false;
+  if (v === true || v === 'require' || v === 'no-verify' || v === 'true') return { rejectUnauthorized: false };
+  if (v === 'verify' || v === 'verify-full' || v === 'verify-ca') return { rejectUnauthorized: true };
+  return v;
 }
 
 function normScope(s, scopeBy) {

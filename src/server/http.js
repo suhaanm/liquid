@@ -1,4 +1,5 @@
 // A tiny router with JSON bodies, CORS, errors and server-sent events. No framework needed.
+import zlib from 'node:zlib';
 export class HttpError extends Error {
   constructor(status, message, data) { super(message); this.status = status; this.data = data; }
 }
@@ -45,11 +46,19 @@ export async function readJson(req, limit) {
   try { return JSON.parse(buf.toString('utf8')); } catch (_) { throw new HttpError(400, 'Body must be JSON'); }
 }
 
+// JSON or text. Bodies over 2 KB are gzipped when the client accepts it (dashboard lists can be large).
 export function send(res, status, data, headers = {}) {
   if (res.headersSent) return;
-  const body = typeof data === 'string' || Buffer.isBuffer(data) ? data : JSON.stringify(data);
-  res.writeHead(status, { 'Content-Type': typeof data === 'string' && !headers['Content-Type'] ? 'text/plain; charset=utf-8' : 'application/json; charset=utf-8', ...headers });
-  res.end(body);
+  let body = typeof data === 'string' || Buffer.isBuffer(data) ? data : JSON.stringify(data);
+  const h = { 'Content-Type': typeof data === 'string' && !headers['Content-Type'] ? 'text/plain; charset=utf-8' : 'application/json; charset=utf-8', ...headers };
+  const ae = res.req && String(res.req.headers['accept-encoding'] || '');
+  if (ae && /\bgzip\b/.test(ae) && Buffer.byteLength(body) > 2048 && !h['Content-Encoding']) {
+    body = zlib.gzipSync(body, { level: 6 });
+    h['Content-Encoding'] = 'gzip';
+    h.Vary = h.Vary ? `${h.Vary}, Accept-Encoding` : 'Accept-Encoding';
+  }
+  res.writeHead(status, h);
+  res.end(res.req && res.req.method === 'HEAD' ? undefined : body);
 }
 
 // An origin pattern: an exact origin, "*", or an origin with * standing for one or more host labels or a port:
@@ -65,13 +74,16 @@ export function originMatches(origin, pattern) {
   return new RegExp(`^${src}$`).test(origin);
 }
 
-export function cors(req, res, allowed) {
+// credentials: allow cookies on Liquid's requests, for apps behind a sign-in proxy (Cloudflare Access, IAP,
+// oauth2-proxy) that must see its cookie on every request, Liquid's included.
+export function cors(req, res, allowed, { credentials = false } = {}) {
   const origin = req.headers.origin;
   if (!origin) return true;
   const ok = allowed === '*' || (Array.isArray(allowed) && allowed.some((a) => originMatches(origin, String(a))));
   if (!ok) return false;
   res.setHeader('Access-Control-Allow-Origin', origin);
   res.setHeader('Vary', 'Origin');
+  if (credentials) res.setHeader('Access-Control-Allow-Credentials', 'true');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Accept, Last-Event-ID');
   res.setHeader('Access-Control-Max-Age', '600');
@@ -82,9 +94,13 @@ export function cors(req, res, allowed) {
 // Server-sent events. Returns { send(type, data, id), close(), closed }.
 export function sse(req, res) {
   res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
-  res.write(': connected\n\n');
+  // 2 KB of padding first: some proxies (and older Azure/IIS front ends) hold back a response until they have a buffer
+  // full, which would stall a stream. Then a ping every 15 s, under every common idle timeout (Cloudflare 100 s,
+  // Azure 230 s, AWS ALB 60 s); the browser treats 45 s of silence as a dead stream and reconnects.
+  res.write(`: connected${' '.repeat(2048)}\n\n`);
   const stream = { closed: false };
-  const ping = setInterval(() => { if (!stream.closed) res.write(': ping\n\n'); }, 15000);
+  const ping = setInterval(() => { if (!stream.closed) res.write(`event: ping\ndata: ${Date.now()}\n\n`); }, 15000);
+  ping.unref?.();
   const close = () => { if (stream.closed) return; stream.closed = true; clearInterval(ping); try { res.end(); } catch (_) {} stream.onclose && stream.onclose(); };
   req.on('close', close);
   stream.send = (type, data, id) => {

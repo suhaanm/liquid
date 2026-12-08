@@ -65,6 +65,48 @@ carries the admin token after `#token=`), or run `liquid token`. On a server the
 **Changes from before are gone.** Liquid keeps everything in the project's `.liquid/` folder (or `LIQUID_DATA_DIR`). On a server,
 make sure that folder is on a persistent disk.
 
+**The widget can't be typed into while one of the app's modal dialogs is open.** A modal dialog (`<dialog>` opened with
+`showModal()`, or a focus-trapping modal library) makes everything outside it unreachable, Liquid included. Close the dialog
+first, or ask for the change with the dialog closed and Liquid applies it when the dialog opens.
+
+## Deployments
+
+**The widget works but answers arrive slowly, or "live updates are blocked on this network; polling instead" in the
+console.** Something between the browser and Liquid holds server-sent events back (a corporate proxy, a CDN, a rewrite
+that buffers). Liquid falls back to polling by itself, so everything works; for instant updates, turn buffering off for
+`/v1/stream` and `/v1/runs/*/events` (see [Deploying](deploying.md#behind-a-reverse-proxy)).
+
+**Behind a proxy that rewrites paths, the dashboard is blank or the widget calls the wrong URL.** Tell Liquid its public
+address: `LIQUID_PUBLIC_URL=https://app.example.com/liquid` (or `LIQUID_BASE_PATH=/liquid`), and load the script from that
+address. The widget takes its server from the script's own folder.
+
+**"Origin … is not allowed".** Add the app's origin to `origins` (or `LIQUID_ORIGINS`, comma-separated; `https://*.example.com`
+patterns work). Serving Liquid under the app's own domain avoids cross-origin requests altogether.
+
+**People are signed out at random, or "bad token signature" with several servers.** Each server must use the same
+storage: with several servers, give them one PostgreSQL database (`LIQUID_DATABASE_URL`). If they deliberately use
+separate databases, set the same `LIQUID_SESSION_SECRET` on all of them.
+
+**Schedules run twice, or a setting saved in the dashboard doesn't apply on every server.** The servers don't share a
+database. Point them all at the same `LIQUID_DATABASE_URL`.
+
+**Scheduled functions don't run on Cloud Run (or any platform that scales to zero).** Keep at least one instance running
+with CPU always allocated.
+
+**"Could not connect to PostgreSQL".** Check the URL, that the database exists, and TLS: managed databases usually need
+`sslmode=require` (or `LIQUID_DATABASE_SSL=require`); add the provider's CA with `LIQUID_DATABASE_CA` to verify it. Liquid
+waits up to a minute for a database that is still starting.
+
+**Requests to the AI time out behind a corporate firewall.** Set `HTTPS_PROXY` (and `NO_PROXY` for internal hosts), and
+`NODE_EXTRA_CA_CERTS` if the proxy inspects TLS. `liquid doctor --ai` sends one test request.
+
+**"This page enforces Trusted Types and does not allow Liquid's policy".** Add `liquid` to the page's `trusted-types`
+directive (or set `data-trusted-types` to a policy name it allows). For a strict Content-Security-Policy, allow the Liquid
+server in `script-src` and `connect-src`; nothing else needs loosening.
+
+**Bedrock, Vertex AI or Foundry: "needs the … package".** Their clients are separate packages: the Docker image includes
+them; elsewhere `npm install` the one named in the message next to Liquid (or reinstall with `USELIQUID_CLOUD=bedrock`).
+
 ## Still stuck
 
 Open an [issue](https://github.com/suhaanm/liquid/issues/new/choose) with the output of `liquid doctor`, your stack, and what you

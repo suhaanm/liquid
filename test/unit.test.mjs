@@ -18,7 +18,7 @@ t('environment variables configure a server without a config file', () => {
   assert.equal(cfg.project, 'shop'); assert.deepEqual(cfg.origins, ['https://shop.example.com', 'https://admin.example.com']);
   assert.equal(cfg.identity.mode, 'signed'); assert.equal(cfg.identity.secret, 's3cret'); assert.deepEqual(cfg.identity.owners, ['u1', 'u2']);
   assert.equal(cfg.host, '0.0.0.0'); assert.equal(cfg.port, 8080);
-  assert.throws(() => resolveConfig({}, { cwd: '/srv/app', env: { LIQUID_IDENTITY: 'signed' } }), /no secret/);
+  assert.throws(() => resolveConfig({}, { cwd: '/srv/app', env: { LIQUID_IDENTITY: 'signed' } }), /nothing can verify tokens/);
   assert.equal(resolveConfig({ project: 'from-file' }, { cwd: '/srv/app', env: {} }).project, 'from-file');
 });
 t('routes', () => {

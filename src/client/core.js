@@ -7,9 +7,13 @@ import { installNetworkObserver, observedEndpoints } from './network.js';
 import { domSnapshot, styleProfile, detectFrameworks, needsHydrationWait } from './snapshot.js';
 import { patchAttachShadow, observeNewShadowRoot, startWatching, stableSelector, describeEl, queryAll, setStyleNonce } from './dom.js';
 import { setServerBase, currentStrategy, used as execUsed } from './exec.js';
+import { setTrustedTypesPolicyName } from './dom.js';
+import { matchRoute } from '../shared/routes.js';
 
 // Set by the build from package.json.
 export const VERSION = typeof __LIQUID_VERSION__ === 'string' ? __LIQUID_VERSION__ : '0.0.0-dev';
+
+const defined = (o) => Object.fromEntries(Object.entries(o || {}).filter(([, v]) => v !== undefined));
 
 function emitter() {
   const map = new Map();
@@ -54,7 +58,7 @@ export function createCore(settings) {
   const ev = emitter();
   const server = settings.server;
   const project = settings.project;
-  const api = new LiquidApi({ server, project });
+  const api = new LiquidApi({ server, project, credentials: settings.credentials });
   setServerBase(server);
   const url = new URL(location.href);
   const safeParam = url.searchParams.get('liquid');
@@ -67,8 +71,10 @@ export function createCore(settings) {
   };
 
   setStyleNonce(settings.nonce);
+  if (settings.trustedTypesPolicy) setTrustedTypesPolicyName(settings.trustedTypesPolicy);
   patchAttachShadow((root) => observeNewShadowRoot(root));
-  installNetworkObserver({ liquidServer: server, apiOrigins: settings.apiOrigins || [] });
+  // data-network="false" keeps Liquid from looking at the app's API traffic at all.
+  if (settings.network !== false) installNetworkObserver({ liquidServer: server, apiOrigins: settings.apiOrigins || [] });
 
   let stores = null;
   let cacheKey = `liquid:${project}`;
@@ -109,14 +115,32 @@ export function createCore(settings) {
       const status = type === 'change-crashed' ? 'crashed' : data.status;
       const key = `${data.id}:${data.version}:${status}:${location.pathname}`;
       if (reported.has(key)) return;
+      if (reported.size > 500) reported.clear();
       reported.add(key);
       const body = { version: data.version, status, url: location.href, missing: data.missing, errors: data.errors || (data.error ? [data.error] : []) };
-      if (status !== 'ok') { Object.assign(body, buildPageContext({ light: true })); ev.emit('toast', { message: status === 'crashed' ? `“${data.title || 'A change'}” hit an error and was switched off. Liquid will try to fix it.` : 'One of your changes no longer fits this page. Liquid is repairing it.', tone: 'warn' }); }
+      if (status !== 'ok') { if (settings.repairSnapshots !== false) Object.assign(body, sendable(buildPageContext({ light: true }))); else body.url = location.origin + location.pathname; ev.emit('toast', { message: status === 'crashed' ? `“${data.title || 'A change'}” hit an error and was switched off. Liquid will try to fix it.` : 'One of your changes no longer fits this page. Liquid is repairing it.', tone: 'warn' }); }
       api.post(`/v1/changes/${encodeURIComponent(data.id)}/health`, body).catch(() => {});
     }
   }
 
   function safeJson(v) { try { return JSON.stringify(v); } catch (_) { return String(v); } }
+
+  // settings.beforeSend(context) sees (and may edit or redact) every page context before it leaves the browser.
+  function sendable(ctx) {
+    if (typeof settings.beforeSend !== 'function') return ctx;
+    try { const out = settings.beforeSend(ctx); return out && typeof out === 'object' ? out : ctx; } catch (e) { console.warn('[liquid] beforeSend failed; sending nothing from the page', e); return { url: location.origin + location.pathname, route: location.pathname, snapshot: '', endpoints: [] }; }
+  }
+
+  // ---------- routes where Liquid stays out of the way (data-exclude="/checkout/**,/admin/billing") ----------
+  let userPaused = false; let routePaused = false;
+  const excludedHere = () => Array.isArray(settings.exclude) && settings.exclude.length > 0 && matchRoute(settings.exclude, location);
+  async function applyExclusion() {
+    const ex = excludedHere();
+    if (ex === routePaused) return;
+    routePaused = ex;
+    await runtime.setPaused(userPaused || routePaused);
+    ev.emit('excluded', ex);
+  }
 
   function mergedChanges() {
     const live = new Map(runtime.list().map((c) => [c.id, c]));
@@ -127,7 +151,7 @@ export function createCore(settings) {
   let syncTimer = null;
   function onNavigate() {
     clearTimeout(syncTimer);
-    syncTimer = setTimeout(() => { runtime.sync(); ev.emit('route', location.pathname); recheckIdentity(); }, 30);
+    syncTimer = setTimeout(async () => { await applyExclusion(); runtime.sync(); ev.emit('route', location.pathname); recheckIdentity(); }, 30);
   }
 
   // ---------- identity from the app (data-identity="/api/me") ----------
@@ -174,6 +198,13 @@ export function createCore(settings) {
     location.assign(target);
   }
 
+  // A fresh identity when the session's token was refused: the app's getToken(), or its identity endpoint again.
+  api.reauth = async () => {
+    if (typeof settings.getToken === 'function') { const t = await settings.getToken(); if (t) { settings.token = t; return { ...identity(), token: t }; } }
+    if (settings.identity) { const got = await fetchIdentity(); if (got && got.token) { settings.token = got.token; return { ...identity(), token: got.token }; } if (got && got.user) { settings.user = got.user; return identity(); } }
+    return null;
+  };
+
   // ---------- page context for the agent ----------
   function buildPageContext({ picked = null, light = false } = {}) {
     const snap = domSnapshot({ maxChars: light ? 40000 : 160000, picked });
@@ -196,7 +227,7 @@ export function createCore(settings) {
     let timezone = null;
     try { timezone = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (_) {}
     if (s.token) return { token: s.token, deviceId: deviceId(), timezone };
-    if (s.user && s.user.id) return { user: s.user, deviceId: deviceId(), timezone };
+    if (s.user && s.user.id) return { user: defined(s.user), deviceId: deviceId(), timezone };
     return { user: { id: deviceId(), name: 'You', anonymous: true }, deviceId: deviceId(), timezone };
   }
 
@@ -215,7 +246,10 @@ export function createCore(settings) {
   }
 
   let stopStream = null;
+  let retryDelay = 2000; let failures = 0; let retryTimer = null; let destroyed = false;
   async function connect() {
+    if (destroyed) return;
+    await applyExclusion();
     if (settings.session) return connectWithSession();
     if (settings.identity && !settings.token && !(settings.user && settings.user.id) && !settings.anonymousFromIdentity) {
       identityCheckedAt = Date.now();
@@ -238,6 +272,7 @@ export function createCore(settings) {
       if (ident.token) { try { localStorage.setItem(`liquid:${project}:token-user`, sess.user.id); } catch (_) {} }
       if (cacheKey !== `liquid:${project}:${sess.user.id}`) { cacheKey = `liquid:${project}:${sess.user.id}`; stores = null; }
       sessionResolve();
+      retryDelay = 2000; failures = 0;
       ev.emit('session', sess);
       await refresh();
       startStream();
@@ -246,8 +281,11 @@ export function createCore(settings) {
       runtime.retryWaiting();
     } catch (e) {
       ev.emit('offline', e);
-      console.warn('[liquid] could not reach the Liquid server at', server, '-', e.message);
-      setTimeout(connect, 5000);
+      // Back off (2 s doubling to a minute, with jitter) and only say so now and then, so an outage stays quiet.
+      if (failures++ % 5 === 0) console.warn('[liquid] could not reach the Liquid server at', server, '-', e.message);
+      if (e.status === 401 || e.status === 403 || e.status === 400 || e.status === 404) retryDelay = Math.max(retryDelay, 30000);
+      retryTimer = setTimeout(connect, retryDelay * (0.8 + Math.random() * 0.4));
+      retryDelay = Math.min(retryDelay * 2, 60000);
     }
   }
 
@@ -278,6 +316,8 @@ export function createCore(settings) {
 
   function startStream() {
     if (stopStream) stopStream();
+    let opened = 0;
+    const catchUp = () => { refresh().catch(() => {}); loadNotifications(); };
     stopStream = api.stream('/v1/stream', (type, data) => {
       if (type === 'changes') refresh().catch(() => {});
       else if (type === 'store') stores && stores.applyRemote(data.changeId, data.key, data.value);
@@ -288,6 +328,14 @@ export function createCore(settings) {
       }
       else if (type === 'verify') verifyRequest(data);
       else if (type === 'toast') ev.emit('toast', data);
+    }, {
+      // a reconnect may have missed pushes: catch up
+      onOpen: () => { if (opened++) catchUp(); },
+      pauseWhenHidden: true,
+      onResume: catchUp,
+      // where event streams can't get through, check for changes now and then instead
+      poll: async () => { catchUp(); return { events: [] }; },
+      pollMs: 20000,
     });
   }
 
@@ -326,7 +374,11 @@ export function createCore(settings) {
         if (type === 'status') this.status = data.status;
         if (type === 'done' || type === 'cannot' || type === 'answer' || type === 'error' || type === 'cancelled') this.status = type === 'done' ? (data.status || 'ready') : type === 'answer' ? 'answered' : type;
         this.push(type, data);
-      }, { onError: (e) => { if (e.status === 404) this.push('error', { message: 'This request expired on the server.' }); } });
+      }, {
+        onError: (e) => { if (e.status === 404) this.push('error', { message: 'This request expired on the server.' }); },
+        poll: async (after) => { const r = await api.get(`/v1/runs/${encodeURIComponent(this.id)}/poll?after=${encodeURIComponent(after || 0)}`); return { events: r.events || [], done: !!r.done }; },
+        pollMs: 1500,
+      });
     }
     reply(text) { return api.post(`/v1/runs/${this.id}/reply`, { text }); }
     async cancel() { try { await api.post(`/v1/runs/${this.id}/cancel`); } catch (_) {} if (this.proposal) await runtime.discard(this.proposal.id); this.close(); }
@@ -350,6 +402,7 @@ export function createCore(settings) {
     const context = buildPageContext({ picked });
     context.capabilities = await describeCapabilities();
     context.attachments = attachments;
+    Object.assign(context, sendable(context));
     const res = await api.post('/v1/runs', { prompt, changeId, context }, { timeout: 30000 });
     const run = new Run(res.runId, { prompt, changeId });
     state.runs.set(run.id, run);
@@ -387,14 +440,23 @@ export function createCore(settings) {
     suggest: (id, note) => api.post(`/v1/changes/${encodeURIComponent(id)}/suggest`, { note }),
     sendRequest: (text, runId) => api.post('/v1/requests', { text, runId, url: location.href }),
     async markRead(id) { await api.post(`/v1/notifications/${encodeURIComponent(id)}/read`); const n = state.notifications.find((x) => x.id === id); if (n) n.read = true; ev.emit('notifications', state.notifications); },
-    async pause(p) { await runtime.setPaused(p); ev.emit('changes', mergedChanges()); },
+    async pause(p) { userPaused = !!p; await runtime.setPaused(userPaused || routePaused); ev.emit('changes', mergedChanges()); },
+    get excluded() { return routePaused; },
     get paused() { return runtime.paused; },
     setSafeMode(on) { try { if (on) sessionStorage.setItem('liquid:safe', '1'); else sessionStorage.removeItem('liquid:safe'); } catch (_) {} const u = new URL(location.href); u.searchParams.delete('liquid'); location.replace(u.toString()); },
     makeGlobal: (id) => api.post(`/v1/admin/changes/${encodeURIComponent(id)}/global`),
     promote: (id) => api.post(`/v1/admin/changes/${encodeURIComponent(id)}/promote`),
-    dashboardUrl: () => `${server}/dashboard`,
+    // Owners open the dashboard with their own session (no shared admin token needed); it lasts as long as the session.
+    dashboardUrl: () => (state.owner && api.token ? `${server}/dashboard#session=${encodeURIComponent(api.token)}` : `${server}/dashboard`),
     expose,
     start: connect,
+    async destroy() {
+      destroyed = true;
+      clearTimeout(retryTimer); clearTimeout(api.renewTimer); clearInterval(runtime.styleTimer);
+      if (stopStream) { stopStream(); stopStream = null; }
+      for (const r of Array.from(state.runs.values())) r.close();
+      await runtime.setChanges([]);
+    },
     async reidentify(user, token) {
       settings.user = user || null; settings.token = token || null;
       if (stopStream) { stopStream(); stopStream = null; }
@@ -414,7 +476,11 @@ function makeAppApi(settings) {
   const request = async (method, path, body, opts = {}) => {
     const u = new URL(path, location.href);
     if (!allowed.has(u.origin)) throw new Error(`ctx.api can only call this app's own API (${location.origin}); ${u.origin} is not allowed`);
-    const headers = { Accept: 'application/json', ...(opts.headers || {}) };
+    // apiHeaders: what the app's own requests carry, e.g. a bearer token from its sign-in SDK:
+    // Liquid.init({ apiHeaders: async () => ({ Authorization: `Bearer ${await getAccessToken()}` }) })
+    let extra = {};
+    try { extra = typeof settings.apiHeaders === 'function' ? (await settings.apiHeaders(u.toString())) || {} : settings.apiHeaders || {}; } catch (e) { console.warn('[liquid] apiHeaders failed', e); }
+    const headers = { Accept: 'application/json', ...extra, ...(opts.headers || {}) };
     let payload = body;
     if (body !== undefined && !(body instanceof FormData) && typeof body !== 'string') { headers['Content-Type'] = 'application/json'; payload = JSON.stringify(body); }
     const res = await window.fetch(u.toString(), { method, headers, body: payload, credentials: u.origin === location.origin ? 'same-origin' : 'include' });

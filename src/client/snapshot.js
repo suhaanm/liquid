@@ -47,6 +47,14 @@ function attrsOf(el, opt) {
   return out.length ? ' ' + out.join(' ') : '';
 }
 
+// Privacy markers. Liquid's own, plus the ones apps already use for session-replay tools (FullStory, Sentry,
+// rrweb/PostHog, Hotjar, LogRocket), so an app already annotated for those needs nothing new.
+// Ignored: the element is left out of what the AI sees. Masked: its structure stays, its text becomes •••.
+const IGNORE_SEL = '[data-liquid-ignore], .fs-exclude, .sentry-block, [data-sentry-block], .rr-block, .ph-no-capture';
+const MASK_SEL = '[data-liquid-mask], [data-private], [data-hj-suppress], .fs-mask, .sentry-mask, [data-sentry-mask], .rr-mask, .lr-hide, .ph-mask';
+const matches = (el, sel) => { try { return el.matches(sel); } catch (_) { return false; } };
+const maskText = (t) => t.replace(/\S/g, '•').replace(/•{4,}/g, '••••');
+
 function signature(el) {
   return el.tagName + '|' + Array.from(el.classList).filter((c) => !isUnstableClass(c)).sort().join('.') + '|' + (el.getAttribute('role') || '');
 }
@@ -56,11 +64,13 @@ function serialize(root, opt) {
   let nodes = 0;
   const picked = opt.picked;
   const vw = window.innerWidth, vh = window.innerHeight;
-  const walk = (el, depth, hiddenDepth) => {
+  const walk = (el, depth, hiddenDepth, inMask = false) => {
     if (out.length > opt.maxChars) return;
     if (el.nodeType !== 1 || SKIP.has(el.tagName)) return;
     if (el.hasAttribute(UI_ATTR)) return;
     if (DEV_TOOLS.has(el.tagName) || (el.className && typeof el.className === 'string' && /(^|\s)(tsqd-|TanStackRouterDevtools)/.test(el.className))) return;
+    if (matches(el, IGNORE_SEL)) { out += `${' '.repeat(Math.min(depth, 24))}<!-- private content left out -->\n`; return; }
+    const masked = inMask || matches(el, MASK_SEL);
     nodes++;
     const tag = el.tagName.toLowerCase();
     const pad = ' '.repeat(Math.min(depth, 24));
@@ -88,6 +98,7 @@ function serialize(root, opt) {
     let text = '';
     for (const c of el.childNodes) if (c.nodeType === 3) text += c.nodeValue;
     text = clip(text, opt.maxText);
+    if (masked) text = maskText(text);
     if (tag === 'textarea') text = '';
     const kids = Array.from(el.children).filter((c) => !SKIP.has(c.tagName) && !c.hasAttribute(UI_ATTR));
     const sr = shadowOf(el);
@@ -95,7 +106,7 @@ function serialize(root, opt) {
     out += open + (text ? esc(text) : '') + '\n';
     if (sr) {
       out += `${pad} <l-shadow-root>\n`;
-      for (const c of Array.from(sr.children)) walk(c, depth + 2, hiddenDepth);
+      for (const c of Array.from(sr.children)) walk(c, depth + 2, hiddenDepth, masked);
       out += `${pad} </l-shadow-root>\n`;
     }
     if (!isVis && hiddenDepth >= opt.hiddenDepth) { if (kids.length) out += `${pad} <!-- ${kids.length} hidden children -->\n`; }
@@ -109,9 +120,9 @@ function serialize(root, opt) {
         while (j < kids.length && signature(kids[j]) === sig) j++;
         const run = j - i;
         const keep = run > opt.collapseAt ? opt.keepInRun : run;
-        for (let k = i; k < i + keep; k++) walk(kids[k], depth + 1, isVis ? hiddenDepth : hiddenDepth + 1);
+        for (let k = i; k < i + keep; k++) walk(kids[k], depth + 1, isVis ? hiddenDepth : hiddenDepth + 1, masked);
         if (run > keep) {
-          if (picked && kids.slice(i + keep, j).includes(picked)) walk(picked, depth + 1, hiddenDepth);
+          if (picked && kids.slice(i + keep, j).includes(picked)) walk(picked, depth + 1, hiddenDepth, masked);
           out += `${pad} <!-- …${run - keep} more <${kids[i].tagName.toLowerCase()}> like the above -->\n`;
         }
         i = j;

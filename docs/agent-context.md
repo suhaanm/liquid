@@ -9,7 +9,15 @@ The agent works from four sources, all automatic except the last two which you o
    changes can call your real API (`ctx.api.get('/api/orders')`, same origin, the person's own session).
 3. **Your source code** (`source.root`): read-only file listing, reading and search. Secret files (`.env*`,
    keys, credentials, databases) are never readable. This is what lets it understand routes, data models and
-   business logic, and it powers Promote to code.
+   business logic, and it powers Promote to code. On a server without the code checked out, let Liquid keep its own
+   copy:
+
+   ```json
+   "source": { "repository": "https://github.com/acme/app.git", "token": "env:GITHUB_TOKEN", "branch": "main", "path": "apps/web" }
+   ```
+
+   It clones it (shallow) at start and refreshes it every 10 minutes; the token is sent as a header on each git command
+   and never stored in the clone. A read-only token is enough for the agent; Promote's pull requests need write access.
 4. **What you expose**: hand live state and actions to changes.
 
    ```js
@@ -25,6 +33,20 @@ The agent works from four sources, all automatic except the last two which you o
    "capabilities": [{ "name": "holdings", "url": "http://localhost:3000/internal/holdings", "method": "GET", "description": "The person's portfolio holdings" }]
    ```
 
+
+
+
+## What you tell it
+
+```json
+"context": {
+  "instructions": "Use our <Badge> and <DataTable> components' classes. Money is in pence. Never touch the checkout.",
+  "files": ["docs/design-system.md", "docs/glossary.md"]
+}
+```
+
+`instructions` (text, or `"file:docs/liquid.md"`) and `files` (read from `source.root`) go into every request, so the AI
+follows your conventions and knows your domain. Up to 30 KB.
 
 ---
 [Docs home](README.md) · [Getting started](getting-started.md) · [AI providers](ai-providers.md) · [Deploying](deploying.md) · [Configuration](configuration.md) · [CLI](cli.md)

@@ -7,6 +7,7 @@ const listeners = new Set();
 
 export function expose(name, def) {
   if (!name || typeof name !== 'string') throw new Error('Liquid.expose(name, definition): name must be a string');
+  if (typeof window === 'undefined') return () => {}; // server rendering: nothing to expose to
   let d;
   if (typeof def === 'function') d = { get: def };
   else if (def && typeof def === 'object' && ('get' in def || 'call' in def || 'description' in def || 'value' in def)) d = { ...def };

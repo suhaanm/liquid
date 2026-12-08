@@ -2,9 +2,13 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { openDb, uid, now, j, pj } from './db.js';
+import { createCluster } from './cluster.js';
 import { signJwt, verifyJwt, randomToken } from './auth.js';
+import { createIdentity, personFromClaims, isOwner } from './identity.js';
 import { createRouter, readJson, send, cors, sse, HttpError } from './http.js';
 import { projectConfig } from './config.js';
 import { createChangeStore } from './changes.js';
@@ -16,11 +20,15 @@ import { createPromoter } from './promote.js';
 import { createProvider, resolveAi, presetFor, PROVIDERS, listModels, testProvider, CLAUDE_PRICES, aiSetupProblem } from './agent/providers.js';
 import { pageDom } from './agent/pagedom.js';
 import { VERSION } from '../version.js';
-import { matchRoute } from '../shared/routes.js';
+import { setupOutboundProxy } from './net.js';
+import { createAlerts } from './alerts.js';
+import { prepareSources } from './source.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export { VERSION };
 const MIME = { '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.map': 'application/json', '.css': 'text/css; charset=utf-8', '.html': 'text/html; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.json': 'application/json', '.woff2': 'font/woff2' };
+const COMPRESSIBLE = new Set(['.js', '.mjs', '.map', '.css', '.html', '.svg', '.json']);
+const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
 
 // In a development checkout, rebuild the browser bundles when their sources are newer. An installed package (or the
 // Docker image) ships them prebuilt and has no build tools, so it never tries.
@@ -36,325 +44,473 @@ async function buildClient(log) {
   } catch (e) { log.warn('[liquid] could not rebuild the browser bundle:', e.message); }
 }
 
+// Static files are read once (and again when they change), with an ETag and gzip/brotli copies, so a page view
+// revalidates liquid.js with a 304 instead of downloading it again.
+const assets = new Map();
+function asset(file) {
+  let st; try { st = fs.statSync(file); } catch (_) { return null; }
+  if (!st.isFile()) return null;
+  const hit = assets.get(file);
+  if (hit && hit.mtime === st.mtimeMs && hit.size === st.size) return hit;
+  const body = fs.readFileSync(file);
+  const ext = path.extname(file);
+  const a = { mtime: st.mtimeMs, size: st.size, body, ext, etag: `"${crypto.createHash('sha1').update(body).digest('base64url').slice(0, 22)}"` };
+  if (COMPRESSIBLE.has(ext) && body.length > 1024) { a.gzip = zlib.gzipSync(body, { level: 9 }); a.br = zlib.brotliCompressSync(body, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 9 } }); }
+  assets.set(file, a);
+  return a;
+}
+
+function createLimiter() {
+  const buckets = new Map();
+  setInterval(() => { const t = Date.now(); for (const [k, b] of buckets) if (b.reset < t) buckets.delete(k); }, 60000).unref();
+  return (key, max, message = 'Too many requests; try again in a minute') => {
+    if (!max) return;
+    const t = Date.now();
+    let b = buckets.get(key);
+    if (!b || b.reset < t) { b = { n: 0, reset: t + 60000 }; buckets.set(key, b); }
+    if (++b.n > max) throw new HttpError(429, message);
+  };
+}
+
+const safeEqual = (a, b) => { const x = Buffer.from(String(a)); const y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
+
 export async function createLiquidServer(cfg, { log = console, provider: providerOverride } = {}) {
-  const db = openDb(cfg.dataFile || path.join(cfg.dataDir, 'liquid.db'));
-  let serverSecret = db.kvGet('server_secret');
-  if (!serverSecret) { serverSecret = randomToken(32); db.kvSet('server_secret', serverSecret); }
-  let adminToken = process.env.LIQUID_ADMIN_TOKEN || cfg.adminToken || db.kvGet('admin_token');
-  if (!adminToken) { adminToken = randomToken(18); db.kvSet('admin_token', adminToken); }
-  try { fs.mkdirSync(cfg.dataDir, { recursive: true }); fs.writeFileSync(path.join(cfg.dataDir, 'admin-token'), adminToken, { mode: 0o600 }); } catch (_) {}
-  try { if (!fs.existsSync(path.join(cfg.dataDir, '.gitignore'))) fs.writeFileSync(path.join(cfg.dataDir, '.gitignore'), '*\n'); } catch (_) {}
+  const base = cfg.basePath || '';
+  await setupOutboundProxy({ log });
+  const sqliteFile = cfg.dataFile || path.join(cfg.dataDir, 'liquid.db');
+  const db = await openDb(cfg.database && cfg.database.url ? cfg.database : sqliteFile, { log });
+  const cluster = await createCluster(db, { log });
+  // A repository to clone (source.repository) gives the agent the code on servers that don't have it checked out.
+  await prepareSources(cfg, { log, every: cluster.every });
+  // Both secrets are created once and shared by every server on the same database (insert-if-absent, then re-read,
+  // so servers starting together agree). LIQUID_SESSION_SECRET pins the session secret explicitly.
+  const serverSecret = await db.kvInit('server_secret', randomToken(32));
+  const sessionSecret = process.env.LIQUID_SESSION_SECRET || serverSecret;
+  const envTokens = [process.env.LIQUID_ADMIN_TOKEN, ...(process.env.LIQUID_ADMIN_TOKENS || '').split(','), cfg.adminToken].map((t) => String(t || '').trim()).filter(Boolean);
+  const adminTokens = envTokens.length ? envTokens : [await db.kvInit('admin_token', randomToken(18))];
+  const adminToken = adminTokens[0];
+  if (db.dialect === 'sqlite') {
+    try {
+      fs.mkdirSync(cfg.dataDir, { recursive: true });
+      if (!envTokens.length) fs.writeFileSync(path.join(cfg.dataDir, 'admin-token'), adminToken, { mode: 0o600 });
+      if (!fs.existsSync(path.join(cfg.dataDir, '.gitignore'))) fs.writeFileSync(path.join(cfg.dataDir, '.gitignore'), '*\n');
+    } catch (_) {}
+  }
+  const identity = createIdentity({ log });
+  const limit = createLimiter();
+  let accepting = true; // false while shutting down: /ready fails so load balancers stop sending traffic
 
-  // Anything left running by a previous process cannot continue.
-  db.run("UPDATE runs SET status = 'error', error = 'Interrupted: the Liquid server restarted', finished_at = ? WHERE status IN ('queued','running','waiting')", now());
-  db.run("UPDATE changes SET status = 'broken' WHERE status = 'repairing'");
-
+  // Project settings, cached (bounded: any project name a browser sends would otherwise add an entry forever).
   const cfgCache = new Map();
-  const baseCfgFor = (project) => { if (!cfgCache.has(project)) cfgCache.set(project, projectConfig(cfg, project)); return cfgCache.get(project); };
-  // AI settings saved in the dashboard override the config file, live: no restart, no redeploy.
-  const settings = createSettings({ db, secret: serverSecret, log });
+  const baseCfgFor = (project) => {
+    if (cfgCache.has(project)) return cfgCache.get(project);
+    const pc = PROJECT_ID.test(String(project)) ? projectConfig(cfg, project) : null;
+    if (cfgCache.size > 500) cfgCache.delete(cfgCache.keys().next().value);
+    cfgCache.set(project, pc);
+    return pc;
+  };
+  const providers = new Map();
+  // AI settings saved in the dashboard override the config file, live: no restart, no redeploy, on every server.
+  const settings = await createSettings({ db, secret: serverSecret, log, onChange: async () => { providers.clear(); await cluster.publish('settings', {}); } });
+  cluster.on('settings', async (m, meta) => { if (!meta.local) { await settings.reload(); providers.clear(); } });
   const merged = new Map();
   const cfgFor = (project) => {
-    const base = baseCfgFor(project);
-    if (!base) return base;
+    const pc = baseCfgFor(project);
+    if (!pc) return pc;
     const hit = merged.get(project);
     if (hit && hit.v === settings.version) return hit.cfg;
     const saved = settings.ai(project);
-    const out = saved ? { ...base, ai: { ...base.ai, ...saved, aiSource: 'dashboard' } } : base;
+    const out = saved ? { ...pc, ai: { ...pc.ai, ...saved, aiSource: 'dashboard' } } : pc;
+    if (merged.size > 500) merged.delete(merged.keys().next().value);
     merged.set(project, { v: settings.version, cfg: out });
     return out;
   };
-  const providers = new Map();
   const providerFor = (project) => {
     if (providerOverride) return providerOverride;
     const ai = (cfgFor(project) || cfgFor(cfg.project) || cfg).ai;
-    const sig = JSON.stringify([ai.provider, ai.apiKey, ai.baseUrl, ai.authHeader, ai.headers, ai.extraBody, ai.maxTokens, ai.prices, ai.mock && String(ai.mock)]);
+    const sig = JSON.stringify([ai.provider, ai.apiKey, ai.baseUrl, ai.authHeader, ai.headers, ai.extraBody, ai.maxTokens, ai.prices, ai.requestTimeoutMs, ai.mock && String(ai.mock)]);
     if (!providers.has(sig)) providers.set(sig, createProvider(ai));
     return providers.get(sig);
   };
 
-  const streams = new Map(); // `${project}::${user}` -> Set(stream)
-  const pushUser = (project, userId, type, data) => {
-    for (const [key, set] of streams) {
-      const [p, u] = key.split('::');
-      if (p !== project || (userId != null && u !== userId)) continue;
-      for (const s of set) s.send(type, data);
-    }
-  };
-  const hasStream = (project, userId) => (streams.get(`${project}::${userId}`) || new Set()).size > 0;
+  // ---------- live streams to people ----------
+  // project -> user -> Set(stream) on this server; pushes go over the cluster bus so they reach whichever server
+  // holds the person's stream.
+  const streams = new Map();
+  cluster.on('push', ({ project, userId, tenant, type, data }) => {
+    const users = streams.get(project); if (!users) return;
+    if (userId != null) { for (const s of users.get(userId) || []) s.send(type, data); return; }
+    for (const set of users.values()) for (const s of set) if (!tenant || s.tenant === tenant) s.send(type, data);
+  });
+  const pushUser = (project, userId, type, data, tenant = null) => { cluster.publish('push', { project, userId: userId ?? null, tenant, type, data }).catch((e) => log.warn('[liquid] push failed:', e.message)); };
+  const pushChange = (c) => pushUser(c.project, c.scope === 'global' ? null : c.user_id, 'changes', { id: c.id }, c.scope === 'global' ? c.tenant : null);
+  const hasStream = (project, userId) => cluster.presence.has(project, userId);
 
   const changes = createChangeStore(db);
   // Data connectors trust open (unsigned) identity only while Liquid listens on this machine alone.
   let boundHost = cfg.host || '127.0.0.1';
   const isLoopback = () => ['127.0.0.1', 'localhost', '::1'].includes(String(boundHost));
   const data = createData({ cfgFor, db, log, isLoopback });
-  const personOf = (project, id) => { const u = userRow(project, id); return u ? { id: u.id, name: u.name || u.id, email: u.email || null, claims: pj(u.claims, null) } : { id, name: id, email: null, claims: null }; };
-  const functions = createFunctions({ db, changes, cfgFor, pushUser, data, personOf, log });
-  const runs = createRuns({ db, changes, functions, providerFor, cfgFor, pushUser, hasStream, data, personOf, log });
+  const userRow = (project, id) => db.get('SELECT * FROM users WHERE project = ? AND id = ?', project, id);
+  const personOf = async (project, id) => { const u = await userRow(project, id); return u ? { id: u.id, name: u.name || u.id, email: u.email || null, tenant: u.tenant || null, claims: pj(u.claims, null) } : { id, name: id, email: null, tenant: null, claims: null }; };
+  const alert = createAlerts({ cfgFor, log, db, cluster });
+  const functions = createFunctions({ db, changes, cfgFor, pushUser, data, personOf, cluster, log });
+  const runs = createRuns({ db, changes, functions, providerFor, cfgFor, pushUser, hasStream, data, personOf, cluster, alert, log });
   const promoter = createPromoter({ db, changes, providerFor, cfgFor, log });
   await buildClient(log);
-  const scheduled = functions.scheduleAll();
+  const scheduled = await functions.scheduleAll();
+  // A safety net for schedule edits a server missed (it was restarting, or a message was lost).
+  cluster.every(5 * 60000, () => functions.scheduleAll(), 'schedule resync');
+
+  // ---------- retention ----------
+  // One server per hour deletes records older than the configured number of days, in small batches.
+  async function purge(table, idCol, where, ...args) {
+    for (let i = 0; i < 40; i++) {
+      const r = await db.run(`DELETE FROM ${table} WHERE ${idCol} IN (SELECT ${idCol} FROM ${table} WHERE ${where} LIMIT 2000)`, ...args);
+      if (r.changes < 2000) return;
+    }
+  }
+  async function retention() {
+    const rt = cfg.retention || {}; const day = 86400000; const t = now();
+    const older = async (table, idCol, col, days, extra = '') => { if (Number(days) > 0) await purge(table, idCol, `${col} < ?${extra}`, t - Number(days) * day); };
+    await older('runs', 'id', 'started_at', rt.runsDays, " AND status NOT IN ('queued','running','waiting')");
+    await older('health', 'id', 'at', rt.healthDays);
+    await older('fn_runs', 'id', 'at', rt.logsDays);
+    await older('data_log', 'id', 'at', rt.logsDays);
+    await older('outbox', 'id', 'created_at', rt.outboxDays);
+    await older('notifications', 'id', 'created_at', rt.notificationsDays);
+    await older('requests', 'id', 'created_at', rt.requestsDays, " AND status IN ('done','declined')");
+    await older('promotions', 'id', 'created_at', rt.promotionsDays);
+    // Previews nobody kept or undid (a closed tab) are dropped after two days.
+    const drafts = await db.all("SELECT id FROM changes WHERE status = 'draft' AND updated_at < ? LIMIT 2000", t - 2 * day);
+    for (const d of drafts) await changes.remove(d.id);
+  }
+  cluster.every(10 * 60000, async () => { if (await db.claim(`retention:${Math.floor(now() / 3600000)}`, cluster.id)) await retention(); }, 'retention');
 
   // ---------- auth ----------
   const bearer = (req) => { const h = req.headers.authorization || ''; return h.startsWith('Bearer ') ? h.slice(7).trim() : null; };
+  const isAdminToken = (t) => !!t && adminTokens.some((a) => safeEqual(t, a));
   const authUser = (req) => {
     const t = bearer(req);
     if (!t) throw new HttpError(401, 'Missing session');
-    try { const p = verifyJwt(t, serverSecret); return { project: p.p, id: p.u, owner: !!p.o }; } catch (e) { throw new HttpError(401, `Invalid session: ${e.message}`); }
+    try { const p = verifyJwt(t, sessionSecret); return { project: p.p, id: p.u, owner: !!p.o, tenant: p.t || null }; } catch (e) { throw new HttpError(401, `Invalid session: ${e.message}`); }
   };
+  // The admin token reaches every project (pick one with ?project=). An owner's own session reaches only the project
+  // (and, in a multi-tenant app, the tenant) it was issued for.
   const authAdmin = (req, url) => {
     const t = bearer(req);
-    if (t && t.length === adminToken.length && t === adminToken) return { project: url.searchParams.get('project') || cfg.project, admin: true };
+    if (isAdminToken(t)) return { project: url.searchParams.get('project') || cfg.project, admin: true, tenant: url.searchParams.get('tenant') || null };
     const u = authUser(req);
     if (!u.owner) throw new HttpError(403, 'Owner access required');
-    return { project: url.searchParams.get('project') || u.project, admin: false, userId: u.id };
+    const asked = url.searchParams.get('project');
+    if (asked && asked !== u.project) throw new HttpError(403, 'This session is for another project');
+    return { project: u.project, admin: false, userId: u.id, tenant: u.tenant };
   };
-  const userRow = (project, id) => db.get('SELECT * FROM users WHERE project = ? AND id = ?', project, id);
-  const visibleChange = (u, id, { write = false } = {}) => {
-    const c = changes.get(id);
+  // " AND <col> = ?" when the caller is limited to one tenant.
+  const tq = (a, col) => (a.tenant ? [` AND ${col} = ?`, [a.tenant]] : ['', []]);
+  const visibleChange = async (u, id, { write = false } = {}) => {
+    const c = await changes.get(id);
     if (!c || c.project !== u.project) throw new HttpError(404, 'No such change');
-    if (c.scope === 'global') { if (write && !u.owner) throw new HttpError(403, 'Only the app owner can edit this change'); return c; }
-    if (c.user_id !== u.id && !u.owner) throw new HttpError(404, 'No such change');
+    if (c.scope === 'global') {
+      if (c.tenant && c.tenant !== u.tenant) throw new HttpError(404, 'No such change');
+      if (write && !u.owner) throw new HttpError(403, 'Only the app owner can edit this change');
+      return c;
+    }
+    if (c.user_id !== u.id && !(u.owner && (!u.tenant || c.tenant === u.tenant))) throw new HttpError(404, 'No such change');
     return c;
+  };
+  const clientIp = (req) => (cfg.trustProxy === false ? '' : String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.socket.remoteAddress || '';
+  // The address browsers use for Liquid: publicUrl, or the forwarded host and protocol, plus the base path.
+  const publicBase = (req) => {
+    if (cfg.publicUrl) return cfg.publicUrl;
+    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || (req.socket.encrypted ? 'https' : 'http');
+    const host = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim() || req.headers.host || 'localhost';
+    return `${proto}://${host}${base}`;
   };
 
   const r = createRouter();
 
   // ---------- public ----------
-  r.get('/health', () => ({ ok: true, version: VERSION, provider: providerFor(cfg.project).name, model: resolveAi((cfgFor(cfg.project) || cfg).ai).model, scheduled }));
+  // Liveness: cheap, no database, nothing about the configuration.
+  r.get('/health', () => ({ ok: true, version: VERSION }));
+  // Readiness: the database answers and this server is not shutting down.
+  r.get('/ready', async (req, res) => {
+    if (!accepting) { send(res, 503, { ok: false, reason: 'shutting down' }); return undefined; }
+    try { await db.ping(); return { ok: true }; } catch (e) { send(res, 503, { ok: false, reason: 'database unavailable' }); return undefined; }
+  });
 
   r.post('/v1/session', async (req) => {
+    limit(`session:${clientIp(req)}`, cfg.limits.sessionsPerMinutePerIp, 'Too many sign-ins from this address; try again in a minute');
     const body = await readJson(req);
     const project = String(body.project || cfg.project).slice(0, 100);
     const pc = cfgFor(project);
     if (!pc) throw new HttpError(404, `Unknown project "${project}"`);
+    const idc = pc.identity || {};
     let user;
     if (body.token) {
-      if (!pc.identity.secret) throw new HttpError(400, 'This Liquid server has no identity secret, so it cannot verify user tokens. Set LIQUID_SECRET.');
+      if (!idc.secret && !(idc.secrets || []).length && !idc.publicKey && !idc.jwksUrl) throw new HttpError(400, 'This Liquid server cannot verify user tokens: set LIQUID_SECRET (shared secret), LIQUID_JWKS_URL (your sign-in provider) or identity.publicKey.');
       let claims;
-      try { claims = verifyJwt(String(body.token), pc.identity.secret); } catch (e) { throw new HttpError(401, `User token rejected: ${e.message}`); }
-      if (!claims.sub) throw new HttpError(401, 'User token has no "sub" claim');
-      user = { id: String(claims.sub).slice(0, 128), name: claims.name || String(claims.sub), email: claims.email || null, owner: claims.liquid_role === 'owner' || (pc.identity.owners || []).includes(String(claims.sub)), anonymous: false };
-      // Extra claims from a verified token (e.g. customer_id) can scope data connector rows to this person.
-      const extra = Object.fromEntries(Object.entries(claims).filter(([k, v]) => !['sub', 'name', 'email', 'iat', 'exp', 'nbf', 'iss', 'aud', 'jti', 'liquid_role'].includes(k) && (v === null || ['string', 'number', 'boolean'].includes(typeof v))));
-      const ej = JSON.stringify(extra);
-      user.claims = Object.keys(extra).length && ej.length <= 4000 ? ej : null;
+      try { claims = await identity.verify(String(body.token), idc); } catch (e) { throw new HttpError(401, `User token rejected: ${e.message}`); }
+      try { user = { ...personFromClaims(claims, idc), anonymous: false }; } catch (e) { throw new HttpError(401, `User token rejected: ${e.message}`); }
+    } else if (idc.mode === 'signed') {
+      // Signed-out visitors of a public site can still get a personal (device-bound) session when the owner allows it.
+      const u = body.user || {};
+      if (!idc.anonymous || !u.anonymous || typeof u.id !== 'string') throw new HttpError(401, 'This app requires a signed user token (identity.mode is "signed")');
+      user = { id: `anon:${u.id.replace(/^anon:/, '').slice(0, 100)}`, name: 'Guest', email: null, owner: false, anonymous: true, tenant: null, claims: null };
     } else {
-      if (pc.identity.mode === 'signed') throw new HttpError(401, 'This app requires a signed user token (identity.mode is "signed")');
       const u = body.user || {};
       if (!u.id || typeof u.id !== 'string') throw new HttpError(400, 'user.id is required');
-      user = { id: u.id.slice(0, 128), name: String(u.name || u.id).slice(0, 100), email: typeof u.email === 'string' ? u.email.slice(0, 200) : null, owner: (pc.identity.owners || []).includes(u.id), anonymous: !!u.anonymous };
+      user = { id: u.id.slice(0, 128), name: String(u.name || u.id).slice(0, 100), email: typeof u.email === 'string' ? u.email.slice(0, 200) : null, anonymous: !!u.anonymous, tenant: typeof u.tenant === 'string' && u.tenant ? u.tenant.slice(0, 128) : null, claims: null };
+      user.owner = isOwner(user, null, idc, false);
     }
     const tz = typeof body.timezone === 'string' && body.timezone.length < 64 ? body.timezone : null;
     const t = now();
-    db.run(`INSERT INTO users (project, id, name, email, owner, anonymous, timezone, claims, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(project, id) DO UPDATE SET name = excluded.name, email = COALESCE(excluded.email, users.email), owner = excluded.owner, timezone = COALESCE(excluded.timezone, users.timezone), claims = excluded.claims, last_seen = excluded.last_seen`,
-      project, user.id, user.name, user.email, user.owner ? 1 : 0, user.anonymous ? 1 : 0, tz, user.claims || null, t, t);
-    const session = signJwt({ p: project, u: user.id, o: user.owner ? 1 : 0 }, serverSecret, { expiresIn: 12 * 3600 });
-    return { session, expiresIn: 12 * 3600, user: { id: user.id, name: user.name, email: user.email }, owner: user.owner, features: { serverFunctions: pc.functions.enabled !== false, promote: user.owner && !!(pc.source && pc.source.root) && pc.promote.enabled !== false, repair: pc.repair.auto !== false } };
+    await db.run(`INSERT INTO users (project, id, name, email, owner, anonymous, timezone, claims, tenant, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (project, id) DO UPDATE SET name = excluded.name, email = COALESCE(excluded.email, users.email), owner = excluded.owner, timezone = COALESCE(excluded.timezone, users.timezone), claims = excluded.claims, tenant = excluded.tenant, last_seen = excluded.last_seen`,
+    project, user.id, user.name, user.email, user.owner ? 1 : 0, user.anonymous ? 1 : 0, tz, user.claims || null, user.tenant || null, t, t);
+    const hours = Math.min(Math.max(Number(idc.sessionHours) || 12, 0.25), 24 * 7);
+    const session = signJwt({ p: project, u: user.id, o: user.owner ? 1 : 0, ...(user.tenant ? { t: user.tenant } : {}) }, sessionSecret, { expiresIn: Math.round(hours * 3600) });
+    return {
+      session, expiresIn: Math.round(hours * 3600), user: { id: user.id, name: user.name, email: user.email }, owner: user.owner, tenant: user.tenant || null,
+      features: { serverFunctions: pc.functions.enabled !== false, promote: user.owner && !!(pc.source && pc.source.root) && pc.promote.enabled !== false, repair: pc.repair.auto !== false, dashboard: user.owner },
+    };
   });
 
-  r.get('/v1/code/:id/:version.mjs', (req, res, { params }) => {
-    const v = changes.versionOf(params.id, Number(params.version));
+  r.get('/v1/code/:id/:version.mjs', async (req, res, { params }) => {
+    const v = await changes.versionOf(params.id, Number(params.version));
     if (!v) throw new HttpError(404, 'not found');
-    send(res, 200, `export default async function liquidChange(ctx) {\n${v.js}\n}\n//# sourceURL=liquid-change-${params.id}-v${v.version}.js`, { 'Content-Type': 'text/javascript; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=31536000, immutable' });
+    send(res, 200, `export default async function liquidChange(ctx) {\n${v.js}\n}\n//# sourceURL=liquid-change-${params.id}-v${v.version}.js`, { 'Content-Type': 'text/javascript; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin', 'Cache-Control': 'public, max-age=31536000, immutable' });
   });
 
   // ---------- changes ----------
-  r.get('/v1/changes', (req) => { const u = authUser(req); return { changes: changes.listForUser(u.project, u.id) }; });
+  r.get('/v1/changes', async (req) => { const u = authUser(req); return { changes: await changes.listForUser(u.project, u.id, u.tenant) }; });
 
   r.patch('/v1/changes/:id', async (req, res, { params }) => {
     const u = authUser(req); const body = await readJson(req);
-    const c = visibleChange(u, params.id, { write: !('hidden' in body) });
-    if ('hidden' in body) changes.setHidden(u.project, u.id, c.id, !!body.hidden);
+    limit(`w:${u.project}:${u.id}`, cfg.limits.writesPerMinutePerUser);
+    const c = await visibleChange(u, params.id, { write: !('hidden' in body) });
+    if ('hidden' in body) await changes.setHidden(u.project, u.id, c.id, !!body.hidden);
     const fields = {};
     if ('enabled' in body && (c.scope === 'user' || u.owner)) fields.enabled = body.enabled ? 1 : 0;
     if (typeof body.title === 'string' && body.title.trim()) fields.title = body.title.trim().slice(0, 80);
-    changes.update(c.id, fields);
-    functions.schedule(c.id);
-    pushUser(u.project, c.scope === 'global' ? null : c.user_id, 'changes', { id: c.id });
+    await changes.update(c.id, fields);
+    await functions.schedule(c.id);
+    pushChange(c);
     return { ok: true };
   });
 
-  r.delete('/v1/changes/:id', (req, res, { params }) => {
-    const u = authUser(req); const c = visibleChange(u, params.id, { write: true });
-    functions.unschedule(c.id); changes.remove(c.id);
-    pushUser(u.project, c.scope === 'global' ? null : c.user_id, 'changes', { id: c.id });
+  r.delete('/v1/changes/:id', async (req, res, { params }) => {
+    const u = authUser(req); const c = await visibleChange(u, params.id, { write: true });
+    await functions.unschedule(c.id); await changes.remove(c.id);
+    pushChange(c);
     return { ok: true };
   });
 
-  r.get('/v1/changes/:id/versions', (req, res, { params }) => { const u = authUser(req); visibleChange(u, params.id); return { versions: changes.versions(params.id) }; });
+  r.get('/v1/changes/:id/versions', async (req, res, { params }) => { const u = authUser(req); await visibleChange(u, params.id); return { versions: await changes.versions(params.id) }; });
 
   r.post('/v1/changes/:id/restore', async (req, res, { params }) => {
     const u = authUser(req); const body = await readJson(req);
-    const c = visibleChange(u, params.id, { write: true });
-    changes.activate(c.id, Number(body.version));
-    functions.schedule(c.id);
-    pushUser(u.project, c.scope === 'global' ? null : c.user_id, 'changes', { id: c.id });
+    const c = await visibleChange(u, params.id, { write: true });
+    await changes.activate(c.id, Number(body.version));
+    await functions.schedule(c.id);
+    pushChange(c);
     return { ok: true };
   });
 
   r.post('/v1/changes/:id/keep', async (req, res, { params }) => {
     const u = authUser(req); const body = await readJson(req);
-    const c = visibleChange(u, params.id, { write: true });
+    const c = await visibleChange(u, params.id, { write: true });
     const version = Number(body.version);
-    if (!changes.versionOf(c.id, version)) throw new HttpError(404, 'No such version');
-    const run = body.runId ? runs.get(body.runId) : null;
-    const title = run && run.proposal && run.proposal.id === c.id ? run.proposal.change.title : undefined;
-    changes.activate(c.id, version, { title });
-    if (!c.intent && run && run.prompt) changes.update(c.id, { intent: run.prompt });
-    functions.schedule(c.id);
-    if (body.runId) runs.markKept(body.runId);
-    pushUser(u.project, c.scope === 'global' ? null : c.user_id, 'changes', { id: c.id });
-    return { ok: true, change: changes.serialize(changes.get(c.id)) };
+    if (!(await changes.versionOf(c.id, version))) throw new HttpError(404, 'No such version');
+    const live = body.runId ? runs.get(body.runId) : null;
+    const title = live && live.proposal && live.proposal.id === c.id ? live.proposal.change.title : undefined;
+    const prompt = live ? live.prompt : body.runId ? ((await runs.record(body.runId)) || {}).prompt : null;
+    await changes.activate(c.id, version, { title });
+    if (!c.intent && prompt) await changes.update(c.id, { intent: prompt });
+    await functions.schedule(c.id);
+    if (body.runId) await runs.markKept(body.runId);
+    pushChange(c);
+    return { ok: true, change: await changes.serialize(await changes.get(c.id)) };
   });
 
   r.post('/v1/changes/:id/discard', async (req, res, { params }) => {
     const u = authUser(req); const body = await readJson(req);
-    const c = changes.get(params.id);
-    if (c) { visibleChange(u, params.id, { write: true }); changes.discard(c.id, Number(body.version) || null); }
-    if (body.runId) runs.markDiscarded(body.runId);
+    const c = await changes.get(params.id);
+    if (c) { await visibleChange(u, params.id, { write: true }); await changes.discard(c.id, Number(body.version) || null); }
+    if (body.runId) await runs.markDiscarded(body.runId);
     return { ok: true };
   });
 
   r.post('/v1/changes/:id/suggest', async (req, res, { params }) => {
     const u = authUser(req); const body = await readJson(req);
-    const c = visibleChange(u, params.id);
-    changes.update(c.id, { suggested: 1 });
-    db.run('INSERT INTO requests (id, project, user_id, text, url, run_id, status, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)', uid('req_'), u.project, u.id, `Suggested for everyone: “${c.title}”${body.note ? ` (${String(body.note).slice(0, 500)})` : ''}`, c.last_url, 'suggested', now());
+    limit(`w:${u.project}:${u.id}`, cfg.limits.writesPerMinutePerUser);
+    const c = await visibleChange(u, params.id);
+    await changes.update(c.id, { suggested: 1 });
+    await db.run('INSERT INTO requests (id, project, user_id, text, url, run_id, status, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)', uid('req_'), u.project, u.id, `Suggested for everyone: “${c.title}”${body.note ? ` (${String(body.note).slice(0, 500)})` : ''}`, c.last_url, 'suggested', now());
+    alert(u.project, 'suggestion', { text: `${u.id} suggests “${c.title}” for everyone`, changeId: c.id, url: `${publicBase(req)}/dashboard#/changes/${c.id}` }).catch(() => {});
     return { ok: true };
   });
 
   r.post('/v1/changes/:id/health', async (req, res, { params }) => {
     const u = authUser(req); const body = await readJson(req);
-    const c = visibleChange(u, params.id);
+    limit(`h:${u.project}:${u.id}`, cfg.limits.healthReportsPerMinutePerUser);
+    const c = await visibleChange(u, params.id);
     const status = ['ok', 'broken', 'crashed'].includes(body.status) ? body.status : 'ok';
     const version = Number(body.version) || c.current_version;
-    db.run('INSERT INTO health (change_id, version, user_id, status, details, url, at) VALUES (?, ?, ?, ?, ?, ?, ?)', c.id, version, u.id, status, j({ missing: body.missing, errors: body.errors }), String(body.url || '').slice(0, 500), now());
     if (version !== c.current_version) return { ok: true, stale: true };
     if (status === 'ok') {
+      // A healthy page view only records anything when it changes the picture, so busy apps don't write a row per view.
+      const fresh = c.last_ok_at && now() - c.last_ok_at < 10 * 60000 && !['broken', 'needs-attention'].includes(c.status);
+      if (fresh) return { ok: true };
+      await db.run('INSERT INTO health (change_id, version, user_id, status, details, url, at) VALUES (?, ?, ?, ?, ?, ?, ?)', c.id, version, u.id, status, null, String(body.url || '').slice(0, 500), now());
       const fields = { last_ok_at: now(), last_url: String(body.url || '').slice(0, 500) };
-      if (['broken', 'needs-attention'].includes(c.status)) { fields.status = 'active'; fields.repair_attempts = 0; }
-      changes.update(c.id, fields);
-      if (fields.status) pushUser(u.project, c.scope === 'global' ? null : c.user_id, 'changes', { id: c.id });
+      if (['broken', 'needs-attention'].includes(c.status)) { fields.status = 'active'; }
+      await changes.update(c.id, fields);
+      if (fields.status) pushChange(c);
       return { ok: true };
     }
+    await db.run('INSERT INTO health (change_id, version, user_id, status, details, url, at) VALUES (?, ?, ?, ?, ?, ?, ?)', c.id, version, u.id, status, j({ missing: body.missing, errors: body.errors }), String(body.url || '').slice(0, 500), now());
     const context = { url: body.url, route: body.route, title: body.title, snapshot: body.snapshot, frameworks: body.frameworks, endpoints: body.endpoints, viewport: body.viewport, language: body.language };
     if (status === 'broken' && body.snapshot && Array.isArray(body.missing) && body.missing.length) {
       // Ignore reports where the "missing" anchors are in fact present in the snapshot (they loaded late).
       const dom = pageDom(body.snapshot);
       if (body.missing.every((a) => dom.count(a.selector, a.text) > 0)) return { ok: true, ignored: 'anchors present in snapshot' };
     }
-    if (body.snapshot) db.run('INSERT INTO snapshots (change_id, url, context, at) VALUES (?, ?, ?, ?) ON CONFLICT(change_id) DO UPDATE SET url = excluded.url, context = excluded.context, at = excluded.at', c.id, body.url || '', j(context), now());
+    if (body.snapshot) await db.run('INSERT INTO snapshots (change_id, url, context, at) VALUES (?, ?, ?, ?) ON CONFLICT (change_id) DO UPDATE SET url = excluded.url, context = excluded.context, at = excluded.at', c.id, body.url || '', j(context), now());
     if (c.status === 'repairing') return { ok: true, repairing: true };
     const pc = cfgFor(u.project);
     const details = status === 'crashed' ? (body.errors || []).map((e) => `${e.message}${e.stack ? `\n${e.stack}` : ''}`).join('\n') || 'it threw an error' : `missing: ${(body.missing || []).map((a) => `${a.selector}${a.text ? ` containing "${a.text}"` : ''}${a.description ? ` (${a.description})` : ''}`).join(', ')}`;
-    if (pc.repair.auto !== false && (c.repair_attempts || 0) < (pc.repair.maxAttempts || 2) && body.snapshot) {
-      const reporter = userRow(u.project, u.id) || { id: u.id, name: u.id };
-      runs.startRepair({ change: c, reporter, context, reason: status === 'crashed' ? 'it crashed with an error' : 'elements it relies on are missing from the page', details });
-      pushUser(u.project, c.scope === 'global' ? null : c.user_id, 'changes', { id: c.id });
+    const maxAttempts = pc.repair.maxAttempts || 2;
+    // Repairs cost money: a change gets a few per day at most, however many browsers report it.
+    const repairsToday = ((await db.get("SELECT COUNT(*) AS n FROM runs WHERE change_id = ? AND kind = 'repair' AND started_at > ?", c.id, now() - 86400000)) || {}).n || 0;
+    const overBudget = pc.ai.budgetPerProjectPerDayUsd && (await runs.spentTodayProject(u.project)) >= pc.ai.budgetPerProjectPerDayUsd;
+    if (pc.repair.auto !== false && (c.repair_attempts || 0) < maxAttempts && repairsToday < (pc.repair.maxPerChangePerDay ?? 6) && !overBudget && body.snapshot) {
+      // only one repair at a time, even when many browsers report the same breakage at once
+      if (!(await db.claim(`repair:${c.id}:${Math.floor(now() / 60000)}`, cluster.id))) return { ok: true, repairing: true };
+      const reporter = (await userRow(u.project, u.id)) || { id: u.id, name: u.id };
+      await runs.startRepair({ change: c, reporter, context, reason: status === 'crashed' ? 'it crashed with an error' : 'elements it relies on are missing from the page', details });
+      pushChange(c);
       return { ok: true, repairing: true };
     }
-    changes.update(c.id, { status: (c.repair_attempts || 0) >= (pc.repair.maxAttempts || 2) ? 'needs-attention' : 'broken' });
-    pushUser(u.project, c.scope === 'global' ? null : c.user_id, 'changes', { id: c.id });
+    const status2 = (c.repair_attempts || 0) >= maxAttempts || repairsToday >= (pc.repair.maxPerChangePerDay ?? 6) ? 'needs-attention' : 'broken';
+    await changes.update(c.id, { status: status2 });
+    if (status2 === 'needs-attention' && c.status !== 'needs-attention') alert(u.project, 'needs-attention', { text: `“${c.title}” stopped fitting the app and could not be repaired automatically`, changeId: c.id, url: `${publicBase(req)}/dashboard#/changes/${c.id}` }).catch(() => {});
+    pushChange(c);
     return { ok: true };
   });
 
   // ---------- runs ----------
   r.post('/v1/runs', async (req) => {
     const u = authUser(req); const body = await readJson(req, 6 * 1024 * 1024);
+    limit(`run:${u.project}:${u.id}`, 20, 'Too many requests in a minute; wait a moment');
     const prompt = String(body.prompt || '').trim();
     if (!prompt) throw new HttpError(400, 'Describe the change you want');
     if (prompt.length > 4000) throw new HttpError(400, 'That request is too long (4000 characters max)');
     const pc = cfgFor(u.project);
-    const busy = runs.activeFor(u.project, u.id).filter((x) => ['queued', 'running', 'waiting'].includes(x.status));
-    if (busy.length) throw new HttpError(409, 'You already have a request in progress. Wait for it or cancel it first.');
-    if (!u.owner && pc.ai.budgetPerUserPerDayUsd && runs.spentToday(u.project, u.id) >= pc.ai.budgetPerUserPerDayUsd) throw new HttpError(429, 'You have reached today\'s limit for changes. Try again tomorrow.');
+    const active = await runs.activeFor(u.project, u.id);
+    if (active.some((x) => ['queued', 'running', 'waiting'].includes(x.status))) throw new HttpError(409, 'You already have a request in progress. Wait for it or cancel it first.');
+    if (!u.owner && pc.ai.budgetPerUserPerDayUsd && (await runs.spentToday(u.project, u.id)) >= pc.ai.budgetPerUserPerDayUsd) throw new HttpError(429, 'You have reached today\'s limit for changes. Try again tomorrow.');
+    if (pc.ai.budgetPerProjectPerDayUsd && (await runs.spentTodayProject(u.project)) >= pc.ai.budgetPerProjectPerDayUsd) { alert(u.project, 'budget', { text: `Today's AI limit for the app ($${pc.ai.budgetPerProjectPerDayUsd}) is used up; new requests wait until tomorrow` }).catch(() => {}); throw new HttpError(429, 'This app has reached today\'s limit for changes. Try again tomorrow.'); }
     let changeId = null;
-    if (body.changeId) { const c = visibleChange(u, String(body.changeId), { write: true }); changeId = c.id; }
+    if (body.changeId) { const c = await visibleChange(u, String(body.changeId), { write: true }); changeId = c.id; }
     // a new request replaces any proposal still waiting for keep/undo
-    for (const old of runs.activeFor(u.project, u.id)) if (old.status === 'ready' && old.proposal && old.proposal.id !== changeId) { const c = changes.get(old.proposal.id); if (c && c.status === 'draft') changes.discard(c.id); runs.markDiscarded(old.id); }
-    const row = userRow(u.project, u.id) || {};
-    const run = runs.create({ project: u.project, user: { id: u.id, name: row.name || u.id, email: row.email, owner: u.owner, timezone: row.timezone }, prompt, changeId, context: body.context || {} });
+    for (const old of active) if (old.status === 'ready' && old.changeId && old.changeId !== changeId) { const c = await changes.get(old.changeId); if (c && c.status === 'draft') await changes.discard(c.id); await runs.markDiscarded(old.id); }
+    const row = (await userRow(u.project, u.id)) || {};
+    const run = await runs.create({ project: u.project, user: { id: u.id, name: row.name || u.id, email: row.email, owner: u.owner, timezone: row.timezone, tenant: u.tenant }, prompt, changeId, context: body.context || {} });
     return { runId: run.id };
   });
 
-  r.get('/v1/runs', (req, res, { url }) => {
+  r.get('/v1/runs', async (req) => {
     const u = authUser(req);
-    const list = runs.activeFor(u.project, u.id).map((x) => ({ id: x.id, prompt: x.prompt, status: x.status, changeId: x.changeId }));
-    return { runs: url.searchParams.get('active') ? list : list };
+    return { runs: (await runs.activeFor(u.project, u.id)).map((x) => ({ id: x.id, prompt: x.prompt, status: x.status, changeId: x.changeId })) };
   });
 
-  const ownRun = (u, id) => {
+  const ownRun = async (u, id) => {
     const live = runs.get(id);
     if (live) { if (live.userId !== u.id && !(live.repair && live.repair.reporterId === u.id)) throw new HttpError(404, 'No such run'); return live; }
-    const rec = runs.record(id);
+    const rec = await runs.record(id);
     if (!rec || rec.user_id !== u.id) throw new HttpError(404, 'No such run');
     return null;
   };
 
-  r.get('/v1/runs/:id/events', (req, res, { params, url }) => {
-    const u = authUser(req); ownRun(u, params.id);
+  r.get('/v1/runs/:id/events', async (req, res, { params, url }) => {
+    const u = authUser(req); await ownRun(u, params.id);
     const stream = sse(req, res);
     const after = Number(url.searchParams.get('after') || req.headers['last-event-id'] || 0);
-    if (!runs.subscribe(params.id, stream, after)) { stream.send('error', { message: 'No such run' }); stream.close(); }
+    if (!(await runs.subscribe(params.id, stream, after))) { stream.send('error', { message: 'No such run' }); stream.close(); }
     return undefined;
+  });
+  // The same events as plain JSON, for networks that buffer or block event streams: the browser polls this instead.
+  r.get('/v1/runs/:id/poll', async (req, res, { params, url }) => {
+    const u = authUser(req); const live = await ownRun(u, params.id);
+    const after = Number(url.searchParams.get('after') || 0);
+    if (live) return { events: live.events.filter((e) => e.id > after), status: live.status, done: ['error', 'cancelled', 'cannot', 'answered', 'expired', 'failed', 'repaired', 'kept', 'discarded'].includes(live.status) };
+    const rec = await runs.record(params.id);
+    const open = ['queued', 'running', 'waiting', 'ready'].includes(rec.status);
+    return { events: pj(rec.events, []).filter((e) => e.id > after), status: rec.status, done: !open, remote: open };
   });
 
   r.post('/v1/runs/:id/verify', async (req, res, { params }) => {
-    const u = authUser(req); const body = await readJson(req); ownRun(u, params.id);
-    return { ok: runs.verify(params.id, body.proposalId, body.report) };
+    const u = authUser(req); const body = await readJson(req); await ownRun(u, params.id);
+    return { ok: await runs.verify(params.id, body.proposalId, body.report) };
   });
   r.post('/v1/runs/:id/reply', async (req, res, { params }) => {
-    const u = authUser(req); const body = await readJson(req); ownRun(u, params.id);
-    if (!runs.reply(params.id, body.text || '')) throw new HttpError(409, 'This request is not waiting for an answer');
+    const u = authUser(req); const body = await readJson(req); await ownRun(u, params.id);
+    if (!(await runs.reply(params.id, body.text || ''))) throw new HttpError(409, 'This request is not waiting for an answer');
     return { ok: true };
   });
-  r.post('/v1/runs/:id/cancel', (req, res, { params }) => { const u = authUser(req); ownRun(u, params.id); return { ok: runs.cancel(params.id) }; });
+  r.post('/v1/runs/:id/cancel', async (req, res, { params }) => { const u = authUser(req); await ownRun(u, params.id); return { ok: await runs.cancel(params.id) }; });
 
   // ---------- per-person store ----------
-  r.get('/v1/store/:changeId', (req, res, { params }) => {
+  r.get('/v1/store/:changeId', async (req, res, { params }) => {
     const u = authUser(req);
-    const rows = db.all('SELECT key, value FROM store WHERE project = ? AND user_id = ? AND change_id = ?', u.project, u.id, params.changeId);
+    const rows = await db.all('SELECT key, value FROM store WHERE project = ? AND user_id = ? AND change_id = ?', u.project, u.id, params.changeId);
     return { entries: Object.fromEntries(rows.map((x) => [x.key, pj(x.value)])) };
   });
   r.put('/v1/store/:changeId/:key', async (req, res, { params }) => {
     const u = authUser(req); const body = await readJson(req, 256 * 1024);
+    limit(`w:${u.project}:${u.id}`, cfg.limits.writesPerMinutePerUser);
     if (params.key.length > 200) throw new HttpError(400, 'Key too long');
     const val = j(body.value ?? null);
     if (val.length > 100_000) throw new HttpError(413, 'Store values are limited to 100 KB');
-    const count = (db.get('SELECT COUNT(*) AS n FROM store WHERE project = ? AND user_id = ? AND change_id = ?', u.project, u.id, params.changeId) || {}).n;
+    const count = ((await db.get('SELECT COUNT(*) AS n FROM store WHERE project = ? AND user_id = ? AND change_id = ?', u.project, u.id, params.changeId)) || {}).n;
     if (count > 2000) throw new HttpError(413, 'Too many keys for this change');
-    db.run('INSERT INTO store (project, user_id, change_id, key, value, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(project, user_id, change_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at', u.project, u.id, params.changeId, params.key, val, now());
+    await db.run('INSERT INTO store (project, user_id, change_id, key, value, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (project, user_id, change_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at', u.project, u.id, params.changeId, params.key, val, now());
     return { ok: true };
   });
-  r.delete('/v1/store/:changeId/:key', (req, res, { params }) => {
+  r.delete('/v1/store/:changeId/:key', async (req, res, { params }) => {
     const u = authUser(req);
-    db.run('DELETE FROM store WHERE project = ? AND user_id = ? AND change_id = ? AND key = ?', u.project, u.id, params.changeId, params.key);
+    await db.run('DELETE FROM store WHERE project = ? AND user_id = ? AND change_id = ? AND key = ?', u.project, u.id, params.changeId, params.key);
     return { ok: true };
   });
 
   // ---------- server functions ----------
+  let fnActive = 0;
   r.post('/v1/fn/:changeId/:name', async (req, res, { params }) => {
     const u = authUser(req); const body = await readJson(req, 512 * 1024);
-    const c = visibleChange(u, params.changeId);
+    limit(`fn:${u.project}:${u.id}`, cfg.limits.functionCallsPerMinutePerUser);
+    const c = await visibleChange(u, params.changeId);
     // A preview runs a version that is not current yet; allow any version of a change the person can see.
-    const version = Number(body.version) && changes.versionOf(c.id, Number(body.version)) ? Number(body.version) : null;
-    const result = await functions.invoke({ project: u.project, userId: u.id, changeId: c.id, name: params.name, input: body.input ?? null, trigger: version && version !== c.current_version ? 'preview' : 'call', version });
-    if (!result.ok) throw new HttpError(500, `Server function "${params.name}" failed: ${result.error}`);
-    return { result: result.result };
+    const version = Number(body.version) && (await changes.versionOf(c.id, Number(body.version))) ? Number(body.version) : null;
+    if (fnActive >= (cfg.limits.maxConcurrentFunctions || 16)) throw new HttpError(503, 'The server is busy running other functions; try again in a moment');
+    fnActive++;
+    try {
+      const result = await functions.invoke({ project: u.project, userId: u.id, changeId: c.id, name: params.name, input: body.input ?? null, trigger: version && version !== c.current_version ? 'preview' : 'call', version });
+      if (!result.ok) throw new HttpError(500, `Server function "${params.name}" failed: ${result.error}`);
+      return { result: result.result };
+    } finally { fnActive--; }
   });
 
   // ---------- data connectors ----------
   r.get('/v1/data', async (req) => {
     const u = authUser(req);
-    return data.available(u.project, { user: personOf(u.project, u.id), owner: u.owner });
+    return data.available(u.project, { user: await personOf(u.project, u.id), owner: u.owner });
   });
   r.post('/v1/data/:name', async (req, res, { params }) => {
     const u = authUser(req); const body = await readJson(req, 256 * 1024);
     let changeId = null; let dryRun = !!body.preview;
     if (body.changeId) {
-      const c = visibleChange(u, String(body.changeId));
+      const c = await visibleChange(u, String(body.changeId));
       changeId = c.id;
       // Writes from a version that is not live yet (a preview being tested) never touch real data.
       if (body.version && Number(body.version) !== c.current_version) dryRun = true;
@@ -362,161 +518,237 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
     }
     const op = { ...body, kind: body.kind || body.op };
     delete op.changeId; delete op.preview; delete op.version;
-    return data.run(u.project, { user: personOf(u.project, u.id), owner: u.owner, changeId, dryRun, source: 'change' }, params.name, op);
+    return data.run(u.project, { user: await personOf(u.project, u.id), owner: u.owner, changeId, dryRun, source: 'change' }, params.name, op);
   });
 
   // ---------- notifications, requests, user stream ----------
-  r.get('/v1/notifications', (req) => {
+  r.get('/v1/notifications', async (req) => {
     const u = authUser(req);
-    return { notifications: db.all('SELECT * FROM notifications WHERE project = ? AND user_id = ? ORDER BY created_at DESC LIMIT 100', u.project, u.id).map((n) => ({ id: n.id, title: n.title, body: n.body, source: n.source, changeId: n.change_id, read: !!n.read, createdAt: n.created_at })) };
+    return { notifications: (await db.all('SELECT * FROM notifications WHERE project = ? AND user_id = ? ORDER BY created_at DESC LIMIT 100', u.project, u.id)).map((n) => ({ id: n.id, title: n.title, body: n.body, source: n.source, changeId: n.change_id, read: !!n.read, createdAt: n.created_at })) };
   });
-  r.post('/v1/notifications/:id/read', (req, res, { params }) => { const u = authUser(req); db.run('UPDATE notifications SET read = 1 WHERE id = ? AND user_id = ?', params.id, u.id); return { ok: true }; });
+  r.post('/v1/notifications/:id/read', async (req, res, { params }) => { const u = authUser(req); await db.run('UPDATE notifications SET read = 1 WHERE id = ? AND user_id = ? AND project = ?', params.id, u.id, u.project); return { ok: true }; });
   r.post('/v1/requests', async (req) => {
     const u = authUser(req); const body = await readJson(req);
+    limit(`req:${u.project}:${u.id}`, 20);
     const text = String(body.text || '').trim().slice(0, 4000);
     if (!text) throw new HttpError(400, 'Empty request');
-    db.run('INSERT INTO requests (id, project, user_id, text, url, run_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', uid('req_'), u.project, u.id, text, String(body.url || '').slice(0, 500), body.runId || null, 'open', now());
+    await db.run('INSERT INTO requests (id, project, user_id, text, url, run_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', uid('req_'), u.project, u.id, text, String(body.url || '').slice(0, 500), body.runId || null, 'open', now());
+    alert(u.project, 'request', { text: `New request from ${u.id}: ${text.slice(0, 300)}`, url: `${publicBase(req)}/dashboard#/requests` }).catch(() => {});
     return { ok: true };
   });
-  r.get('/v1/stream', (req, res) => {
+  r.get('/v1/stream', async (req, res) => {
     const u = authUser(req);
-    const key = `${u.project}::${u.id}`;
     const stream = sse(req, res);
-    if (!streams.has(key)) streams.set(key, new Set());
-    streams.get(key).add(stream);
-    stream.onclose = () => { const s = streams.get(key); if (s) { s.delete(stream); if (!s.size) streams.delete(key); } };
+    stream.tenant = u.tenant;
+    if (!streams.has(u.project)) streams.set(u.project, new Map());
+    const users = streams.get(u.project);
+    if (!users.has(u.id)) users.set(u.id, new Set());
+    users.get(u.id).add(stream);
+    await cluster.presence.add(u.project, u.id).catch(() => {});
+    stream.onclose = () => {
+      const set = users.get(u.id); if (set) { set.delete(stream); if (!set.size) users.delete(u.id); }
+      if (!users.size) streams.delete(u.project);
+      cluster.presence.remove(u.project, u.id).catch(() => {});
+    };
     return undefined;
   });
 
   // ---------- owner / dashboard ----------
-  const adminChange = (a, id) => { const c = changes.get(id); if (!c || c.project !== a.project) throw new HttpError(404, 'No such change'); return c; };
+  const adminChange = async (a, id) => {
+    const c = await changes.get(id);
+    if (!c || c.project !== a.project || (a.tenant && c.tenant !== a.tenant)) throw new HttpError(404, 'No such change');
+    return c;
+  };
 
-  r.get('/v1/admin/projects', (req, res, { url }) => {
-    authAdmin(req, url);
-    const rows = db.all("SELECT project, COUNT(*) AS changes, SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active FROM changes WHERE status != 'draft' GROUP BY project");
-    const users = db.all('SELECT project, COUNT(*) AS n FROM users GROUP BY project');
+  r.get('/v1/admin/projects', async (req, res, { url }) => {
+    const a = authAdmin(req, url);
+    if (!a.admin) return { default: a.project, projects: [{ id: a.project }], scoped: true };
+    const rows = await db.all("SELECT project, COUNT(*) AS changes, SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active FROM changes WHERE status != 'draft' GROUP BY project");
+    const users = await db.all('SELECT project, COUNT(*) AS n FROM users GROUP BY project');
     const all = new Set([cfg.project, ...Object.keys(cfg.projects || {}), ...rows.map((x) => x.project), ...users.map((x) => x.project)]);
     return { default: cfg.project, projects: Array.from(all).map((p) => ({ id: p, changes: (rows.find((x) => x.project === p) || {}).changes || 0, active: (rows.find((x) => x.project === p) || {}).active || 0, users: (users.find((x) => x.project === p) || {}).n || 0 })) };
   });
 
-  r.get('/v1/admin/overview', (req, res, { url }) => {
+  r.get('/v1/admin/overview', async (req, res, { url }) => {
     const a = authAdmin(req, url); const p = a.project; const day = now() - 86400000; const week = now() - 7 * 86400000;
-    const count = (sql, ...args) => (db.get(sql, ...args) || {}).n || 0;
-    const byStatus = db.all("SELECT status, COUNT(*) AS n FROM changes WHERE project = ? AND status != 'draft' GROUP BY status", p);
+    const [tu, tuArgs] = tq(a, 'u.tenant'); const [tc, tcArgs] = tq(a, 'c.tenant');
+    const count = async (sql, ...args) => ((await db.get(sql, ...args)) || {}).n || 0;
+    const runsFrom = `FROM runs r LEFT JOIN users u ON u.project = r.project AND u.id = r.user_id WHERE r.project = ?${tu}`;
+    const [byStatus, users, activeUsers, changeCount, global, runsToday, runsWeek, keptWeek, cost, repairsWeek, repairedWeek, openRequests, daily, recent] = await Promise.all([
+      db.all(`SELECT status, COUNT(*) AS n FROM changes c WHERE project = ? AND status != 'draft'${tc} GROUP BY status`, p, ...tcArgs),
+      count(`SELECT COUNT(*) AS n FROM users u WHERE project = ?${tu}`, p, ...tuArgs),
+      count(`SELECT COUNT(*) AS n FROM users u WHERE project = ? AND last_seen > ?${tu}`, p, week, ...tuArgs),
+      count(`SELECT COUNT(*) AS n FROM changes c WHERE project = ? AND status != 'draft'${tc}`, p, ...tcArgs),
+      count(`SELECT COUNT(*) AS n FROM changes c WHERE project = ? AND scope = 'global' AND status != 'draft'${tc}`, p, ...tcArgs),
+      count(`SELECT COUNT(*) AS n ${runsFrom} AND r.started_at > ?`, p, ...tuArgs, day),
+      count(`SELECT COUNT(*) AS n ${runsFrom} AND r.started_at > ?`, p, ...tuArgs, week),
+      count(`SELECT COUNT(*) AS n ${runsFrom} AND r.started_at > ? AND r.status = 'kept'`, p, ...tuArgs, week),
+      db.get(`SELECT COALESCE(SUM(r.cost_usd), 0) AS c ${runsFrom} AND r.started_at > ?`, p, ...tuArgs, week),
+      count(`SELECT COUNT(*) AS n ${runsFrom} AND r.kind = 'repair' AND r.started_at > ?`, p, ...tuArgs, week),
+      count(`SELECT COUNT(*) AS n ${runsFrom} AND r.kind = 'repair' AND r.status = 'repaired' AND r.started_at > ?`, p, ...tuArgs, week),
+      count(`SELECT COUNT(*) AS n FROM requests q LEFT JOIN users u ON u.project = q.project AND u.id = q.user_id WHERE q.project = ? AND q.status IN ('open','suggested')${tu}`, p, ...tuArgs),
+      db.all(`SELECT CAST((r.started_at / 86400000) AS INTEGER) AS d, COUNT(*) AS runs, SUM(CASE WHEN r.status = 'kept' THEN 1 ELSE 0 END) AS kept ${runsFrom} AND r.started_at > ? AND r.kind = 'generate' GROUP BY CAST((r.started_at / 86400000) AS INTEGER) ORDER BY d`, p, ...tuArgs, now() - 14 * 86400000),
+      db.all(`SELECT r.id, r.kind, r.status, r.prompt, r.started_at, r.cost_usd, r.user_id, u.name AS user_name, c.title AS change_title FROM runs r LEFT JOIN users u ON u.project = r.project AND u.id = r.user_id LEFT JOIN changes c ON c.id = r.change_id WHERE r.project = ?${tu} ORDER BY r.started_at DESC LIMIT 12`, p, ...tuArgs),
+    ]);
     return {
-      project: p, provider: providerFor(p).name, model: resolveAi(cfgFor(p).ai).model, aiProblem: providerOverride ? null : aiSetupProblem(cfgFor(p).ai),
-      users: count('SELECT COUNT(*) AS n FROM users WHERE project = ?', p),
-      activeUsers: count('SELECT COUNT(*) AS n FROM users WHERE project = ? AND last_seen > ?', p, week),
-      changes: count("SELECT COUNT(*) AS n FROM changes WHERE project = ? AND status != 'draft'", p),
-      byStatus: Object.fromEntries(byStatus.map((x) => [x.status, x.n])),
-      global: count("SELECT COUNT(*) AS n FROM changes WHERE project = ? AND scope = 'global' AND status != 'draft'", p),
-      runsToday: count('SELECT COUNT(*) AS n FROM runs WHERE project = ? AND started_at > ?', p, day),
-      runsWeek: count('SELECT COUNT(*) AS n FROM runs WHERE project = ? AND started_at > ?', p, week),
-      keptWeek: count("SELECT COUNT(*) AS n FROM runs WHERE project = ? AND started_at > ? AND status = 'kept'", p, week),
-      costWeek: (db.get('SELECT COALESCE(SUM(cost_usd), 0) AS c FROM runs WHERE project = ? AND started_at > ?', p, week) || {}).c,
-      repairsWeek: count("SELECT COUNT(*) AS n FROM runs WHERE project = ? AND kind = 'repair' AND started_at > ?", p, week),
-      repairedWeek: count("SELECT COUNT(*) AS n FROM runs WHERE project = ? AND kind = 'repair' AND status = 'repaired' AND started_at > ?", p, week),
-      openRequests: count("SELECT COUNT(*) AS n FROM requests WHERE project = ? AND status IN ('open','suggested')", p),
-      daily: db.all("SELECT CAST((started_at / 86400000) AS INTEGER) AS d, COUNT(*) AS runs, SUM(CASE WHEN status = 'kept' THEN 1 ELSE 0 END) AS kept FROM runs WHERE project = ? AND started_at > ? AND kind = 'generate' GROUP BY d ORDER BY d", p, now() - 14 * 86400000),
-      recent: db.all('SELECT r.id, r.kind, r.status, r.prompt, r.started_at, r.cost_usd, r.user_id, u.name AS user_name, c.title AS change_title FROM runs r LEFT JOIN users u ON u.project = r.project AND u.id = r.user_id LEFT JOIN changes c ON c.id = r.change_id WHERE r.project = ? ORDER BY r.started_at DESC LIMIT 12', p),
+      project: p, tenant: a.tenant, provider: providerFor(p).name, model: resolveAi(cfgFor(p).ai).model, aiProblem: providerOverride ? null : aiSetupProblem(cfgFor(p).ai),
+      users, activeUsers, changes: changeCount, byStatus: Object.fromEntries(byStatus.map((x) => [x.status, x.n])), global,
+      runsToday, runsWeek, keptWeek, costWeek: (cost || {}).c || 0, repairsWeek, repairedWeek, openRequests, daily, recent,
       schedules: functions.listSchedules(p).length,
     };
   });
 
-  r.get('/v1/admin/changes', (req, res, { url }) => {
-    const a = authAdmin(req, url);
-    const rows = db.all(`SELECT c.*, u.name AS user_name, (SELECT COUNT(*) FROM versions v WHERE v.change_id = c.id) AS versions,
-      (SELECT status FROM health h WHERE h.change_id = c.id ORDER BY at DESC LIMIT 1) AS last_health,
-      (SELECT COUNT(DISTINCT user_id) FROM store s WHERE s.change_id = c.id) AS store_users
-      FROM changes c LEFT JOIN users u ON u.project = c.project AND u.id = c.user_id WHERE c.project = ? AND c.status != 'draft' ORDER BY c.updated_at DESC`, a.project);
-    return { changes: rows.map((c) => ({ ...changes.serialize(c), userName: c.user_name, versions: c.versions, lastHealth: c.last_health, repairAttempts: c.repair_attempts, lastOkAt: c.last_ok_at })) };
+  r.get('/v1/admin/changes', async (req, res, { url }) => {
+    const a = authAdmin(req, url); const [tc, tcArgs] = tq(a, 'c.tenant');
+    const rows = await db.all(`SELECT c.*, u.name AS user_name, v.version AS v_version, v.css AS v_css, v.js AS v_js, v.routes AS v_routes, v.anchors AS v_anchors, v.checks AS v_checks, v.server AS v_server, v.summary AS v_summary, v.verified AS v_verified,
+      (SELECT COUNT(*) FROM versions v2 WHERE v2.change_id = c.id) AS versions,
+      (SELECT status FROM health h WHERE h.change_id = c.id ORDER BY at DESC LIMIT 1) AS last_health
+      FROM changes c LEFT JOIN users u ON u.project = c.project AND u.id = c.user_id LEFT JOIN versions v ON v.change_id = c.id AND v.version = c.current_version
+      WHERE c.project = ? AND c.status != 'draft'${tc} ORDER BY c.updated_at DESC LIMIT 1000`, a.project, ...tcArgs);
+    return { changes: rows.map((c) => ({ ...changes.shape(c, changes.joinedVersion(c)), userName: c.user_name, versions: c.versions, lastHealth: c.last_health, repairAttempts: c.repair_attempts, lastOkAt: c.last_ok_at })) };
   });
 
-  r.get('/v1/admin/changes/:id', (req, res, { params, url }) => {
-    const a = authAdmin(req, url); const c = adminChange(a, params.id);
-    const versions = db.all('SELECT version FROM versions WHERE change_id = ? ORDER BY version DESC', c.id).map((v) => changes.versionOf(c.id, v.version));
+  r.get('/v1/admin/changes/:id', async (req, res, { params, url }) => {
+    const a = authAdmin(req, url); const c = await adminChange(a, params.id);
+    const [versions, who, health, runList, fnRuns, storeKeys, promotions, globalCopies] = await Promise.all([
+      changes.allVersions(c.id),
+      userRow(c.project, c.user_id),
+      db.all('SELECT * FROM health WHERE change_id = ? ORDER BY at DESC LIMIT 40', c.id),
+      db.all('SELECT id, kind, status, prompt, error, cost_usd, turns, started_at, finished_at FROM runs WHERE change_id = ? ORDER BY started_at DESC LIMIT 30', c.id),
+      db.all('SELECT * FROM fn_runs WHERE change_id = ? ORDER BY at DESC LIMIT 30', c.id),
+      db.get('SELECT COUNT(*) AS n FROM store WHERE change_id = ?', c.id),
+      db.all('SELECT id, branch, status, summary, diffstat, error, pr_url, created_at FROM promotions WHERE change_id = ? ORDER BY created_at DESC', c.id),
+      db.all("SELECT id, title FROM changes WHERE source_change = ? AND status != 'draft'", c.id),
+    ]);
     return {
-      change: { ...changes.serialize(c), userName: (userRow(c.project, c.user_id) || {}).name, repairAttempts: c.repair_attempts },
+      change: { ...(await changes.serialize(c)), userName: (who || {}).name, repairAttempts: c.repair_attempts },
       versions,
-      health: db.all('SELECT * FROM health WHERE change_id = ? ORDER BY at DESC LIMIT 40', c.id).map((h) => ({ ...h, details: pj(h.details) })),
-      runs: db.all('SELECT id, kind, status, prompt, error, cost_usd, turns, started_at, finished_at FROM runs WHERE change_id = ? ORDER BY started_at DESC LIMIT 30', c.id),
-      fnRuns: db.all('SELECT * FROM fn_runs WHERE change_id = ? ORDER BY at DESC LIMIT 30', c.id).map((f) => ({ ...f, logs: pj(f.logs, []) })),
+      health: health.map((h) => ({ ...h, details: pj(h.details) })),
+      runs: runList,
+      fnRuns: fnRuns.map((f) => ({ ...f, logs: pj(f.logs, []) })),
       schedules: functions.listSchedules(c.project).filter((s) => s.changeId === c.id),
-      storeKeys: (db.get('SELECT COUNT(*) AS n FROM store WHERE change_id = ?', c.id) || {}).n,
-      promotions: db.all('SELECT id, branch, status, summary, diffstat, error, created_at FROM promotions WHERE change_id = ? ORDER BY created_at DESC', c.id),
-      globalCopies: db.all("SELECT id, title FROM changes WHERE source_change = ? AND status != 'draft'", c.id),
+      storeKeys: (storeKeys || {}).n || 0,
+      promotions, globalCopies,
     };
   });
 
   r.patch('/v1/admin/changes/:id', async (req, res, { params, url }) => {
-    const a = authAdmin(req, url); const c = adminChange(a, params.id); const body = await readJson(req);
+    const a = authAdmin(req, url); const c = await adminChange(a, params.id); const body = await readJson(req);
     const fields = {};
     if ('enabled' in body) fields.enabled = body.enabled ? 1 : 0;
     if (typeof body.title === 'string' && body.title.trim()) fields.title = body.title.trim().slice(0, 80);
     if (typeof body.status === 'string' && ['active', 'broken', 'needs-attention'].includes(body.status)) fields.status = body.status;
-    changes.update(c.id, fields); functions.schedule(c.id);
-    pushUser(c.project, c.scope === 'global' ? null : c.user_id, 'changes', { id: c.id });
+    await changes.update(c.id, fields); await functions.schedule(c.id);
+    await audit(a, 'change.update', c.id, fields);
+    pushChange(c);
     return { ok: true };
   });
-  r.delete('/v1/admin/changes/:id', (req, res, { params, url }) => {
-    const a = authAdmin(req, url); const c = adminChange(a, params.id);
-    functions.unschedule(c.id); changes.remove(c.id);
-    pushUser(c.project, c.scope === 'global' ? null : c.user_id, 'changes', { id: c.id });
+  r.delete('/v1/admin/changes/:id', async (req, res, { params, url }) => {
+    const a = authAdmin(req, url); const c = await adminChange(a, params.id);
+    await functions.unschedule(c.id); await changes.remove(c.id);
+    await audit(a, 'change.delete', c.id, { title: c.title });
+    pushChange(c);
     return { ok: true };
   });
-  r.post('/v1/admin/changes/:id/global', (req, res, { params, url }) => {
-    const a = authAdmin(req, url); const c = adminChange(a, params.id);
+  r.post('/v1/admin/changes/:id/global', async (req, res, { params, url }) => {
+    const a = authAdmin(req, url); const c = await adminChange(a, params.id);
     if (c.scope === 'global') throw new HttpError(400, 'This change already applies to everyone');
-    const g = changes.makeGlobal(c.id);
-    functions.unschedule(c.id);
-    pushUser(c.project, null, 'changes', { id: g.id });
-    return { ok: true, change: changes.serialize(g) };
+    const body = await readJson(req).catch(() => ({}));
+    // A tenant's owner can only apply it to their own tenant; the admin token may target one tenant or everyone.
+    const tenant = a.tenant || (a.admin && typeof body.tenant === 'string' && body.tenant ? body.tenant : null);
+    const g = await changes.makeGlobal(c.id, { tenant });
+    await functions.unschedule(c.id);
+    await audit(a, 'change.global', c.id, { globalId: g.id, tenant });
+    pushChange(g);
+    return { ok: true, change: await changes.serialize(g) };
   });
   r.post('/v1/admin/changes/:id/promote', async (req, res, { params, url }) => {
-    const a = authAdmin(req, url); const c = adminChange(a, params.id);
-    return await promoter.start(c.id);
+    const a = authAdmin(req, url); const c = await adminChange(a, params.id);
+    const out = await promoter.start(c.id);
+    await audit(a, 'change.promote', c.id, { branch: out.branch });
+    return out;
   });
-  r.post('/v1/admin/changes/:id/repair', (req, res, { params, url }) => {
-    const a = authAdmin(req, url); const c = adminChange(a, params.id);
-    const snap = db.get('SELECT * FROM snapshots WHERE change_id = ?', c.id);
+  r.post('/v1/admin/changes/:id/repair', async (req, res, { params, url }) => {
+    const a = authAdmin(req, url); const c = await adminChange(a, params.id);
+    const snap = await db.get('SELECT * FROM snapshots WHERE change_id = ?', c.id);
     if (!snap) throw new HttpError(400, 'No page snapshot recorded for this change yet; it is captured when the change breaks in someone\'s browser');
-    changes.update(c.id, { repair_attempts: 0 });
-    const run = runs.startRepair({ change: changes.get(c.id), reporter: userRow(c.project, c.user_id) || { id: c.user_id, name: c.user_id }, context: pj(snap.context, {}), reason: 'the owner asked for a repair', details: 'Re-check every selector against the current page and fix anything that no longer matches.' });
+    await changes.update(c.id, { repair_attempts: 0 });
+    const run = await runs.startRepair({ change: await changes.get(c.id), reporter: (await userRow(c.project, c.user_id)) || { id: c.user_id, name: c.user_id }, context: pj(snap.context, {}), reason: 'the owner asked for a repair', details: 'Re-check every selector against the current page and fix anything that no longer matches.' });
+    await audit(a, 'change.repair', c.id, { runId: run.id });
     return { ok: true, runId: run.id };
   });
 
-  r.get('/v1/admin/promotions', (req, res, { url }) => { const a = authAdmin(req, url); return { promotions: promoter.list(a.project) }; });
-  r.get('/v1/admin/promotions/:id', (req, res, { params, url }) => { const a = authAdmin(req, url); const p = promoter.get(params.id); if (!p || p.project !== a.project) throw new HttpError(404, 'No such promotion'); return p; });
-  r.get('/v1/admin/promotions/:id/events', (req, res, { params, url }) => { const a = authAdmin(req, url); const p = promoter.get(params.id); if (!p || p.project !== a.project) throw new HttpError(404, 'No such promotion'); const s = sse(req, res); for (const e of p.events) s.send(e.type, e.data); if (p.status !== 'running') { s.send('end', {}); s.close(); } else promoter.subscribe(params.id, s); return undefined; });
+  r.get('/v1/admin/promotions', async (req, res, { url }) => { const a = authAdmin(req, url); return { promotions: await promoter.list(a.project) }; });
+  r.get('/v1/admin/promotions/:id', async (req, res, { params, url }) => { const a = authAdmin(req, url); const p = await promoter.get(params.id); if (!p || p.project !== a.project) throw new HttpError(404, 'No such promotion'); return p; });
+  r.get('/v1/admin/promotions/:id/events', async (req, res, { params, url }) => {
+    const a = authAdmin(req, url); const p = await promoter.get(params.id);
+    if (!p || p.project !== a.project) throw new HttpError(404, 'No such promotion');
+    const s = sse(req, res);
+    for (const e of p.events) s.send(e.type, e.data);
+    if (p.status !== 'running') { s.send('end', {}); s.close(); } else promoter.subscribe(params.id, s, p.events.length);
+    return undefined;
+  });
 
-  r.get('/v1/admin/requests', (req, res, { url }) => { const a = authAdmin(req, url); return { requests: db.all('SELECT q.*, u.name AS user_name FROM requests q LEFT JOIN users u ON u.project = q.project AND u.id = q.user_id WHERE q.project = ? ORDER BY q.created_at DESC LIMIT 300', a.project) }; });
-  r.patch('/v1/admin/requests/:id', async (req, res, { params, url }) => { const a = authAdmin(req, url); const body = await readJson(req); if (!['open', 'planned', 'done', 'declined', 'suggested'].includes(body.status)) throw new HttpError(400, 'Bad status'); db.run('UPDATE requests SET status = ? WHERE id = ? AND project = ?', body.status, params.id, a.project); return { ok: true }; });
+  r.get('/v1/admin/requests', async (req, res, { url }) => { const a = authAdmin(req, url); const [tu, args] = tq(a, 'u.tenant'); return { requests: await db.all(`SELECT q.*, u.name AS user_name FROM requests q LEFT JOIN users u ON u.project = q.project AND u.id = q.user_id WHERE q.project = ?${tu} ORDER BY q.created_at DESC LIMIT 300`, a.project, ...args) }; });
+  r.patch('/v1/admin/requests/:id', async (req, res, { params, url }) => {
+    const a = authAdmin(req, url); const body = await readJson(req);
+    if (!['open', 'planned', 'done', 'declined', 'suggested'].includes(body.status)) throw new HttpError(400, 'Bad status');
+    const [tu, args] = tq(a, 'tenant');
+    await db.run(`UPDATE requests SET status = ? WHERE id = ? AND project = ?${a.tenant ? ` AND user_id IN (SELECT id FROM users WHERE project = requests.project${tu})` : ''}`, body.status, params.id, a.project, ...args);
+    return { ok: true };
+  });
 
-  r.get('/v1/admin/runs', (req, res, { url }) => { const a = authAdmin(req, url); return { runs: db.all('SELECT r.id, r.kind, r.status, r.prompt, r.error, r.cost_usd, r.turns, r.model, r.started_at, r.finished_at, r.change_id, r.user_id, u.name AS user_name, c.title AS change_title FROM runs r LEFT JOIN users u ON u.project = r.project AND u.id = r.user_id LEFT JOIN changes c ON c.id = r.change_id WHERE r.project = ? ORDER BY r.started_at DESC LIMIT 200', a.project) }; });
-  r.get('/v1/admin/runs/:id', (req, res, { params, url }) => { const a = authAdmin(req, url); const rec = runs.record(params.id); if (!rec || rec.project !== a.project) throw new HttpError(404, 'No such run'); const live = runs.get(params.id); const who = userRow(rec.project, rec.user_id); return { ...rec, user_name: who ? who.name : null, events: live ? live.events : pj(rec.events, []) }; });
+  r.get('/v1/admin/runs', async (req, res, { url }) => { const a = authAdmin(req, url); const [tu, args] = tq(a, 'u.tenant'); return { runs: await db.all(`SELECT r.id, r.kind, r.status, r.prompt, r.error, r.cost_usd, r.turns, r.model, r.started_at, r.finished_at, r.change_id, r.user_id, u.name AS user_name, c.title AS change_title FROM runs r LEFT JOIN users u ON u.project = r.project AND u.id = r.user_id LEFT JOIN changes c ON c.id = r.change_id WHERE r.project = ?${tu} ORDER BY r.started_at DESC LIMIT 200`, a.project, ...args) }; });
+  r.get('/v1/admin/runs/:id', async (req, res, { params, url }) => {
+    const a = authAdmin(req, url); const rec = await runs.record(params.id);
+    if (!rec || rec.project !== a.project) throw new HttpError(404, 'No such run');
+    const who = await userRow(rec.project, rec.user_id);
+    if (a.tenant && (!who || who.tenant !== a.tenant)) throw new HttpError(404, 'No such run');
+    const live = runs.get(params.id);
+    return { ...rec, user_name: who ? who.name : null, events: live ? live.events : pj(rec.events, []) };
+  });
 
-  r.get('/v1/admin/functions', (req, res, { url }) => {
-    const a = authAdmin(req, url);
+  r.get('/v1/admin/functions', async (req, res, { url }) => {
+    const a = authAdmin(req, url); const [tc, args] = tq(a, 'c.tenant');
     const fns = [];
-    for (const c of db.all("SELECT * FROM changes WHERE project = ? AND status != 'draft' AND current_version IS NOT NULL", a.project)) {
-      const v = changes.versionOf(c.id, c.current_version);
-      for (const f of (v && v.server) || []) fns.push({ changeId: c.id, changeTitle: c.title, userId: c.user_id, scope: c.scope, enabled: !!c.enabled, name: f.name, description: f.description, schedule: f.schedule || null });
+    for (const c of await db.all(`SELECT c.id, c.title, c.user_id, c.scope, c.enabled, v.server FROM changes c JOIN versions v ON v.change_id = c.id AND v.version = c.current_version WHERE c.project = ? AND c.status != 'draft'${tc} AND v.server IS NOT NULL AND v.server != '[]' LIMIT 2000`, a.project, ...args)) {
+      for (const f of pj(c.server, []) || []) fns.push({ changeId: c.id, changeTitle: c.title, userId: c.user_id, scope: c.scope, enabled: !!c.enabled, name: f.name, description: f.description, schedule: f.schedule || null });
     }
-    return { functions: fns, schedules: functions.listSchedules(a.project), recent: db.all('SELECT f.*, c.title AS change_title FROM fn_runs f LEFT JOIN changes c ON c.id = f.change_id WHERE f.project = ? ORDER BY f.at DESC LIMIT 100', a.project).map((f) => ({ ...f, logs: pj(f.logs, []) })) };
+    const recent = await db.all(`SELECT f.*, c.title AS change_title FROM fn_runs f LEFT JOIN changes c ON c.id = f.change_id WHERE f.project = ?${tc} ORDER BY f.at DESC LIMIT 100`, a.project, ...args);
+    return { functions: fns, schedules: functions.listSchedules(a.project), recent: recent.map((f) => ({ ...f, logs: pj(f.logs, []) })) };
   });
   r.post('/v1/admin/functions/run', async (req, res, { url }) => {
     const a = authAdmin(req, url); const body = await readJson(req);
-    const c = adminChange(a, String(body.changeId || ''));
-    const result = await functions.invoke({ project: a.project, userId: c.user_id, changeId: c.id, name: String(body.name || ''), input: body.input ?? null, trigger: 'owner' });
-    return result;
+    const c = await adminChange(a, String(body.changeId || ''));
+    await audit(a, 'function.run', c.id, { name: body.name });
+    return functions.invoke({ project: a.project, userId: c.user_id, changeId: c.id, name: String(body.name || ''), input: body.input ?? null, trigger: 'owner' });
   });
-  r.get('/v1/admin/outbox', (req, res, { url }) => { const a = authAdmin(req, url); return { emails: db.all('SELECT * FROM outbox WHERE project = ? ORDER BY created_at DESC LIMIT 100', a.project) }; });
-  r.get('/v1/admin/users', (req, res, { url }) => { const a = authAdmin(req, url); return { users: db.all("SELECT u.*, (SELECT COUNT(*) FROM changes c WHERE c.project = u.project AND c.user_id = u.id AND c.status != 'draft' AND c.scope = 'user') AS changes FROM users u WHERE u.project = ? ORDER BY last_seen DESC LIMIT 500", a.project) }; });
-  // ---------- AI provider settings (live; no restart or redeploy) ----------
-  // Changing the provider or its key is limited to the admin token, or an owner whose identity can be trusted.
-  const authSettings = (req, url) => {
+  r.get('/v1/admin/outbox', async (req, res, { url }) => { const a = authAdmin(req, url); const [tu, args] = tq(a, 'u.tenant'); return { emails: await db.all(`SELECT o.* FROM outbox o LEFT JOIN users u ON u.project = o.project AND u.id = o.user_id WHERE o.project = ?${tu} ORDER BY o.created_at DESC LIMIT 100`, a.project, ...args) }; });
+  r.get('/v1/admin/users', async (req, res, { url }) => { const a = authAdmin(req, url); const [tu, args] = tq(a, 'u.tenant'); return { users: await db.all(`SELECT u.*, (SELECT COUNT(*) FROM changes c WHERE c.project = u.project AND c.user_id = u.id AND c.status != 'draft' AND c.scope = 'user') AS changes FROM users u WHERE u.project = ?${tu} ORDER BY last_seen DESC LIMIT 500`, a.project, ...args) }; });
+  r.get('/v1/admin/audit', async (req, res, { url }) => { const a = authAdmin(req, url); return { entries: (await db.all("SELECT value FROM kv WHERE key LIKE ? ESCAPE '\\' ORDER BY key DESC LIMIT 300", `audit:${a.project.replace(/[\\%_]/g, '\\$&')}:%`)).map((x) => pj(x.value)).filter((e) => e && (!a.tenant || e.tenant === a.tenant)) }; });
+  r.get('/v1/admin/status', async (req, res, { url }) => {
     const a = authAdmin(req, url);
-    if (!a.admin && cfgFor(a.project).identity.mode !== 'signed' && !isLoopback()) throw new HttpError(403, 'Changing the AI provider needs the admin token while identity is open and Liquid is reachable from other machines');
+    return { version: VERSION, project: a.project, storage: db.label, servers: await cluster.servers(), thisServer: cluster.id, instantMessages: db.shared ? cluster.listening : null, schedules: functions.listSchedules(a.project).length, scheduledTotal: scheduled, provider: providerFor(a.project).name, model: resolveAi(cfgFor(a.project).ai).model, basePath: base || null, publicUrl: publicBase(req) };
+  });
+
+  // Owner and admin actions, kept in the kv table (key audit:<project>:<time>:<id>) so it works on both backends.
+  async function audit(a, action, target, detail = {}) {
+    const entry = { at: now(), action, target, by: a.admin ? 'admin token' : a.userId, tenant: a.tenant || null, detail };
+    try { await db.run('INSERT INTO kv (key, value) VALUES (?, ?)', `audit:${a.project}:${String(entry.at).padStart(15, '0')}:${uid()}`, j(entry)); } catch (e) { log.warn('[liquid] could not write the audit log:', e.message); }
+    if (log.event) log.event('info', 'owner action', { project: a.project, action, target, by: entry.by });
+  }
+
+  // ---------- AI provider settings (live; no restart or redeploy) ----------
+  // Who may change them: the admin token always. An owner only for their own project, only when their identity is
+  // verified (or Liquid is reachable from this machine alone), never in a multi-tenant app (that is the operator's
+  // call), and never the endpoint or headers, which decide where prompts and keys are sent.
+  const authSettings = (req, url, body = {}) => {
+    const a = authAdmin(req, url);
+    if (a.admin) return a;
+    if (a.tenant) throw new HttpError(403, 'In a multi-tenant app only the admin token can change the AI provider');
+    if (cfgFor(a.project).identity.mode !== 'signed' && !isLoopback()) throw new HttpError(403, 'Changing the AI provider needs the admin token while identity is open and Liquid is reachable from other machines');
+    if (body.scope === 'server' || url.searchParams.get('scope') === 'server') throw new HttpError(403, 'Settings for every project need the admin token');
+    for (const k of ['baseUrl', 'authHeader', 'headers', 'extraBody']) if (k in body && body[k] !== '' && body[k] != null) throw new HttpError(403, `Changing ${k} needs the admin token`);
     return a;
   };
   const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
@@ -525,9 +757,13 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
     const str = (v, max) => (v == null ? '' : String(v).trim().slice(0, max));
     if ('provider' in body) { const p = str(body.provider, 40); if (p && !presetFor(p)) throw new HttpError(400, `Unknown provider "${p}"`); out.provider = p; }
     if ('model' in body) out.model = str(body.model, 200);
+    // cloud settings: AWS/Google region, Google project, Azure resource, Azure OpenAI api-version
+    for (const [k, max, re] of [['region', 40, /^[a-z0-9-]*$/], ['projectId', 100, /^[a-z0-9-]*$/i], ['resource', 200, /^[a-z0-9.-]*$/i], ['apiVersion', 40, /^[a-z0-9.-]*$/i]]) {
+      if (k in body) { const v = str(body[k], max); if (!re.test(v)) throw new HttpError(400, `${k} has characters it cannot contain`); out[k] = v; }
+    }
     if ('effort' in body) { const e = str(body.effort, 10); if (e && !EFFORTS.has(e)) throw new HttpError(400, 'effort must be low, medium, high, xhigh or max'); out.effort = e; }
     if ('baseUrl' in body) { const u = str(body.baseUrl, 500); if (u) { try { const x = new URL(u); if (!/^https?:$/.test(x.protocol)) throw new Error(); } catch (_) { throw new HttpError(400, 'Base URL must be an http(s) address'); } } out.baseUrl = u.replace(/\/+$/, ''); }
-    if ('authHeader' in body) { const h = str(body.authHeader, 20); if (h && !['authorization', 'api-key'].includes(h)) throw new HttpError(400, 'authHeader must be authorization or api-key'); out.authHeader = h; }
+    if ('authHeader' in body) { const h = str(body.authHeader, 20); if (h && !['authorization', 'api-key', 'x-api-key'].includes(h)) throw new HttpError(400, 'authHeader must be authorization, api-key or x-api-key'); out.authHeader = h; }
     if ('headers' in body) {
       const h = body.headers;
       if (h != null && h !== '' && (typeof h !== 'object' || Array.isArray(h))) throw new HttpError(400, 'headers must be an object of name: value');
@@ -542,109 +778,137 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
       if (JSON.stringify(ok).length > 4000) throw new HttpError(400, 'extraBody is limited to 4 KB');
       out.extraBody = Object.keys(ok).length ? ok : '';
     }
-    if ('maxTokens' in body) { const n = body.maxTokens === '' || body.maxTokens == null ? '' : Math.round(Number(body.maxTokens)); if (n !== '' && !(n >= 256 && n <= 200000)) throw new HttpError(400, 'maxTokens must be between 256 and 200000'); out.maxTokens = n; }
+    const numField = (k, lo, hi, msg, round = true) => {
+      if (!(k in body)) return;
+      const n = body[k] === '' || body[k] == null ? '' : (round ? Math.round(Number(body[k])) : Number(body[k]));
+      if (n !== '' && !(n >= lo && n <= hi)) throw new HttpError(400, msg);
+      out[k] = n;
+    };
+    numField('maxTokens', 256, 200000, 'maxTokens must be between 256 and 200000');
+    numField('maxConcurrent', 1, 50, 'maxConcurrent must be 1 to 50');
+    numField('budgetPerUserPerDayUsd', 0, 10000, 'the daily limit must be 0 to 10000 dollars', false);
+    numField('budgetPerProjectPerDayUsd', 0, 1000000, 'the daily app limit must be 0 to 1000000 dollars', false);
+    numField('requestTimeoutMs', 5000, 900000, 'requestTimeoutMs must be 5000 to 900000');
     if ('prices' in body) {
       const pr = body.prices;
       if (pr == null || pr === '' || (pr.input === '' && pr.output === '') || (pr.input == null && pr.output == null)) out.prices = '';
       else { const i = Number(pr.input); const o = Number(pr.output); if (!(i >= 0 && i <= 1000 && o >= 0 && o <= 1000)) throw new HttpError(400, 'prices are dollars per million tokens, 0 to 1000'); out.prices = { input: i, output: o }; }
     }
-    if ('maxConcurrent' in body) { const n = body.maxConcurrent === '' || body.maxConcurrent == null ? '' : Math.round(Number(body.maxConcurrent)); if (n !== '' && !(n >= 1 && n <= 20)) throw new HttpError(400, 'maxConcurrent must be 1 to 20'); out.maxConcurrent = n; }
-    if ('budgetPerUserPerDayUsd' in body) { const n = body.budgetPerUserPerDayUsd === '' || body.budgetPerUserPerDayUsd == null ? '' : Number(body.budgetPerUserPerDayUsd); if (n !== '' && !(n >= 0 && n <= 10000)) throw new HttpError(400, 'the daily limit must be 0 to 10000 dollars'); out.budgetPerUserPerDayUsd = n; }
-    if ('apiKey' in body && body.apiKey !== undefined) { if (body.apiKey !== null && typeof body.apiKey !== 'string') throw new HttpError(400, 'apiKey must be a string'); out.apiKey = body.apiKey === null ? '' : body.apiKey.trim().slice(0, 1000); }
+    if ('apiKey' in body && body.apiKey !== undefined) { if (body.apiKey !== null && typeof body.apiKey !== 'string') throw new HttpError(400, 'apiKey must be a string'); out.apiKey = body.apiKey === null ? '' : body.apiKey.trim().slice(0, 4000); }
     return out;
   }
   function describeAiState(project) {
-    const pc = cfgFor(project); const base = baseCfgFor(project);
+    const pc = cfgFor(project); const pcBase = baseCfgFor(project);
     const ai = resolveAi(pc.ai);
     const preset = presetFor(ai.provider);
     const savedKey = !!(settings.ai(project) || {}).apiKey;
-    const keySource = savedKey ? 'dashboard' : (base.ai.apiKey ? 'config file' : (preset && preset.keyEnv && process.env[preset.keyEnv] ? `environment (${preset.keyEnv})` : null));
+    const keySource = savedKey ? 'dashboard' : (pcBase.ai.apiKey ? 'config file' : (preset && preset.keyEnv && process.env[preset.keyEnv] ? `environment (${preset.keyEnv})` : null));
     return {
       project,
       providers: PROVIDERS, claudePrices: CLAUDE_PRICES,
-      effective: { provider: ai.provider, label: preset ? preset.label : ai.provider, model: ai.model || '', effort: pc.ai.effort || null, baseUrl: ai.baseUrl || '', authHeader: pc.ai.authHeader || '', maxConcurrent: pc.ai.maxConcurrent, budgetPerUserPerDayUsd: pc.ai.budgetPerUserPerDayUsd, prices: pc.ai.prices || null, maxTokens: pc.ai.maxTokens || null, headers: pc.ai.headers ? Object.keys(pc.ai.headers) : [], keySet: !!ai.apiKey, keySource, source: pc.ai.aiSource === 'dashboard' ? 'dashboard' : 'config file', problem: providerOverride ? null : aiSetupProblem(pc.ai) },
+      effective: { provider: ai.provider, label: preset ? preset.label : ai.provider, model: ai.model || '', effort: pc.ai.effort || null, baseUrl: ai.baseUrl || '', authHeader: pc.ai.authHeader || '', maxConcurrent: pc.ai.maxConcurrent, budgetPerUserPerDayUsd: pc.ai.budgetPerUserPerDayUsd, budgetPerProjectPerDayUsd: pc.ai.budgetPerProjectPerDayUsd || null, requestTimeoutMs: pc.ai.requestTimeoutMs || null, prices: pc.ai.prices || null, maxTokens: pc.ai.maxTokens || null, headers: pc.ai.headers ? Object.keys(pc.ai.headers) : [], keySet: !!ai.apiKey, keySource, source: pc.ai.aiSource === 'dashboard' ? 'dashboard' : 'config file', problem: providerOverride ? null : aiSetupProblem(pc.ai) },
       saved: { project: settings.describeAi(project), server: settings.describeAi(SERVER_SCOPE) },
-      configFile: { provider: base.ai.provider || 'auto', model: base.ai.model || '', effort: base.ai.effort || null },
+      configFile: { provider: pcBase.ai.provider || 'auto', model: pcBase.ai.model || '', effort: pcBase.ai.effort || null },
       settingsKeyFromEnv: !!process.env.LIQUID_SETTINGS_KEY,
     };
   }
-  // A draft (unsaved form) on top of what is in effect; a key is only reused for the same provider.
+  // A draft (unsaved form) on top of what is in effect; a key is only reused for the same provider and endpoint.
   function draftAi(project, body) {
     const cur = cfgFor(project).ai;
-    const curProvider = resolveAi(cur).provider;
+    const curR = resolveAi(cur);
     const d = cleanAi(body);
     const ai = { ...cur };
     for (const [k, v] of Object.entries(d)) { if (k === 'apiKey') continue; if (v === '' || v == null) delete ai[k]; else ai[k] = v; }
+    const newProvider = d.provider && d.provider !== curR.provider;
+    const newEndpoint = 'baseUrl' in d && (d.baseUrl || '') !== (cur.baseUrl || '');
     if (d.apiKey) ai.apiKey = d.apiKey;
-    else if (d.provider && d.provider !== curProvider) delete ai.apiKey;
-    if (d.provider && d.provider !== curProvider && !('baseUrl' in d && d.baseUrl)) delete ai.baseUrl;
+    else if (newProvider || newEndpoint) delete ai.apiKey;
+    if (newProvider && !('baseUrl' in d && d.baseUrl)) delete ai.baseUrl;
     return ai;
   }
   r.get('/v1/admin/ai', (req, res, { url }) => { const a = authAdmin(req, url); return describeAiState(a.project); });
   r.put('/v1/admin/ai', async (req, res, { url }) => {
-    const a = authSettings(req, url); const body = await readJson(req, 64 * 1024);
+    const body = await readJson(req, 64 * 1024); const a = authSettings(req, url, body);
     const scope = body.scope === 'server' ? SERVER_SCOPE : a.project;
     const patch = cleanAi(body);
     if (patch.provider === 'custom' && !patch.baseUrl) throw new HttpError(400, 'A custom provider needs a base URL');
-    settings.setAi(scope, patch);
-    providers.clear();
+    await settings.setAi(scope, patch);
+    await audit(a, 'ai.update', scope, { ...patch, apiKey: patch.apiKey === undefined ? undefined : patch.apiKey ? 'set' : 'removed' });
     log.log(`[liquid] AI provider for ${scope === SERVER_SCOPE ? 'every project' : a.project} set to ${patch.provider || 'the config file default'} from the dashboard`);
     return describeAiState(a.project);
   });
-  r.delete('/v1/admin/ai', (req, res, { url }) => {
+  r.delete('/v1/admin/ai', async (req, res, { url }) => {
     const a = authSettings(req, url);
-    settings.clearAi(url.searchParams.get('scope') === 'server' ? SERVER_SCOPE : a.project);
-    providers.clear();
+    const scope = url.searchParams.get('scope') === 'server' ? SERVER_SCOPE : a.project;
+    await settings.clearAi(scope);
+    await audit(a, 'ai.clear', scope);
     return describeAiState(a.project);
   });
   r.post('/v1/admin/ai/test', async (req, res, { url }) => {
-    const a = authSettings(req, url); const body = await readJson(req, 64 * 1024);
+    const body = await readJson(req, 64 * 1024); const a = authSettings(req, url, body);
     if (providerOverride) return { ok: true, toolCalled: true, ms: 0, provider: providerOverride.name, model: '', error: null, reply: 'test provider' };
     return testProvider(draftAi(a.project, body));
   });
   r.post('/v1/admin/ai/models', async (req, res, { url }) => {
-    const a = authSettings(req, url); const body = await readJson(req, 64 * 1024);
+    const body = await readJson(req, 64 * 1024); const a = authSettings(req, url, body);
     try { return await listModels(draftAi(a.project, body)); } catch (e) { throw new HttpError(502, e.message); }
   });
 
   r.get('/v1/admin/config', (req, res, { url }) => {
     const a = authAdmin(req, url); const pc = cfgFor(a.project);
-    return { project: a.project, port: cfg.port, provider: providerFor(a.project).name, ai: { model: resolveAi(pc.ai).model, effort: pc.ai.effort, maxConcurrent: pc.ai.maxConcurrent, budgetPerUserPerDayUsd: pc.ai.budgetPerUserPerDayUsd }, identity: { mode: pc.identity.mode, signed: !!pc.identity.secret, owners: pc.identity.owners }, source: pc.source && pc.source.root ? { root: pc.source.root } : null, functions: { enabled: pc.functions.enabled !== false, allowHosts: pc.functions.allowHosts, secrets: Object.keys(pc.functions.secrets || {}), defaultTimezone: pc.functions.defaultTimezone }, capabilities: (pc.capabilities || []).map((c) => ({ name: c.name, method: c.method || 'GET', description: c.description })), email: { provider: pc.email.provider, from: pc.email.from }, repair: pc.repair, promote: { enabled: pc.promote.enabled !== false, branchPrefix: pc.promote.branchPrefix }, origins: cfg.origins, dataDir: cfg.dataDir, data: (() => { const d = data.configsFor(a.project); return { mode: d.mode, connectors: d.list.map((c) => ({ name: c.name, type: c.type, description: c.description, who: c.who, readOnly: c.readOnly, sql: c.sql, maxRows: c.maxRows })) }; })() };
+    const idc = pc.identity || {};
+    return { project: a.project, tenant: a.tenant, port: cfg.port, publicUrl: publicBase(req), basePath: base || null, storage: db.label, provider: providerFor(a.project).name, ai: { model: resolveAi(pc.ai).model, effort: pc.ai.effort, maxConcurrent: pc.ai.maxConcurrent, budgetPerUserPerDayUsd: pc.ai.budgetPerUserPerDayUsd, budgetPerProjectPerDayUsd: pc.ai.budgetPerProjectPerDayUsd || null }, identity: { mode: idc.mode, signed: !!(idc.secret || (idc.secrets || []).length || idc.publicKey || idc.jwksUrl), methods: [idc.secret || (idc.secrets || []).length ? 'shared secret' : null, idc.publicKey ? 'public key' : null, idc.jwksUrl ? 'JWKS' : null].filter(Boolean), owners: idc.owners, ownerRules: (idc.ownerRules || []).length, tenantClaim: (idc.claims || {}).tenant || idc.tenantClaim || null, anonymous: !!idc.anonymous }, source: pc.source && pc.source.root ? { root: pc.source.root } : null, functions: { enabled: pc.functions.enabled !== false, allowHosts: pc.functions.allowHosts, secrets: Object.keys(pc.functions.secrets || {}), defaultTimezone: pc.functions.defaultTimezone }, capabilities: (pc.capabilities || []).map((c) => ({ name: c.name, method: c.method || 'GET', description: c.description })), email: { provider: pc.email.provider, from: pc.email.from }, repair: pc.repair, promote: { enabled: pc.promote.enabled !== false, branchPrefix: pc.promote.branchPrefix }, origins: pc.origins || cfg.origins, retention: cfg.retention, dataDir: db.dialect === 'sqlite' ? cfg.dataDir : null, data: (() => { const d = data.configsFor(a.project); return { mode: d.mode, connectors: d.list.map((c) => ({ name: c.name, type: c.type, description: c.description, who: c.who, readOnly: c.readOnly, sql: c.sql, maxRows: c.maxRows })) }; })() };
   });
   r.get('/v1/admin/data', async (req, res, { url }) => { const a = authAdmin(req, url); return data.status(a.project); });
-  r.get('/v1/admin/data/log', (req, res, { url }) => {
-    const a = authAdmin(req, url);
-    const rows = db.all(`SELECT l.*, u.name AS user_name, c.title AS change_title FROM data_log l LEFT JOIN users u ON u.project = l.project AND u.id = l.user_id LEFT JOIN changes c ON c.id = l.change_id WHERE l.project = ? ORDER BY l.at DESC LIMIT 200`, a.project);
-    return { log: rows.map((r) => ({ id: r.id, connector: r.connector, op: r.op, tables: r.tables ? r.tables.split(',') : [], rows: r.rows, ms: r.ms, userId: r.user_id, userName: r.user_name, changeId: r.change_id, changeTitle: r.change_title, source: r.source, dryRun: !!r.dry_run, ok: !!r.ok, error: r.error, at: r.at })) };
+  r.get('/v1/admin/data/log', async (req, res, { url }) => {
+    const a = authAdmin(req, url); const [tu, args] = tq(a, 'u.tenant');
+    const rows = await db.all(`SELECT l.*, u.name AS user_name, c.title AS change_title FROM data_log l LEFT JOIN users u ON u.project = l.project AND u.id = l.user_id LEFT JOIN changes c ON c.id = l.change_id WHERE l.project = ?${tu} ORDER BY l.at DESC LIMIT 200`, a.project, ...args);
+    return { log: rows.map((x) => ({ id: x.id, connector: x.connector, op: x.op, tables: x.tables ? x.tables.split(',') : [], rows: x.rows, ms: x.ms, userId: x.user_id, userName: x.user_name, changeId: x.change_id, changeTitle: x.change_title, source: x.source, dryRun: !!x.dry_run, ok: !!x.ok, error: x.error, at: x.at })) };
   });
   r.post('/v1/admin/insights', async (req, res, { url }) => {
-    const a = authAdmin(req, url);
-    const kept = db.all("SELECT c.title, c.intent, c.summary, c.scope FROM changes c WHERE c.project = ? AND c.status != 'draft' ORDER BY c.created_at DESC LIMIT 150", a.project);
-    const reqs = db.all("SELECT text, status FROM requests WHERE project = ? ORDER BY created_at DESC LIMIT 150", a.project);
-    const asked = db.all("SELECT prompt, status FROM runs WHERE project = ? AND kind = 'generate' AND prompt != '' ORDER BY started_at DESC LIMIT 200", a.project);
+    const a = authAdmin(req, url); const [tc, tcArgs] = tq(a, 'c.tenant'); const [tu, tuArgs] = tq(a, 'u.tenant');
+    const kept = await db.all(`SELECT c.title, c.intent, c.summary, c.scope FROM changes c WHERE c.project = ? AND c.status != 'draft'${tc} ORDER BY c.created_at DESC LIMIT 150`, a.project, ...tcArgs);
+    const reqs = await db.all(`SELECT q.text, q.status FROM requests q LEFT JOIN users u ON u.project = q.project AND u.id = q.user_id WHERE q.project = ?${tu} ORDER BY q.created_at DESC LIMIT 150`, a.project, ...tuArgs);
+    const asked = await db.all(`SELECT r.prompt, r.status FROM runs r LEFT JOIN users u ON u.project = r.project AND u.id = r.user_id WHERE r.project = ? AND r.kind = 'generate' AND r.prompt != ''${tu} ORDER BY r.started_at DESC LIMIT 200`, a.project, ...tuArgs);
     if (!kept.length && !reqs.length && !asked.length) return { text: 'Nobody has asked for a change yet, so there is nothing to summarise.' };
+    const pc = cfgFor(a.project);
     const result = await providerFor(a.project).run({
       system: 'You help a software owner understand what their users change about their app with Liquid (a tool that lets each user reshape the app for themselves). Write a short, concrete brief in Markdown: 3-6 themes (each: what people want, how many, example requests), then "Build next": the 3 changes most worth building into the product for everyone, and "Fix": anything that suggests a bug or confusing UI. Count carefully, quote real requests, and do not invent numbers.',
       prompt: `Kept changes (title | request | summary | scope):\n${kept.map((k) => `- ${k.title} | ${k.intent || ''} | ${k.summary || ''} | ${k.scope}`).join('\n')}\n\nRequests sent to the developer:\n${reqs.map((q) => `- [${q.status}] ${q.text}`).join('\n')}\n\nEverything people asked for (with outcome):\n${asked.map((x) => `- [${x.status}] ${x.prompt}`).join('\n')}`,
-      tools: [], model: resolveAi(cfgFor(a.project).ai).model, effort: 'medium', maxTurns: 2,
+      tools: [], model: (pc.ai.models && pc.ai.models.insights) || resolveAi(pc.ai).model, effort: 'medium', maxTurns: 2,
     });
     if (result.error) throw new HttpError(502, result.error);
+    if (result.costUsd) await db.run('INSERT INTO runs (id, project, user_id, kind, prompt, status, events, cost_usd, turns, started_at, finished_at, model, instance_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', uid('run_'), a.project, a.userId || 'admin', 'insights', '', 'answered', '[]', result.costUsd, result.turns || 1, now(), now(), resolveAi(pc.ai).model, cluster.id).catch(() => {});
     return { text: result.finalText };
   });
   r.post('/v1/admin/check', async (req, res, { url }) => {
     const a = authAdmin(req, url); const body = await readJson(req);
     const { runCheck } = await import('./check.js');
-    const mintSession = (project, userId) => { const u = userRow(project, userId) || {}; return signJwt({ p: project, u: userId, o: u.owner ? 1 : 0 }, serverSecret, { expiresIn: 3600 }); };
-    const startRepair = (c, userId, context, reason, details) => runs.startRepair({ change: changes.get(c.id), reporter: userRow(c.project, userId) || { id: userId, name: userId }, context, reason, details });
-    return await runCheck({ server: `http://${req.headers.host}`, project: a.project, baseUrl: body.url, db, changes, mintSession, startRepair, users: body.users, repair: !!body.repair, headless: body.headless !== false });
+    const mintSession = async (project, userId) => { const u = (await userRow(project, userId)) || {}; return signJwt({ p: project, u: userId, o: u.owner ? 1 : 0, ...(u.tenant ? { t: u.tenant } : {}) }, sessionSecret, { expiresIn: 3600 }); };
+    const startRepair = async (c, userId, context, reason, details) => runs.startRepair({ change: await changes.get(c.id), reporter: (await userRow(c.project, userId)) || { id: userId, name: userId }, context, reason, details });
+    const server = `http://${req.socket.localAddress && req.socket.localAddress.includes(':') ? `[${req.socket.localAddress}]` : req.socket.localAddress || '127.0.0.1'}:${req.socket.localPort}${base}`;
+    return await runCheck({ server, project: a.project, baseUrl: body.url, db, changes, mintSession, startRepair, users: body.users, repair: !!body.repair, headless: body.headless !== false });
   });
 
   // ---------- static ----------
-  const serveFile = (res, file, extraHeaders = {}) => {
-    if (!fs.existsSync(file) || !fs.statSync(file).isFile()) return false;
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache', ...extraHeaders });
-    fs.createReadStream(file).pipe(res);
+  const serveAsset = (req, res, file, { headers = {}, immutable = false } = {}) => {
+    const a = asset(file);
+    if (!a) return false;
+    const h = { 'Content-Type': MIME[a.ext] || 'application/octet-stream', 'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache', ETag: a.etag, Vary: 'Accept-Encoding', ...headers };
+    if (String(req.headers['if-none-match'] || '').split(/\s*,\s*/).includes(a.etag)) { res.writeHead(304, h); res.end(); return true; }
+    const ae = String(req.headers['accept-encoding'] || '');
+    let body = a.body;
+    if (a.br && /\bbr\b/.test(ae)) { body = a.br; h['Content-Encoding'] = 'br'; } else if (a.gzip && /\bgzip\b/.test(ae)) { body = a.gzip; h['Content-Encoding'] = 'gzip'; }
+    h['Content-Length'] = body.length;
+    res.writeHead(200, h);
+    res.end(req.method === 'HEAD' ? undefined : body);
     return true;
+  };
+  // The dashboard page, with the base path filled in so it works under a prefix.
+  const dashboardHtml = () => {
+    const a = asset(path.join(ROOT, 'dashboard/index.html'));
+    if (!a) return null;
+    return a.body.toString('utf8').replace(/(href|src)="\/dashboard\//g, `$1="${base}/dashboard/`).replace('<head>', `<head>\n  <meta name="liquid-base" content="${base}">`);
   };
 
   // The dashboard is served by Liquid itself, and browsers send Origin on its module script and on its writes. Those
@@ -654,71 +918,95 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
     const o = req.headers.origin; if (!o || o === 'null') return false;
     let host; try { host = new URL(o).host; } catch (_) { return false; }
     const fwd = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
-    return host === req.headers.host || (!!fwd && host === fwd);
+    return host === req.headers.host || (!!fwd && host === fwd) || (!!cfg.publicUrl && host === new URL(cfg.publicUrl).host);
   };
+  // Every project's origins together: the browser asks before it says which project it belongs to.
+  const allOrigins = Array.from(new Set([...(cfg.origins || []), ...Object.values(cfg.projects || {}).flatMap((p) => (p && p.origins) || [])]));
+  const corsOpts = { credentials: !!(cfg.cors && cfg.cors.credentials) };
+
   const handler = async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    // Served under a prefix (/liquid…) by the app's own proxy, or at the root; both work.
+    let pathname = url.pathname;
+    if (base && (pathname === base || pathname.startsWith(`${base}/`))) pathname = pathname.slice(base.length) || '/';
     try {
-      const isPublicAsset = /^\/(liquid(\.min)?\.m?js(\.map)?)$/.test(url.pathname) || url.pathname.startsWith('/v1/code/') || url.pathname.startsWith('/fonts/');
+      const isPublicAsset = /^\/(liquid(\.min)?\.m?js(\.map)?)$/.test(pathname) || pathname.startsWith('/v1/code/') || pathname.startsWith('/fonts/') || pathname === '/health' || pathname === '/ready';
       if (isPublicAsset) res.setHeader('Access-Control-Allow-Origin', '*');
-      else if (!sameOrigin(req) && !cors(req, res, cfg.origins)) { send(res, 403, { error: `Origin ${req.headers.origin} is not allowed. Add it to "origins" in liquid.config.` }); return; }
+      else if (!sameOrigin(req) && !cors(req, res, allOrigins, corsOpts)) { send(res, 403, { error: `Origin ${req.headers.origin} is not allowed. Add it to "origins" in liquid.config (or LIQUID_ORIGINS).` }); return; }
       if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
-      if (req.method === 'GET' && /^\/liquid(\.min)?\.m?js(\.map)?$/.test(url.pathname)) {
-        const name = url.pathname.replace('.min', '').slice(1);
-        if (serveFile(res, path.join(ROOT, 'dist', name), { 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin' })) return;
+      if ((req.method === 'GET' || req.method === 'HEAD') && /^\/liquid(\.min)?\.m?js(\.map)?$/.test(pathname)) {
+        const name = pathname.replace('.min', '').slice(1);
+        // liquid.js?v=<version> may be cached forever; the bare URL revalidates (cheaply, with an ETag).
+        const immutable = !!url.searchParams.get('v') && url.searchParams.get('v') === VERSION;
+        if (serveAsset(req, res, path.join(ROOT, 'dist', name), { immutable, headers: { 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin' } })) return;
         send(res, 404, 'Browser bundle missing: run `npm run build` in the Liquid folder.'); return;
       }
-      if (req.method === 'GET' && url.pathname.startsWith('/fonts/')) {
+      if ((req.method === 'GET' || req.method === 'HEAD') && pathname.startsWith('/fonts/')) {
         const FONTS = { 'geist.woff2': 'dist/fonts/geist.woff2', 'geist-mono.woff2': 'dist/fonts/geist-mono.woff2' };
-        const rel = FONTS[url.pathname.slice('/fonts/'.length)];
-        if (rel && serveFile(res, path.join(ROOT, rel), { 'Content-Type': 'font/woff2', 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin', 'Cache-Control': 'public, max-age=31536000, immutable' })) return;
+        const rel = FONTS[pathname.slice('/fonts/'.length)];
+        if (rel && serveAsset(req, res, path.join(ROOT, rel), { immutable: true, headers: { 'Content-Type': 'font/woff2', 'Access-Control-Allow-Origin': '*', 'Cross-Origin-Resource-Policy': 'cross-origin' } })) return;
         send(res, 404, 'font not found'); return;
       }
-      if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/dashboard')) {
-        if (url.pathname === '/') { res.writeHead(302, { Location: '/dashboard' }); res.end(); return; }
-        if (serveFile(res, path.join(ROOT, 'dashboard/index.html'), { 'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; script-src 'self'", 'X-Frame-Options': 'DENY' })) return;
+      if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/' || pathname === '/dashboard' || pathname === '/dashboard/')) {
+        if (pathname === '/') { res.writeHead(302, { Location: `${base}/dashboard` }); res.end(); return; }
+        const html = dashboardHtml();
+        if (html) { send(res, 200, html, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache', 'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; script-src 'self'; frame-ancestors 'none'", 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' }); return; }
       }
-      if (req.method === 'GET' && (url.pathname === '/dashboard/bundle.js' || url.pathname === '/dashboard/bundle.js.map')) {
-        if (serveFile(res, path.join(ROOT, 'dist', url.pathname.endsWith('.map') ? 'dashboard.js.map' : 'dashboard.js'))) return;
+      if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/dashboard/bundle.js' || pathname === '/dashboard/bundle.js.map')) {
+        if (serveAsset(req, res, path.join(ROOT, 'dist', pathname.endsWith('.map') ? 'dashboard.js.map' : 'dashboard.js'))) return;
         send(res, 404, 'Dashboard bundle missing: run `npm run build` in the Liquid folder.'); return;
       }
-      if (req.method === 'GET' && url.pathname.startsWith('/dashboard/')) {
-        const rel = path.normalize(url.pathname.slice('/dashboard/'.length)).replace(/^(\.\.[/\\])+/, '');
+      if ((req.method === 'GET' || req.method === 'HEAD') && pathname.startsWith('/dashboard/')) {
+        const rel = path.normalize(pathname.slice('/dashboard/'.length)).replace(/^(\.\.[/\\])+/, '');
         const file = path.join(ROOT, 'dashboard', rel);
-        if (file.startsWith(path.join(ROOT, 'dashboard')) && serveFile(res, file)) return;
-        if (serveFile(res, path.join(ROOT, 'dashboard/index.html'))) return;
+        if (file.startsWith(path.join(ROOT, 'dashboard') + path.sep) && path.extname(file) && serveAsset(req, res, file)) return;
+        const html = dashboardHtml();
+        if (html) { send(res, 200, html, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache', 'X-Frame-Options': 'DENY' }); return; }
       }
-      const m = r.match(req.method, url.pathname);
+      const m = r.match(req.method, pathname);
       if (!m) { send(res, 404, { error: 'Not found' }); return; }
       if (m.methodNotAllowed) { send(res, 405, { error: 'Method not allowed' }); return; }
       const out = await m.handler(req, res, { params: m.params, url });
       if (out !== undefined && !res.headersSent) send(res, 200, out);
     } catch (e) {
       const status = e.status || 500;
-      if (status >= 500) log.error('[liquid]', req.method, url.pathname, e);
-      if (!res.headersSent) send(res, status, { error: e.message || 'Server error' });
+      if (status >= 500) log.error('[liquid]', req.method, pathname, e);
+      if (!res.headersSent) send(res, status, { error: status >= 500 && !(e instanceof HttpError) ? 'Server error' : e.message || 'Server error' });
       else try { res.end(); } catch (_) {}
     }
   };
 
   const server = http.createServer(handler);
-  server.keepAliveTimeout = 65000;
+  // Longer than the idle timeouts of common load balancers (AWS ALB 60 s), so they never reuse a connection Node closed.
+  server.keepAliveTimeout = Number(process.env.LIQUID_KEEPALIVE_MS) || 65000;
+  server.headersTimeout = server.keepAliveTimeout + 5000;
   server.requestTimeout = 0;
+  const sockets = new Set();
+  server.on('connection', (s) => { sockets.add(s); s.on('close', () => sockets.delete(s)); });
   return {
-    server, handler, db, runs, changes, functions, promoter, adminToken, cfgFor, pushUser, data, settings, providerFor,
+    server, handler, db, cluster, runs, changes, functions, promoter, adminToken, cfgFor, pushUser, data, settings, providerFor, retention,
     get provider() { return providerFor(cfg.project); },
+    get accepting() { return accepting; },
     listen(port = cfg.port, host = cfg.host) {
       boundHost = host;
-      return new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, () => { server.off('error', reject); resolve(`http://${host === '0.0.0.0' ? 'localhost' : host}:${server.address().port}`); }); });
+      return new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, () => { server.off('error', reject); const h = host === '0.0.0.0' || host === '::' ? 'localhost' : host.includes(':') ? `[${host}]` : host; resolve(`http://${h}:${server.address().port}${base}`); }); });
     },
-    async close() {
+    // Graceful: report not-ready, give the load balancer a moment to notice (LIQUID_SHUTDOWN_DELAY_MS), let requests
+    // in flight finish (up to LIQUID_SHUTDOWN_TIMEOUT_MS), stop runs and record why, then close everything.
+    async close({ delayMs = Number(process.env.LIQUID_SHUTDOWN_DELAY_MS) || 0, timeoutMs = Number(process.env.LIQUID_SHUTDOWN_TIMEOUT_MS) || 10000 } = {}) {
+      if (!accepting) return;
+      accepting = false;
+      if (delayMs) await new Promise((r2) => setTimeout(r2, delayMs));
       functions.stopAll();
-      for (const set of streams.values()) for (const s of set) s.close();
+      for (const users of streams.values()) for (const set of users.values()) for (const s of set) s.close();
       const closed = new Promise((r2) => server.close(() => r2()));
-      if (server.closeAllConnections) server.closeAllConnections();
-      await closed;
+      if (server.closeIdleConnections) server.closeIdleConnections();
+      await runs.stopAll();
+      let timer; await Promise.race([closed, new Promise((r2) => { timer = setTimeout(r2, timeoutMs); timer.unref(); })]); clearTimeout(timer);
+      for (const s of sockets) s.destroy();
+      await cluster.close();
       await data.closeAll();
-      db.close();
+      await db.close();
     },
   };
 }

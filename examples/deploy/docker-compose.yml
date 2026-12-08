@@ -1,0 +1,45 @@
+# Liquid with PostgreSQL, two servers behind a load balancer (nginx), served under /liquid on one address.
+#
+#   cp env.example .env    # then fill in the secrets
+#   docker compose up -d
+#   open http://localhost:8080/liquid/dashboard   (sign in with LIQUID_ADMIN_TOKEN)
+#
+# Point your app's script tag at http://localhost:8080/liquid/liquid.js (or put this nginx in front of your app).
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: liquid
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: liquid
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U liquid"]
+      interval: 5s
+      retries: 20
+
+  liquid:
+    image: ghcr.io/suhaanm/liquid:latest
+    deploy: { replicas: 2 }
+    depends_on: { postgres: { condition: service_healthy } }
+    environment:
+      LIQUID_DATABASE_URL: postgres://liquid:${POSTGRES_PASSWORD}@postgres:5432/liquid
+      LIQUID_PUBLIC_URL: ${LIQUID_PUBLIC_URL:-http://localhost:8080/liquid}
+      LIQUID_PROJECT: ${LIQUID_PROJECT:-my-app}
+      LIQUID_ORIGINS: ${LIQUID_ORIGINS:-http://localhost:*}
+      LIQUID_IDENTITY: ${LIQUID_IDENTITY:-signed}
+      LIQUID_SECRET: ${LIQUID_SECRET:?set LIQUID_SECRET in .env}
+      LIQUID_SETTINGS_KEY: ${LIQUID_SETTINGS_KEY:?set LIQUID_SETTINGS_KEY in .env}
+      LIQUID_ADMIN_TOKEN: ${LIQUID_ADMIN_TOKEN:?set LIQUID_ADMIN_TOKEN in .env}
+      LIQUID_SHUTDOWN_DELAY_MS: 3000
+      LIQUID_LOG_FORMAT: json
+    stop_grace_period: 20s
+
+  nginx:
+    image: nginx:1.27-alpine
+    depends_on: [liquid]
+    ports: ["8080:80"]
+    volumes: ["./nginx-base-path.conf:/etc/nginx/conf.d/default.conf:ro"]
+
+volumes:
+  pgdata:

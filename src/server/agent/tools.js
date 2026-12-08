@@ -170,9 +170,12 @@ const SKIP_DIR = /(^|\/)(node_modules|\.git|\.next|dist|build|\.venv|venv|__pyca
 
 export function isSecretPath(p) { return SECRET_FILE.test(p) || /(^|\/)\.liquid(\/|$)/.test(p); }
 
+// Paths with forward slashes on every platform, so the secret and folder rules hold on Windows too.
+const posix = (p) => p.split(path.sep).join('/');
+
 export function safeResolve(root, p) {
   const abs = path.resolve(root, String(p || '.'));
-  const rel = path.relative(root, abs);
+  const rel = posix(path.relative(root, abs));
   if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('path is outside the project');
   if (isSecretPath(rel)) throw new Error('that file may contain secrets and is not readable');
   return abs;
@@ -184,7 +187,7 @@ function walkFiles(root, dir = root, out = [], max = 4000) {
   for (const e of entries) {
     if (out.length >= max) break;
     const abs = path.join(dir, e.name);
-    const rel = path.relative(root, abs);
+    const rel = posix(path.relative(root, abs));
     if (SKIP_DIR.test(rel)) continue;
     if (e.isDirectory()) walkFiles(root, abs, out, max);
     else if (e.isFile() && !isSecretPath(rel)) out.push(rel);

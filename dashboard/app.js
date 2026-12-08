@@ -55,17 +55,28 @@ function markdown(text) {
 }
 
 // ---------- api ----------
-const state = { token: null, project: null, projects: [], route: 'overview', param: null, overview: null };
+const state = { token: null, project: null, projects: [], route: 'overview', param: null, overview: null, viaSession: false };
+// Served under a prefix (/liquid/dashboard) the server says so here; every API call goes under the same prefix.
+const BASE = (document.querySelector('meta[name="liquid-base"]') || {}).content || '';
+// #token=… is the admin token (kept in this browser). #session=… is an owner's own session, handed over by the
+// widget's "Owner dashboard" link: kept for this tab only, and it expires with the session.
 function readToken() {
-  const m = location.hash.match(/token=([^&]+)/);
-  if (m) { localStorage.setItem('liquid:admin', decodeURIComponent(m[1])); history.replaceState(null, '', `${location.pathname}#/overview`); }
-  return localStorage.getItem('liquid:admin');
+  const m = location.hash.match(/(token|session)=([^&]+)/);
+  if (m) {
+    const v = decodeURIComponent(m[2]);
+    if (m[1] === 'token') { localStorage.setItem('liquid:admin', v); sessionStorage.removeItem('liquid:session'); } else sessionStorage.setItem('liquid:session', v);
+    history.replaceState(null, '', `${location.pathname}#/overview`);
+  }
+  const session = sessionStorage.getItem('liquid:session');
+  state.viaSession = !!session;
+  return session || localStorage.getItem('liquid:admin');
 }
+function forget() { localStorage.removeItem('liquid:admin'); sessionStorage.removeItem('liquid:session'); }
 async function api(path, opts = {}) {
   const sep = path.includes('?') ? '&' : '?';
-  const res = await fetch(`${path}${state.project ? `${sep}project=${encodeURIComponent(state.project)}` : ''}`, { ...opts, headers: { Authorization: `Bearer ${state.token}`, 'Content-Type': 'application/json', ...(opts.headers || {}) } });
+  const res = await fetch(`${BASE}${path}${state.project && !state.viaSession ? `${sep}project=${encodeURIComponent(state.project)}` : ''}`, { ...opts, headers: { Authorization: `Bearer ${state.token}`, 'Content-Type': 'application/json', ...(opts.headers || {}) } });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 || res.status === 403) { localStorage.removeItem('liquid:admin'); renderLogin('That token was not accepted.'); throw new Error('unauthorised'); }
+  if (res.status === 401 || (res.status === 403 && /Owner access|token/i.test(data.error || ''))) { forget(); renderLogin(state.viaSession ? 'Your session ended. Open the dashboard again from the Liquid widget.' : 'That token was not accepted.'); throw new Error('unauthorised'); }
   if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
   return data;
 }
@@ -90,7 +101,7 @@ function renderRail() {
     h('div', { class: 'brand' }, h('span', { class: 'orb' }, icon('logo', 15)), 'Liquid'),
     h('div', { class: 'proj' }, sel, icon('chevron', 15)),
     h('nav', { class: 'menu', 'aria-label': 'Sections' }, NAV.map(([id, label]) => h('a', { href: `#/${id}`, 'aria-current': state.route === id ? 'page' : null }, icon(id), label, badges[id] ? h('span', { class: 'badge', text: String(badges[id]) }) : null))),
-    h('div', { class: 'rail-foot' }, h('span', { class: `live${ov.aiProblem ? ' off' : ''}` }), ov.aiProblem ? h('a', { class: 'grow', href: '#/settings', title: ov.aiProblem, text: 'AI not set up' }) : h('span', { class: 'grow', text: ov.model || '' }), h('button', { class: 'icon-btn', title: 'Sign out', 'aria-label': 'Sign out', onclick: () => { localStorage.removeItem('liquid:admin'); location.reload(); } }, icon('logout', 15))));
+    h('div', { class: 'rail-foot' }, h('span', { class: `live${ov.aiProblem ? ' off' : ''}` }), ov.aiProblem ? h('a', { class: 'grow', href: '#/settings', title: ov.aiProblem, text: 'AI not set up' }) : h('span', { class: 'grow', text: ov.model || '' }), h('button', { class: 'icon-btn', title: 'Sign out', 'aria-label': 'Sign out', onclick: () => { forget(); location.reload(); } }, icon('logout', 15))));
 }
 function page(title, actions = [], ...body) {
   fill(mainEl, h('div', { class: 'ph' }, h('h1', { text: title }), actions.length ? h('div', { class: 'actions' }, actions) : null), ...body);
@@ -249,6 +260,7 @@ async function followPromotion(pid, box) {
       p.status === 'running' ? h('ul', { class: 'timeline' }, (p.events || []).filter((e) => e.type === 'step').slice(-6).map((e) => h('li', null, h('span', { class: 'when', text: ago(e.at) }), h('span', { class: 'dot info' }), h('span', null, e.data.label, e.data.detail ? h('span', { class: 'faint mono', text: ` ${e.data.detail}` }) : null)))) : null,
       p.error ? h('p', { class: 'muted', style: 'margin:0', text: p.error }) : null,
       p.summary ? h('p', { class: 'muted', style: 'margin:0', text: p.summary }) : null,
+      p.pr_url ? h('a', { class: 'btn pri', href: p.pr_url, target: '_blank', rel: 'noopener', style: 'align-self:flex-start' }, icon('external', 15), h('span', { text: 'Open the pull request' })) : null,
       p.status === 'ready' ? h('div', { class: 'snip' }, code(`git switch ${p.branch}`, 'text'), h('button', { class: 'btn', onclick: () => { navigator.clipboard.writeText(`git switch ${p.branch}`); toast('Copied'); } }, icon('copy', 15))) : null,
       p.patch ? h('details', null, h('summary', { class: 'faint', style: 'cursor:pointer;font-size:13px', text: p.diffstat ? p.diffstat.split('\n').pop().trim() : 'Diff' }), h('div', { style: 'margin-top:10px' }, code(p.patch, 'diff'))) : null)));
   const poll = async () => { const p = await api(`/v1/admin/promotions/${pid}`); render(p); if (p.status === 'running' && box.isConnected) setTimeout(poll, 2000); };
@@ -349,7 +361,7 @@ async function viewPeople() {
 // ---------- settings ----------
 async function viewSettings() {
   const [cfg, ai] = await Promise.all([api('/v1/admin/config'), api('/v1/admin/ai')]);
-  const tag = `<script src="${location.origin}/liquid.js" data-project="${cfg.project}" async></script>`;
+  const tag = `<script src="${(cfg.publicUrl || location.origin + BASE).replace(/\/$/, '')}/liquid.js" data-project="${cfg.project}" async></script>`;
   const copyRow = (text) => h('div', { class: 'snip' }, code(text, 'text'), h('button', { class: 'btn', title: 'Copy', 'aria-label': 'Copy', onclick: () => { navigator.clipboard.writeText(text); toast('Copied'); } }, icon('copy', 15)));
   const row = (k, v) => [h('dt', { text: k }), h('dd', null, v)];
   page('Settings', [],
@@ -389,6 +401,9 @@ function aiCard(state) {
     pin: start && start.prices ? start.prices.input : '', pout: start && start.prices ? start.prices.output : '',
     budget: (start && start.budgetPerUserPerDayUsd != null ? start.budgetPerUserPerDayUsd : eff.budgetPerUserPerDayUsd) ?? '',
     conc: (start && start.maxConcurrent) || eff.maxConcurrent || '',
+    appBudget: (start && start.budgetPerProjectPerDayUsd != null ? start.budgetPerProjectPerDayUsd : eff.budgetPerProjectPerDayUsd) ?? '',
+    timeout: (start && start.requestTimeoutMs) || '',
+    region: (start && start.region) || '', projectId: (start && start.projectId) || '', resource: (start && start.resource) || '', apiVersion: (start && start.apiVersion) || '',
   };
   const saved = v.scope === 'server' ? savedServer : savedProject;
   const input = (props) => h('input', { class: 'in', ...props });
@@ -400,7 +415,13 @@ function aiCard(state) {
   const keyIn = input({ type: 'password', autocomplete: 'new-password', spellcheck: 'false' });
   const effortSel = h('select', { class: 'in' }, ['low', 'medium', 'high', 'xhigh', 'max'].map((e) => { const o = h('option', { value: e, text: e }); if (e === v.effort) o.selected = true; return o; }));
   const baseIn = input({ value: v.baseUrl, spellcheck: 'false' });
-  const authSel = h('select', { class: 'in' }, [['', 'Authorization: Bearer'], ['api-key', 'api-key header (Azure)']].map(([val, t]) => { const o = h('option', { value: val, text: t }); if (val === v.authHeader) o.selected = true; return o; }));
+  const authSel = h('select', { class: 'in' }, [['', 'The provider\'s usual header'], ['authorization', 'Authorization: Bearer'], ['api-key', 'api-key header (Azure)'], ['x-api-key', 'x-api-key header']].map(([val, t]) => { const o = h('option', { value: val, text: t }); if (val === v.authHeader) o.selected = true; return o; }));
+  const regionIn = input({ value: v.region, spellcheck: 'false', placeholder: 'us-east-1 · us-central1' });
+  const projectIn = input({ value: v.projectId, spellcheck: 'false', placeholder: 'my-gcp-project' });
+  const resourceIn = input({ value: v.resource, spellcheck: 'false', placeholder: 'my-resource.azure.anthropic.com' });
+  const apiVersionIn = input({ value: v.apiVersion, spellcheck: 'false', placeholder: 'Only for deployment URLs, e.g. 2024-10-21' });
+  const appBudgetIn = input({ value: v.appBudget, inputmode: 'decimal', placeholder: 'No limit' });
+  const timeoutIn = input({ value: v.timeout, inputmode: 'numeric', placeholder: '600000' });
   const headersIn = input({ value: v.headers, placeholder: '{"HTTP-Referer": "https://myapp.com"}', spellcheck: 'false' });
   const extraIn = input({ value: v.extraBody, placeholder: '{"reasoning_effort": "medium"}', spellcheck: 'false' });
   const maxTokIn = input({ value: v.maxTokens, inputmode: 'numeric', placeholder: 'Provider default' });
@@ -413,14 +434,16 @@ function aiCard(state) {
   const keyField = field('API key', keyIn);
   const baseField = field('Base URL', baseIn);
   const authField = field('Key header', authSel);
+  const cloudFields = { region: field('Region', regionIn), projectId: field('Google Cloud project', projectIn), resource: field('Azure resource', resourceIn), apiVersion: field('API version', apiVersionIn) };
 
   const isClaude = (id) => ['agent-sdk', 'anthropic'].includes(P(id).engine);
   function sync(changedProvider) {
     const p = P(provSel.value);
     const claude = isClaude(p.id);
     effortField.hidden = !claude;
-    baseField.hidden = claude; authField.hidden = !p.custom;
-    keyField.hidden = p.engine === 'agent-sdk';
+    baseField.hidden = claude && !p.custom; authField.hidden = !p.custom;
+    keyField.hidden = p.engine === 'agent-sdk' || (!!p.cloud && !p.needsKey);
+    for (const [k, f] of Object.entries(cloudFields)) f.hidden = !(p.fields || []).includes(k);
     baseIn.placeholder = p.baseUrl || 'https://my-gateway.example.com/v1';
     const savedSame = saved && saved.provider === p.id;
     keyIn.placeholder = savedSame && saved.keySet ? `Saved (${saved.keyHint}). Type to replace` : (eff.provider === p.id && eff.keySet ? `Using the key from the ${eff.keySource}` : p.needsKey ? `${p.keyHint || 'Paste the key'}` : 'Optional');
@@ -429,8 +452,10 @@ function aiCard(state) {
     fill(note, p.note || '', p.keyUrl ? h('a', { href: p.keyUrl, target: '_blank', rel: 'noopener', text: ` Get a ${p.label} key` }) : null);
     if (changedProvider) {
       keyIn.value = '';
-      if (claude && !/^claude-/.test(modelIn.value)) modelIn.value = 'claude-opus-5-5';
-      if (!claude && /^claude-/.test(modelIn.value) && !['openrouter', 'custom'].includes(p.id)) modelIn.value = '';
+      if (claude && !p.custom && !/claude/.test(modelIn.value)) modelIn.value = p.defaultModel || 'claude-opus-5-5';
+      if (claude && p.cloud === 'bedrock' && /^claude-/.test(modelIn.value)) modelIn.value = `global.anthropic.${modelIn.value}`;
+      if (claude && p.cloud !== 'bedrock' && /^global\.anthropic\./.test(modelIn.value)) modelIn.value = modelIn.value.replace(/^global\.anthropic\./, '');
+      if (!claude && /claude-/.test(modelIn.value) && !['openrouter', 'custom'].includes(p.id)) modelIn.value = '';
       fill(modelList); fill(status);
     }
   }
@@ -442,7 +467,9 @@ function aiCard(state) {
     const claude = isClaude(provSel.value);
     const body = {
       scope: v.scope, provider: provSel.value, model: modelIn.value.trim(), effort: claude ? effortSel.value : '',
-      baseUrl: claude ? '' : baseIn.value.trim(), authHeader: P(provSel.value).custom ? authSel.value : '',
+      baseUrl: claude && !P(provSel.value).custom ? '' : baseIn.value.trim(), authHeader: P(provSel.value).custom ? authSel.value : '',
+      region: regionIn.value.trim(), projectId: projectIn.value.trim(), resource: resourceIn.value.trim(), apiVersion: apiVersionIn.value.trim(),
+      budgetPerProjectPerDayUsd: appBudgetIn.value.trim(), requestTimeoutMs: timeoutIn.value.trim(),
       headers: parseJson(headersIn, 'Extra headers'), extraBody: parseJson(extraIn, 'Extra request fields'),
       maxTokens: maxTokIn.value.trim(), prices: pinIn.value.trim() || poutIn.value.trim() ? { input: pinIn.value.trim(), output: poutIn.value.trim() } : '',
       budgetPerUserPerDayUsd: budgetIn.value.trim(), maxConcurrent: concIn.value.trim(),
@@ -474,12 +501,13 @@ function aiCard(state) {
       eff.problem ? h('div', { class: 'ai-warn', role: 'status' }, icon('alert', 15), h('span', { text: eff.problem })) : null,
       h('div', { class: 'form' },
         field('Provider', provSel), field('Model', h('div', { class: 'inrow' }, modelIn, loadBtn, modelList)),
-        keyField, effortField, baseField, authField),
+        keyField, effortField, baseField, authField, cloudFields.region, cloudFields.projectId, cloudFields.resource, cloudFields.apiVersion),
       note,
       h('details', { class: 'adv' }, h('summary', { text: 'Advanced and limits' }),
         h('div', { class: 'form' },
           field('Price per 1M input tokens ($)', pinIn, 'Shows cost and enforces the daily limit'), field('Price per 1M output tokens ($)', poutIn),
-          field('Daily limit per person ($)', budgetIn, 'Owners are exempt; 0 turns it off'), field('Requests at once', concIn, 'Others wait in a queue'),
+          field('Daily limit per person ($)', budgetIn, 'Owners are exempt; 0 turns it off'), field('Daily limit for the whole app ($)', appBudgetIn, 'Everyone, owners and repairs included'),
+          field('Requests at once', concIn, 'Others wait in a queue (per Liquid server)'), field('Request timeout (ms)', timeoutIn, 'How long one call to the model may take'),
           field('Max output tokens per reply', maxTokIn), field('Extra headers (JSON)', headersIn),
           field('Extra request fields (JSON)', extraIn, 'Sent with every request, e.g. reasoning settings'))),
       h('div', { class: 'ai-foot' }, h('div', { class: 'scope' }, h('span', { class: 'lbl', text: 'Apply to' }), scopeSeg), h('span', { class: 'sp' }), status, resetBtn, testBtn, saveBtn),
@@ -513,8 +541,8 @@ async function boot() {
   state.token = readToken();
   if (!state.token) { renderLogin(); return; }
   try {
-    const res = await fetch('/v1/admin/projects', { headers: { Authorization: `Bearer ${state.token}` } });
-    if (!res.ok) { localStorage.removeItem('liquid:admin'); renderLogin(res.status === 401 || res.status === 403 ? 'That token was not accepted.' : `The server answered ${res.status}.`); return; }
+    const res = await fetch(`${BASE}/v1/admin/projects`, { headers: { Authorization: `Bearer ${state.token}` } });
+    if (!res.ok) { forget(); renderLogin(res.status === 401 || res.status === 403 ? 'That token was not accepted.' : `The server answered ${res.status}.`); return; }
     const data = await res.json();
     state.projects = data.projects;
     const saved = localStorage.getItem('liquid:project');

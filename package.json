@@ -1,6 +1,6 @@
 {
   "name": "useliquid",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Let each person reshape your web app by asking. A script tag adds an AI command bar; changes apply live, are tested in the browser, and stay personal until the owner ships them.",
   "keywords": [
     "ai",
@@ -74,8 +74,10 @@
     "linkedom": "^0.18.15",
     "mysql2": "^3.26.1",
     "node-sql-parser": "^5.4.0",
+    "nodemailer": "^10.6.5",
     "pg": "^8.23.1",
     "quickjs-emscripten": "^0.32.0",
+    "undici": "^7.30.5",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -87,9 +89,9 @@
   },
   "peerDependencies": {
     "next": ">=14",
+    "playwright": ">=1.40",
     "react": ">=18",
-    "vue": ">=3",
-    "playwright": ">=1.40"
+    "vue": ">=3"
   },
   "peerDependenciesMeta": {
     "next": {

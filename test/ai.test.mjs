@@ -151,7 +151,7 @@ await t('settings API: save a provider in the dashboard, used on the next reques
     assert.equal(saved.status, 200, JSON.stringify(saved.data));
     assert.equal(saved.data.effective.provider, 'custom'); assert.equal(saved.data.effective.source, 'dashboard');
     assert.equal(saved.data.saved.project.keyHint, '…aved'); assert.ok(!JSON.stringify(saved.data).includes('sk-saved'), 'the key never comes back');
-    const raw = app.db.all('SELECT value FROM settings').map((r) => r.value).join(' ');
+    const raw = (await app.db.all('SELECT value FROM settings')).map((r) => r.value).join(' ');
     assert.ok(!raw.includes('sk-saved') && raw.includes('enc:v1:'), 'stored encrypted');
     seen.length = 0;
     script = [{ calls: [{ name: 'inspect_page', args: '{"selector":"h1"}' }] }, { content: 'Here is what I found.' }];
@@ -200,7 +200,7 @@ await t('settings survive a restart and a changed LIQUID_SETTINGS_KEY fails safe
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'liquid-ai2-'));
   const mk = async () => createLiquidServer(resolveConfig({ project: 'app', ai: { provider: 'mock', mock: async () => 'm' } }, { cwd: dir, env: {} }), { log: { log() {}, warn() {}, error() {} } });
   let app = await mk();
-  app.settings.setAi('app', { provider: 'custom', baseUrl: FAKE, model: 'fake-large', apiKey: 'sk-saved' });
+  await app.settings.setAi('app', { provider: 'custom', baseUrl: FAKE, model: 'fake-large', apiKey: 'sk-saved' });
   await app.close();
   app = await mk();
   assert.equal(app.settings.ai('app').apiKey, 'sk-saved', 'decrypted after restart');

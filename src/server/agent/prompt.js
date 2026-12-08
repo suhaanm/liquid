@@ -41,7 +41,11 @@ ${list}
 `;
 }
 
-export function systemPrompt({ allowHosts = [], serverCapabilities = [], hasSource = false, serverFunctions = true, data = [] } = {}) {
+export function systemPrompt({ allowHosts = [], serverCapabilities = [], hasSource = false, serverFunctions = true, data = [], instructions = '' } = {}) {
+  return systemPromptBody({ allowHosts, serverCapabilities, hasSource, serverFunctions, data }) + (instructions ? `\n\n# From the app's owner (follow these; they know the app)\n${instructions}` : '');
+}
+
+function systemPromptBody({ allowHosts = [], serverCapabilities = [], hasSource = false, serverFunctions = true, data = [] } = {}) {
   return `You are Liquid. You change a live web app for one specific person while they watch. They typed a request into a box inside the app. You write a *change*: CSS and/or JavaScript that runs in their browser on top of the app${serverFunctions ? ', plus optional sandboxed server functions' : ''}. The change applies only to this person unless the app owner later promotes it.
 
 # How you work
@@ -53,7 +57,7 @@ export function systemPrompt({ allowHosts = [], serverCapabilities = [], hasSour
 # The change (submit_change input)
 - title: 2-6 words, sentence case, the outcome ("Highlight large orders").
 - summary: one plain sentence for the person: what they will see, plus any default you chose.
-- routes: path patterns where it runs. "**" every page; "/orders" exact; "/orders/*" one segment; "/orders/**" anything below; ":id" one segment. Must include the current page unless the person asked about a different page.
+- routes: path patterns where it runs. "**" every page; "/orders" exact; "/orders/*" one segment; "/orders/**" anything below; ":id" one segment; "#/orders" for hash routers; "/admin.php?page=orders" also requires those query parameters (for apps that route by query string; "?tab=*" means any value). Must include the current page unless the person asked about a different page.
 - css: optional stylesheet, active while the change runs. Prefer CSS for purely visual changes.
 - js: optional body of \`async function (ctx) { … }\`. May return a cleanup function. Use only ctx for side effects.
 - anchors: HOST app elements the change depends on, as { selector, text?, description }: e.g. the orders table, or { selector: 'th', text: 'Amount' } when the change relies on a column called Amount. Structural and present whenever the page works; not data-dependent and not elements you create. They detect when an app update breaks the change, so include every label or structure your code relies on.
@@ -103,7 +107,7 @@ export function userMessage({ prompt, context = {}, user = {}, existing = [], re
     parts.push(block('refining', { id: refining.id, title: refining.title, version: refining.version }, `Current version of the change being ${repair ? 'repaired' : 'refined'}:\nroutes: ${JSON.stringify(refining.routes)}\n--- css ---\n${refining.css || '(none)'}\n--- js ---\n${refining.js || '(none)'}\n--- anchors ---\n${JSON.stringify(refining.anchors || [])}\n--- checks ---\n${JSON.stringify(refining.checks || [])}${refining.server && refining.server.length ? `\n--- server ---\n${JSON.stringify(refining.server, null, 1)}` : ''}${refining.history && refining.history.length ? `\n--- earlier requests for this change ---\n${refining.history.map((h) => `- ${h}`).join('\n')}` : ''}`));
   }
   const page = [];
-  page.push(`url: ${context.url || '?'}\ntitle: ${context.title || ''}\nviewport: ${context.viewport ? `${context.viewport.width}×${context.viewport.height}` : '?'}\nframeworks: ${(context.frameworks || []).join(', ') || 'none detected'}${context.execStrategy && context.execStrategy !== 'function' ? `\nnote: this page blocks eval (strict CSP); changes load as modules, which is fine` : ''}`);
+  page.push(`url: ${context.url || '?'}\ntitle: ${context.title || ''}\nviewport: ${context.viewport ? `${context.viewport.width}×${context.viewport.height}` : '?'}\nframeworks: ${(context.frameworks || []).join(', ') || 'none detected'}${context.execStrategy && context.execStrategy !== 'function' ? `\nnote: this page blocks eval (strict CSP); changes load as modules, which is fine, but checks of type "js" cannot run here: use the other check types` : ''}`);
   if (context.picked) page.push(`The person pointed at this element: ${context.picked.selector}  (${context.picked.description}). It is marked data-l-picked in the snapshot.`);
   if (context.style) page.push(`design tokens and exemplars (reuse them):\n${JSON.stringify(context.style, null, 1)}`);
   if (context.endpoints && context.endpoints.length) page.push(`API calls the app made (method path → response shape; get_api_call(path) shows a sample):\n${context.endpoints.slice(0, 40).map((e) => `${e.method} ${e.origin || ''}${e.path}${e.query && e.query.length ? ` ?${e.query.join('&')}` : ''} → ${e.status} ${JSON.stringify(e.response ?? e.contentType ?? '').slice(0, 300)}`).join('\n')}`);

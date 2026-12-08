@@ -12,12 +12,12 @@ async function loadPlaywright() {
 export async function runCheck({ server, project, baseUrl, db, changes, mintSession, startRepair, users: onlyUsers = null, repair = false, timeoutMs = 20000, headless = true }) {
   if (!baseUrl) { const e = new Error('Pass the URL of the running app to check, e.g. --url http://localhost:3000'); e.status = 400; throw e; }
   const base = new URL(baseUrl);
-  const rows = db.all("SELECT * FROM changes WHERE project = ? AND status IN ('active','broken','needs-attention') AND enabled = 1 AND current_version IS NOT NULL", project);
+  const rows = await db.all("SELECT * FROM changes WHERE project = ? AND status IN ('active','broken','needs-attention') AND enabled = 1 AND current_version IS NOT NULL", project);
   const global = rows.filter((c) => c.scope === 'global');
   const byUser = new Map();
   for (const c of rows.filter((x) => x.scope === 'user')) { if (!byUser.has(c.user_id)) byUser.set(c.user_id, []); byUser.get(c.user_id).push(c); }
   if (!byUser.size && global.length) {
-    const any = db.get('SELECT id FROM users WHERE project = ? ORDER BY last_seen DESC LIMIT 1', project);
+    const any = await db.get('SELECT id FROM users WHERE project = ? ORDER BY last_seen DESC LIMIT 1', project);
     if (any) byUser.set(any.id, []);
   }
   const chromium = await loadPlaywright();
@@ -30,7 +30,7 @@ export async function runCheck({ server, project, baseUrl, db, changes, mintSess
       // One page load per distinct URL; changes without a known URL use their first concrete route.
       const urls = new Map();
       for (const c of list) {
-        const v = changes.versionOf(c.id, c.current_version);
+        const v = await changes.versionOf(c.id, c.current_version);
         let path = null;
         if (c.last_url) { try { const u = new URL(c.last_url); path = u.pathname + u.search; } catch (_) {} }
         if (!path) { const concrete = (v.routes || []).find((r) => r.startsWith('/') && !/[*:]/.test(r)); path = concrete || (v.routes || []).some((r) => r === '**' || r === '*') ? (concrete || '/') : null; }
@@ -39,7 +39,7 @@ export async function runCheck({ server, project, baseUrl, db, changes, mintSess
         if (!urls.has(url)) urls.set(url, []);
         urls.get(url).push(c);
       }
-      const session = mintSession(project, userId);
+      const session = await mintSession(project, userId);
       const ctx = await browser.newContext();
       await ctx.addInitScript(({ project: p, server: s, session: sess }) => { window.liquidSettings = { project: p, server: s, session: sess, check: true, widget: false }; }, { project, server, session });
       for (const [url, cs] of urls) {
@@ -59,10 +59,10 @@ export async function runCheck({ server, project, baseUrl, db, changes, mintSess
             const failed = r.checks.filter((k) => k.status === 'fail');
             const status = r.crashed || r.errors.length ? 'crashed' : missing.length ? 'broken' : failed.length ? 'warning' : 'ok';
             results.push({ changeId: c.id, title: c.title, userId, url, status, missing, failedChecks: failed, errors: r.errors });
-            db.run('INSERT INTO health (change_id, version, user_id, status, details, url, at) VALUES (?, ?, ?, ?, ?, ?, ?)', c.id, c.current_version, `check:${userId}`, status === 'warning' ? 'ok' : status, JSON.stringify({ missing, failed, errors: r.errors, source: 'liquid check' }), url, Date.now());
+            await db.run('INSERT INTO health (change_id, version, user_id, status, details, url, at) VALUES (?, ?, ?, ?, ?, ?, ?)', c.id, c.current_version, `check:${userId}`, status === 'warning' ? 'ok' : status, JSON.stringify({ missing, failed, errors: r.errors, source: 'liquid check' }), url, Date.now());
             if (repair && (status === 'broken' || status === 'crashed') && startRepair) {
               const context = await page.evaluate(() => window.Liquid.core.buildPageContext({ light: true }));
-              const run = startRepair(c, userId, context, status === 'crashed' ? 'it crashed with an error' : 'elements it relies on are missing from the page', status === 'crashed' ? r.errors.map((e) => e.message).join('\n') : `missing: ${missing.map((a) => a.selector).join(', ')}`);
+              const run = await startRepair(c, userId, context, status === 'crashed' ? 'it crashed with an error' : 'elements it relies on are missing from the page', status === 'crashed' ? r.errors.map((e) => e.message).join('\n') : `missing: ${missing.map((a) => a.selector).join(', ')}`);
               results[results.length - 1].repairRun = run && run.id;
             }
           }

@@ -80,9 +80,16 @@ SDK (a 190 MB download you don't need when Claude Code is installed or you use a
 ## Features
 
 - **Personal by default.** Each person's changes apply only for them. Owners can apply a change for everyone (people can still
-  hide it) or **Promote to code**: an agent implements it natively on a new git branch, never touching your working copy.
-- **Any model.** Claude, OpenAI, Gemini, OpenRouter, Mistral, Groq, DeepSeek, xAI, Together, Ollama, LM Studio, or any
-  OpenAI-style endpoint. Switch live from the dashboard; no restart, no redeploy. [More](docs/ai-providers.md)
+  hide it; in a multi-tenant app, everyone in their tenant) or **Promote to code**: an agent implements it natively on a new
+  branch and opens a pull request.
+- **Any model, any cloud.** Claude (Anthropic API, Amazon Bedrock, Google Vertex AI, Microsoft Foundry), OpenAI, Azure OpenAI,
+  Gemini, OpenRouter, Mistral, Groq, DeepSeek, xAI, Together, Ollama, LM Studio, or any OpenAI- or Anthropic-compatible
+  gateway, with a fallback provider and daily budgets. Switch live from the dashboard. [More](docs/ai-providers.md)
+- **Your sign-in.** Tokens straight from Auth0, Okta, Microsoft Entra ID, Cognito, Clerk, Firebase, Supabase or Keycloak
+  (JWKS), your own keys, owner rules from roles or email domains, tenants. [More](docs/identity.md)
+- **Built to deploy.** SQLite for one server, PostgreSQL for as many as you like behind any load balancer; Docker, Kubernetes
+  and every major cloud; under your app's own domain; graceful shutdown, readiness, JSON logs, retention, rate limits,
+  corporate proxies. [More](docs/deploying.md)
 - **Real data, safely.** Postgres, MySQL and SQLite connectors (or a small plugin for anything else): read-only, owners-only and
   secret columns hidden by default, rows scoped to each person, every query parsed, checked and logged. [More](docs/data-connectors.md)
 - **Server functions.** Per-person scheduled jobs, outside data, emails and calls to your backend, in a QuickJS WebAssembly
@@ -91,7 +98,8 @@ SDK (a 190 MB download you don't need when Claude Code is installed or you use a
   and an AI summary of what people want built next. [More](docs/owner-tools.md)
 - **CI.** `liquid check --url …` loads your new build as each person and fails if a change no longer fits.
 - **Works with anything on the web.** A script tag, adapters for React, Next.js, Vue and Svelte, or a zero-setup proxy in front
-  of any app (Rails, Django, Streamlit, Go, PHP…). Strict Content-Security-Policies work.
+  of any app (Rails, Django, Streamlit, Go, PHP…). Strict Content-Security-Policies and Trusted Types work, networks that
+  block live updates fall back to polling, and privacy markers you already use for session replay are respected.
 - **Safe failure.** Every change is validated and linted before it reaches a browser, errors are contained per change, and
   `?liquid=off` loads any page with no changes. [Safety model](docs/security.md)
 
@@ -118,8 +126,9 @@ in under 25 lines. See [Tests and demo apps](docs/testing.md).
 ## Deploying
 
 Changes live in Liquid's database and run in each person's browser, so making, keeping or undoing one never redeploys your app.
-Run Liquid once next to your app (Docker image or Node), point the script tag at it over HTTPS, and pick the AI model in
-**Settings → AI provider**. See [Deploying to a server](docs/deploying.md).
+Run Liquid once next to your app (Docker image or Node; one server with SQLite, or several sharing PostgreSQL), point the
+script tag at it over HTTPS (or serve it under your app's own domain), and pick the AI model in **Settings → AI provider**.
+Ready-made [Docker Compose and Kubernetes files](examples/deploy) are included. See [Deploying to a server](docs/deploying.md).
 
 ## Documentation
 
@@ -127,8 +136,8 @@ Run Liquid once next to your app (Docker image or Node), point the script tag at
 |---|---|
 | [Getting started](docs/getting-started.md) | install, `liquid init`, your first change, framework adapters |
 | [AI providers](docs/ai-providers.md) | every supported model, switching live, keys and limits |
-| [Deploying](docs/deploying.md) | Docker, environment variables, reverse proxies |
-| [Identity](docs/identity.md) | who each person is, signed tokens, owners |
+| [Deploying](docs/deploying.md) | SQLite or PostgreSQL, several servers, Docker, Kubernetes, clouds, reverse proxies |
+| [Identity](docs/identity.md) | sign-in providers (JWKS), signed tokens, owners, tenants |
 | [What the AI can see](docs/agent-context.md) | the page, your API, your source code, what you expose |
 | [Data connectors](docs/data-connectors.md) · [Server functions](docs/server-functions.md) | real data and per-person server code |
 | [Configuration](docs/configuration.md) · [CLI](docs/cli.md) · [Browser API](docs/browser-api.md) · [`ctx` runtime](docs/change-runtime.md) | reference |
@@ -143,7 +152,7 @@ Liquid is new (version 0.x): expect rough edges, and pin a version for productio
 - Changes run with the page's privileges in the person's own browser (that's why they're personal by default). Server code runs
   in a sandbox. Read the [safety model](docs/security.md) before opening Liquid to people you don't trust.
 - Canvas-rendered content (charts, Streamlit's data grid) can be restyled and annotated around, not inside. Web apps only.
-- Developed on macOS and tested on macOS and Linux; Windows is untested (WSL works).
+- Developed on macOS and tested on macOS and Linux (CI also runs Node 22 and 24); Windows is untested (WSL works).
 
 ## Contributing
 

@@ -1,0 +1,167 @@
+// Browser hardening, in real Chromium: a strict Content-Security-Policy with Trusted Types, Liquid under a path on
+// the app's own domain, a network that holds back event streams (polling takes over), session renewal, privacy
+// markers, edits that leave framework-owned DOM in place, and the owner's script-tag options.
+import { chromium } from 'playwright';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { createLiquidServer } from '../src/server/app.js';
+import { resolveConfig } from '../src/server/config.js';
+
+const quiet = { log() {}, warn() {}, error() {}, event() {} };
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'liquid-hard-'));
+const mock = async ({ call }) => {
+  const out = await call('submit_change', { title: 'Polled change', summary: 'Tints the heading.', routes: ['**'], css: 'h1 { color: rgb(9, 8, 7); }', js: '', anchors: [{ selector: 'h1' }], checks: [{ type: 'exists', selector: 'h1' }] });
+  return /PASSED/.test(out) ? 'ok' : `failed ${out}`;
+};
+const cfg = resolveConfig({ project: 'hard', basePath: '/liquid', origins: ['http://127.0.0.1:*', 'http://localhost:*'], ai: { provider: 'mock', mock } }, { cwd: dir, env: {} });
+const liquid = await createLiquidServer(cfg, { log: quiet });
+const LIQ = (await liquid.listen(0, '127.0.0.1')).replace(/\/liquid$/, '');
+const lu = new URL(LIQ);
+
+// The app: pages, an API, and its own reverse proxy in front of Liquid (/liquid kept, /blocked holds streams back).
+const page = (title, head, body = '') => `<!doctype html><html><head><title>${title}</title>${head}</head><body><h1>${title}</h1>${body}</body></html>`;
+const app = http.createServer((req, res) => {
+  const u = new URL(req.url, 'http://x');
+  const proxied = u.pathname.startsWith('/liquid/') ? u.pathname : u.pathname.startsWith('/blocked/') ? u.pathname.slice('/blocked'.length) : null;
+  if (proxied) {
+    const up = http.request({ host: lu.hostname, port: lu.port, method: req.method, path: proxied + u.search, headers: { ...req.headers, host: `${lu.host}` } }, (r) => {
+      // a corporate proxy that buffers event streams: nothing arrives until the stream ends (it never does)
+      if (u.pathname.startsWith('/blocked/') && String(r.headers['content-type'] || '').includes('event-stream')) { r.resume(); res.on('close', () => r.destroy()); return; }
+      res.writeHead(r.statusCode, r.headers); r.pipe(res);
+    });
+    req.pipe(up);
+    return;
+  }
+  if (u.pathname === '/api/orders') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify([{ id: 1, email: 'jane@example.test', total: 12 }])); return; }
+  const user = 'data-user-id="pat" data-user-name="Pat"';
+  if (u.pathname === '/strict') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': `default-src 'self'; script-src 'nonce-n0nce' ${LIQ}; style-src 'self'; connect-src 'self' ${LIQ}; require-trusted-types-for 'script'; trusted-types liquid` });
+    res.end(page('Strict', `<script nonce="n0nce" src="${LIQ}/liquid/liquid.js" data-project="hard" ${user} data-widget="false"></script>`));
+    return;
+  }
+  if (u.pathname === '/same-origin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(page('Same origin', `<script src="/liquid/liquid.js" data-project="hard" ${user}></script>`, '<div data-liquid-ignore>secret ignored text</div><div class="fs-mask">Jane Doe</div><p id="fw">old <b>bold</b></p>')); return; }
+  if (u.pathname === '/blocked-streams') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(page('Blocked', `<script src="/blocked/liquid.js" data-project="hard" ${user} data-widget="false"></script>`)); return; }
+  if (u.pathname.startsWith('/options')) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(page('Options', `<script src="/liquid/liquid.js" data-project="hard" ${user} data-exclude="/options/private/**" data-accent="#4f46e5" data-labels='{"Change this app":"Ändern"}'></script>`)); return; }
+  if (u.pathname === '/manual') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(page('Manual', `<script src="/liquid/liquid.js" data-auto="false"></script>`)); return; }
+  res.writeHead(404); res.end();
+});
+const APP = await new Promise((r) => app.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${app.address().port}`)));
+
+const browser = await chromium.launch();
+const ctx = await browser.newContext();
+const errors = [];
+let n = 0;
+const t = async (name, fn) => { process.stdout.write(`… ${name}\n`); try { await fn(); n++; } catch (e) { console.log('FAIL', name, '\n ', e.stack || e.message); process.exitCode = 1; } };
+const ready = (p) => p.waitForFunction(() => window.Liquid && window.Liquid.core && window.Liquid.core.state.session, null, { timeout: 20000 });
+// Run from a page task (setTimeout): code called synchronously from page.evaluate is exempt from the page's
+// eval rules, which would hide exactly what this suite checks.
+const preview = (p, id, js, checks = []) => p.evaluate(({ id, js, checks }) => new Promise((resolve, reject) => setTimeout(() => window.Liquid.core.runtime.preview({ id, title: id, version: { version: 1, routes: ['**'], js, css: '', anchors: [], checks } }).then(resolve, reject), 0)), { id, js, checks });
+
+await t('strict CSP with Trusted Types: code loads as a module, HTML goes through the "liquid" policy, js checks are skipped not failed', async () => {
+  const p = await ctx.newPage();
+  const violations = [];
+  p.on('console', (m) => { if (m.type() === 'error' && !/Refused to evaluate|unsafe-eval|blob:|EvalError/.test(m.text())) violations.push(m.text()); });
+  await p.goto(`${APP}/strict`); await ready(p);
+  const report = await preview(p, 'tt', "ctx.inject('h1', 'after', ctx.create('div', { class: 'tt-ok', html: '<b>safe</b>' }));", [{ type: 'exists', selector: '.tt-ok b' }, { type: 'js', code: '1 + 1 === 2' }]);
+  assert.equal(await p.locator('.tt-ok b').count(), 1, JSON.stringify(report));
+  assert.equal(report.checks.find((c) => c.type === 'js').status, 'skipped');
+  assert.equal(report.ok, true, JSON.stringify(report));
+  assert.ok(['blob', 'server'].includes(await p.evaluate(() => window.Liquid.core.execUsed.last)), 'eval is blocked, so the change loaded as a module');
+  // The first visit learns what the page allows (and may log that once); later visits stay quiet.
+  assert.deepEqual(violations.filter((v) => !/requires 'Trusted(Script|HTML)' assignment/.test(v)), []);
+  violations.length = 0;
+  await p.reload(); await ready(p);
+  await preview(p, 'tt2', "ctx.inject('h1', 'after', ctx.create('div', { class: 'tt-two', html: '<i>again</i>' }));", [{ type: 'js', code: 'true' }]);
+  assert.equal(await p.locator('.tt-two i').count(), 1);
+  assert.deepEqual(violations, [], 'no console messages once Liquid knows the page');
+  await p.close();
+});
+
+await t('Liquid under /liquid on the app\'s own domain: the server comes from the script\'s folder; the app\'s API is observed, Liquid\'s own calls are not', async () => {
+  const p = await ctx.newPage();
+  await p.goto(`${APP}/same-origin`); await ready(p);
+  assert.equal(await p.evaluate(() => window.Liquid.core.settings.server), `${APP}/liquid`);
+  await p.evaluate(() => fetch('/api/orders?email=jane@example.test').then((r) => r.json()));
+  await p.waitForFunction(() => window.Liquid.core.buildPageContext().endpoints.length > 0);
+  const eps = await p.evaluate(() => window.Liquid.core.buildPageContext().endpoints);
+  assert.ok(eps.every((e) => !e.path.includes('/v1/')), JSON.stringify(eps.map((e) => e.path)));
+  const orders = eps.find((e) => e.path === '/api/orders');
+  assert.ok(orders); assert.equal(orders.example, '/api/orders?email=…', 'query values are not kept');
+  assert.equal(JSON.stringify(orders.sample).includes('jane@example.test'), false, 'personal details are not sampled');
+  await p.close();
+});
+
+await t('privacy markers: ignored content is left out, masked text becomes dots (Liquid\'s own and session-replay classes)', async () => {
+  const p = await ctx.newPage();
+  await p.goto(`${APP}/same-origin`); await ready(p);
+  const snap = await p.evaluate(() => window.Liquid.core.buildPageContext().snapshot);
+  assert.ok(!snap.includes('secret ignored text')); assert.ok(snap.includes('private content left out'));
+  assert.ok(!snap.includes('Jane Doe')); assert.ok(snap.includes('••••'));
+  await p.close();
+});
+
+await t('editing an element a framework renders keeps its nodes (hidden), so the framework never loses them', async () => {
+  const p = await ctx.newPage();
+  await p.goto(`${APP}/same-origin`); await ready(p);
+  await p.evaluate(() => { const el = document.getElementById('fw'); el['__reactFiber$test'] = {}; window.__bold = el.querySelector('b'); });
+  await preview(p, 'fw', "ctx.patch(document.getElementById('fw'), { text: 'new text' });");
+  assert.equal(await p.evaluate(() => window.__bold.isConnected), true, 'the framework\'s node is still in the page');
+  assert.equal(await p.evaluate(() => document.getElementById('fw').innerText.trim()), 'new text');
+  await p.evaluate(() => window.Liquid.core.runtime.discard('fw'));
+  assert.equal(await p.evaluate(() => document.getElementById('fw').innerText.trim()), 'old bold');
+  await p.close();
+});
+
+await t('an expired or revoked session is renewed by itself; requests carry on', async () => {
+  const p = await ctx.newPage();
+  await p.goto(`${APP}/same-origin`); await ready(p);
+  const before = await p.evaluate(() => window.Liquid.core.api.token);
+  await p.waitForTimeout(1100); // a new session token differs from the old one only once a second has passed
+  const ok = await p.evaluate(async () => { window.Liquid.core.api.token = 'not-a-valid-session'; await window.Liquid.core.refresh(); return true; });
+  assert.ok(ok);
+  const after = await p.evaluate(() => window.Liquid.core.api.token);
+  assert.notEqual(after, 'not-a-valid-session'); assert.ok(after && after !== before);
+  await p.close();
+});
+
+await t('a network that holds back event streams: Liquid notices and polls; a request still completes', async () => {
+  const p = await ctx.newPage();
+  await p.goto(`${APP}/blocked-streams`); await ready(p);
+  const status = await p.evaluate(async () => {
+    const run = await window.Liquid.core.startRun({ prompt: 'tint the heading' });
+    return new Promise((resolve) => { const end = setTimeout(() => resolve(`timeout: ${run.status}`), 60000); run.on((type) => { if (type === 'done') { clearTimeout(end); resolve('done'); } }); });
+  });
+  assert.equal(status, 'done');
+  await p.close();
+});
+
+await t('owner options: excluded routes hide Liquid; labels and the accent colour apply', async () => {
+  const p = await ctx.newPage();
+  await p.goto(`${APP}/options/public`); await ready(p);
+  assert.equal(await p.evaluate(() => document.querySelector('liquid-widget').shadowRoot.querySelector('[data-el=launcher]').getAttribute('aria-label')), 'Ändern');
+  assert.equal(await p.evaluate(() => document.querySelector('liquid-widget').shadowRoot.querySelector('.lq').style.getPropertyValue('--accent')), '#4f46e5');
+  assert.equal(await p.evaluate(() => window.Liquid.core.excluded), false);
+  await p.goto(`${APP}/options/private/billing`); await ready(p);
+  await p.waitForFunction(() => window.Liquid.core.excluded === true);
+  assert.equal(await p.evaluate(() => document.querySelector('liquid-widget').style.display), 'none');
+  await p.close();
+});
+
+await t('an adapter that passes server: undefined keeps the script tag\'s server (the React <LiquidProvider> case)', async () => {
+  const p = await ctx.newPage();
+  await p.goto(`${APP}/manual`);
+  await p.evaluate(() => window.Liquid.init({ server: undefined, project: 'hard', user: { id: 'rex', name: 'Rex' } }));
+  await ready(p);
+  assert.equal(await p.evaluate(() => window.Liquid.core.settings.server), `${APP}/liquid`);
+  await p.evaluate(() => window.Liquid.destroy());
+  assert.equal(await p.evaluate(() => !!document.querySelector('liquid-widget')), false, 'destroy() removes everything');
+  await p.close();
+});
+
+await browser.close();
+await liquid.close();
+app.close();
+console.log(`hardening: ${n} groups passed${process.exitCode ? ' (with failures)' : ''}`);

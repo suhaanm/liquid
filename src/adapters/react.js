@@ -1,3 +1,4 @@
+'use client';
 // React adapter: <LiquidProvider> starts Liquid once and follows sign-in changes;
 // useLiquidExpose lets components hand live state and actions to changes (ctx.app).
 import { useEffect, useRef } from 'react';
@@ -8,6 +9,7 @@ export function LiquidProvider({ server, project, user = null, token = null, chi
   const identity = JSON.stringify([user && user.id, user && user.name, token]);
   const last = useRef(identity);
   useEffect(() => {
+    // Only what was given: an undefined server or project must not override the script tag's.
     if (!started.current) { started.current = true; Liquid.init({ server, project, user: user || undefined, token: token || undefined, ...options }); return; }
     if (last.current !== identity) { last.current = identity; Liquid.identify(user, token); }
   }, [identity]); // eslint-disable-line react-hooks/exhaustive-deps

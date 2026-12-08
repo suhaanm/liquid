@@ -2,42 +2,68 @@
 // waits for the browser's test results and the person's answers, and records cost.
 import { uid, now, j, pj } from './db.js';
 import { isTransient, resolveAi } from './agent/providers.js';
-import { makeTools, codeTools } from './agent/tools.js';
+import { makeTools, codeTools, safeResolve } from './agent/tools.js';
+import { resolveRef } from './identity.js';
+import fs from 'node:fs';
+import path from 'node:path';
 import { systemPrompt, userMessage, formatReport } from './agent/prompt.js';
 import { validateChange } from './validate.js';
 import { pageDom } from './agent/pagedom.js';
 import { matchRoute } from '../shared/routes.js';
 
+// What the owner wants the agent to know: context.instructions (text, or "file:docs/liquid.md"), and
+// context.files (paths under source.root to read in full, e.g. a design-system guide). Capped at 30 KB.
+const instructionCache = new Map();
+function ownerInstructions(cfg) {
+  const c = cfg.context || {};
+  const key = JSON.stringify([c, cfg.source && cfg.source.root]);
+  const hit = instructionCache.get(key);
+  if (hit && Date.now() - hit.at < 60000) return hit.text;
+  const parts = [];
+  try { const t = resolveRef(c.instructions); if (t) parts.push(String(t)); } catch (e) { parts.push(`(could not read the owner's instructions: ${e.message})`); }
+  for (const f of [].concat(c.files || [])) {
+    try { const abs = cfg.source && cfg.source.root ? safeResolve(cfg.source.root, f) : path.resolve(cfg.cwd || '.', f); parts.push(`--- ${f} ---\n${fs.readFileSync(abs, 'utf8')}`); } catch (_) {}
+  }
+  const text = parts.join('\n\n').slice(0, 30000);
+  instructionCache.set(key, { text, at: Date.now() });
+  return text;
+}
+
 const TERMINAL = new Set(['ready', 'kept', 'discarded', 'cannot', 'answered', 'error', 'cancelled', 'expired', 'repaired', 'failed']);
 
-export function createRuns({ db, changes, functions, provider = null, providerFor = null, cfgFor, pushUser, hasStream, data = null, personOf = null, log = console }) {
+export function createRuns({ db, changes, functions, provider = null, providerFor = null, cfgFor, pushUser, hasStream, data = null, personOf = null, cluster = null, alert = async () => {}, log = console }) {
   const providerOf = (project) => (providerFor ? providerFor(project) : provider);
-  const live = new Map();          // runId -> run
+  const live = new Map();          // runId -> run (runs this server is executing)
   const queue = [];                // runs waiting for a slot
+  const remote = new Map();        // runId -> { streams, lastId, buffering, buffer } for runs on another server
+  const shared = !!(cluster && cluster.shared);
   let active = 0;
 
+  // Writes for one run are chained so they land in order even on a connection pool.
   function persist(run) {
-    db.run('UPDATE runs SET status = ?, events = ?, error = ?, cost_usd = ?, turns = ?, input_tokens = ?, output_tokens = ?, change_id = ?, finished_at = ? WHERE id = ?',
-      run.status, j(run.events.slice(-200)), run.error || null, run.costUsd || 0, run.turns || 0, run.inputTokens || 0, run.outputTokens || 0, run.changeId || null, TERMINAL.has(run.status) ? now() : null, run.id);
+    run.saving = (run.saving || Promise.resolve()).then(() => db.run('UPDATE runs SET status = ?, events = ?, error = ?, cost_usd = ?, turns = ?, input_tokens = ?, output_tokens = ?, change_id = ?, finished_at = ? WHERE id = ?',
+      run.status, j(run.events.slice(-200)), run.error || null, run.costUsd || 0, run.turns || 0, run.inputTokens || 0, run.outputTokens || 0, run.changeId || null, TERMINAL.has(run.status) ? now() : null, run.id)).catch((e) => log.warn('[liquid] could not save a run:', e.message));
+    return run.saving;
   }
 
   function emit(run, type, data = {}) {
     const ev = { id: run.events.length + 1, type, data, at: now() };
     run.events.push(ev);
     for (const s of run.subscribers) s.send(type, data, ev.id);
+    if (shared) cluster.publish('run', { id: run.id, ev }).catch(() => {});
     if (['proposal', 'question', 'cannot', 'done', 'error', 'cancelled', 'status'].includes(type)) persist(run);
   }
 
   function setStatus(run, status, label) { run.status = status; emit(run, 'status', { status, label }); }
 
-  function create({ project, user, prompt, changeId = null, context = {}, kind = 'generate', repair = null }) {
+  async function create({ project, user, prompt, changeId = null, context = {}, kind = 'generate', repair = null }) {
     const id = uid('run_');
     const run = {
       id, project, userId: user.id, user, prompt, changeId, refineOf: changeId, context, kind, repair, status: 'queued', events: [], subscribers: new Set(),
       waiters: { verify: new Map(), reply: null }, attempts: 0, proposal: null, outcome: null, abort: new AbortController(), startedAt: now(), costUsd: 0, turns: 0, lastReport: null,
     };
     const ai = resolveAi(cfgFor(project).ai);
-    db.run('INSERT INTO runs (id, project, user_id, kind, change_id, prompt, status, events, started_at, model, provider) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', id, project, user.id, kind, changeId, prompt || '', 'queued', '[]', run.startedAt, ai.model || null, ai.provider);
+    await db.run('INSERT INTO runs (id, project, user_id, kind, change_id, prompt, status, events, started_at, model, provider, instance_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', id, project, user.id, kind, changeId, prompt || '', 'queued', '[]', run.startedAt, ai.model || null, ai.provider, cluster ? cluster.id : null);
     live.set(id, run);
     queue.push(run);
     pump();
@@ -71,11 +97,12 @@ export function createRuns({ db, changes, functions, provider = null, providerFo
     if (['error', 'cancelled', 'cannot', 'answered', 'expired', 'failed', 'repaired', 'kept', 'discarded'].includes(status)) {
       for (const s of run.subscribers) { s.send('end', {}); s.close(); }
       run.subscribers.clear();
+      if (shared) cluster.publish('run', { id: run.id, end: true }).catch(() => {});
     }
   }
 
-  function changeForClient(run, id, version, change) {
-    const c = changes.get(id);
+  async function changeForClient(run, id, version, change) {
+    const c = await changes.get(id);
     return { id, title: change.title, summary: change.summary, scope: c ? c.scope : 'user', version: { version, css: change.css, js: change.js, routes: change.routes, anchors: change.anchors, checks: change.checks, server: change.server } };
   }
 
@@ -85,13 +112,13 @@ export function createRuns({ db, changes, functions, provider = null, providerFo
     emit(run, 'step', { key: 'ctx', label: run.kind === 'repair' ? 'Looking at what changed in the app' : 'Reading this page', state: 'done' });
     emit(run, 'step', { key: 'think', label: 'Working out the change', state: 'now' });
 
-    const existing = changes.listForUserSummary(run.project, run.userId).filter((c) => c.id !== run.refineOf);
+    const existing = (await changes.listForUserSummary(run.project, run.userId)).filter((c) => c.id !== run.refineOf);
     let refining = null;
     if (run.refineOf) {
-      const c = changes.get(run.refineOf);
+      const c = await changes.get(run.refineOf);
       if (c && (c.user_id === run.userId || run.user.owner)) {
-        const v = changes.versionOf(c.id, c.current_version || changes.latestVersionNumber(c.id));
-        const history = db.all("SELECT prompt FROM runs WHERE change_id = ? AND kind = 'generate' AND prompt != '' ORDER BY started_at", c.id).map((r) => r.prompt).filter((p) => p !== run.prompt);
+        const v = await changes.versionOf(c.id, c.current_version || (await changes.latestVersionNumber(c.id)));
+        const history = (await db.all("SELECT prompt FROM runs WHERE change_id = ? AND kind = 'generate' AND prompt != '' ORDER BY started_at", c.id)).map((r) => r.prompt).filter((p) => p !== run.prompt);
         if (v) refining = { id: c.id, title: c.title, version: v.version, routes: v.routes, css: v.css, js: v.js, anchors: v.anchors, checks: v.checks, server: v.server, history: [c.intent, ...history].filter(Boolean).slice(-6) };
       } else run.refineOf = null;
     }
@@ -100,10 +127,10 @@ export function createRuns({ db, changes, functions, provider = null, providerFo
     const deps = {
       existing,
       serverFunctions,
-      getChangeCode: (idOrTitle) => {
-        const row = db.get("SELECT * FROM changes WHERE project = ? AND user_id = ? AND (id = ? OR title = ?) AND status != 'draft'", run.project, run.userId, idOrTitle, idOrTitle);
+      getChangeCode: async (idOrTitle) => {
+        const row = await db.get("SELECT * FROM changes WHERE project = ? AND user_id = ? AND (id = ? OR title = ?) AND status != 'draft'", run.project, run.userId, idOrTitle, idOrTitle);
         if (!row) return null;
-        const v = changes.versionOf(row.id, row.current_version);
+        const v = await changes.versionOf(row.id, row.current_version);
         return { id: row.id, title: row.title, summary: row.summary, ...(v || {}) };
       },
       testFn: async ({ name, code, input }) => {
@@ -116,8 +143,8 @@ export function createRuns({ db, changes, functions, provider = null, providerFo
     };
     // Data connectors this person may use (owners see more); the agent explores them as this person.
     if (data) {
-      const ownerRow = db.get('SELECT owner FROM users WHERE project = ? AND id = ?', run.project, run.userId);
-      const req = { user: personOf(run.project, run.userId), owner: !!(ownerRow && ownerRow.owner), changeId: run.changeId || null, dryRun: true, source: 'agent' };
+      const ownerRow = await db.get('SELECT owner FROM users WHERE project = ? AND id = ?', run.project, run.userId);
+      const req = { user: await personOf(run.project, run.userId), owner: !!(ownerRow && ownerRow.owner), changeId: run.changeId || null, dryRun: true, source: 'agent' };
       try {
         const avail = await data.available(run.project, req);
         deps.data = { connectors: avail.connectors.filter((c) => !c.error), all: avail.connectors, run: (name, op) => data.run(run.project, req, name, op) };
@@ -127,7 +154,7 @@ export function createRuns({ db, changes, functions, provider = null, providerFo
     const root = cfg.source && cfg.source.root;
     if (root) tools.splice(tools.length - 3, 0, ...codeTools(root));
 
-    const system = systemPrompt({ allowHosts: (cfg.functions && cfg.functions.allowHosts) || [], serverCapabilities: cfg.capabilities || [], hasSource: !!root, serverFunctions, data: deps.data ? deps.data.all : [] });
+    const system = systemPrompt({ allowHosts: (cfg.functions && cfg.functions.allowHosts) || [], serverCapabilities: cfg.capabilities || [], hasSource: !!root, serverFunctions, data: deps.data ? deps.data.all : [], instructions: ownerInstructions(cfg) });
     const prompt = userMessage({ prompt: run.prompt, context: run.context, user: { name: run.user.name, timezone: run.user.timezone }, existing, refining, repair: run.repair });
 
     let result; let steps = 0;
@@ -159,7 +186,7 @@ export function createRuns({ db, changes, functions, provider = null, providerFo
     if (run.proposal) {
       const { id, version, change } = run.proposal;
       run.status = 'ready';
-      emit(run, 'done', { status: 'ready', change: changeForClient(run, id, version, change), summary: change.summary || cleanSummary(result.finalText), report: run.lastReport, verified: run.lastReport ? run.lastReport.ok : false, note: result.error ? `The agent stopped early (${result.error}); this is its last attempt.` : (run.lastReport && !run.lastReport.ok ? 'It did not pass every check. Look at the page before keeping it.' : undefined) });
+      emit(run, 'done', { status: 'ready', change: await changeForClient(run, id, version, change), summary: change.summary || cleanSummary(result.finalText), report: run.lastReport, verified: run.lastReport ? run.lastReport.ok : false, note: result.error ? `The agent stopped early (${result.error}); this is its last attempt.` : (run.lastReport && !run.lastReport.ok ? 'It did not pass every check. Look at the page before keeping it.' : undefined) });
       return;
     }
     // A plain reply (e.g. "you already have this", or an explanation) is an answer, not a failure.
@@ -189,16 +216,16 @@ export function createRuns({ db, changes, functions, provider = null, providerFo
     if (run.attempts >= 5) return 'You have used all 5 attempts. Stop now and summarise what still fails in one sentence.';
     const { change, errors, warnings } = validateChange(input, { allowServer: !!(cfg.functions && cfg.functions.enabled !== false) });
     if (errors.length) return `Rejected before testing (nothing was shown to the person):\n- ${errors.join('\n- ')}\nFix these and submit again.`;
-    if (!matchRoute(change.routes, { pathname: new URL(run.context.url || 'http://x/').pathname, hash: new URL(run.context.url || 'http://x/').hash }) && run.kind !== 'repair') {
+    if (!matchRoute(change.routes, new URL(run.context.url || 'http://x/')) && run.kind !== 'repair') {
       return `Rejected: routes ${JSON.stringify(change.routes)} do not include the current page (${new URL(run.context.url || 'http://x/').pathname}), so it cannot be previewed or tested. Include the current page.`;
     }
     run.attempts++;
     const reason = run.kind === 'repair' ? 'repaired after an app update' : run.refineOf ? 'refined' : 'created';
-    const saved = changes.saveProposal({ project: run.project, userId: run.repair ? run.repair.ownerId : run.userId, changeId: run.changeId || run.refineOf, change, reason, runId: run.id, intent: run.prompt });
+    const saved = await changes.saveProposal({ project: run.project, userId: run.repair ? run.repair.ownerId : run.userId, changeId: run.changeId || run.refineOf, change, reason, runId: run.id, intent: run.prompt, tenant: run.user.tenant || null });
     run.changeId = saved.id;
     run.proposal = { id: saved.id, version: saved.version, change };
     const proposalId = uid('prp_');
-    const client = changeForClient(run, saved.id, saved.version, change);
+    const client = await changeForClient(run, saved.id, saved.version, change);
 
     let report;
     if (run.kind === 'repair') report = await verifyRepair(run, client, proposalId, cfg);
@@ -212,12 +239,12 @@ export function createRuns({ db, changes, functions, provider = null, providerFo
       return 'The person\'s browser did not report a test result in time (they may have closed or navigated away). The change is saved as a preview they can keep or undo. Finish now with one short sentence.';
     }
     run.lastReport = report;
-    changes.setReport(saved.id, saved.version, report);
+    await changes.setReport(saved.id, saved.version, report);
     if (report.offPage && run.kind !== 'repair') {
       return `The person navigated to ${report.route} before the preview, and this change does not run there, so it could not be tested. Do NOT widen the routes because of this. The change is saved as a preview they can keep or undo. Finish now with one short sentence.`;
     }
     const warn = warnings.length ? `\nLint warnings (fix if cheap): ${warnings.join('; ')}` : '';
-    if (report.ok && run.kind === 'repair') activateRepair(run);
+    if (report.ok && run.kind === 'repair') await activateRepair(run);
     if (report.ok) return `PASSED in the person's browser:\n${formatReport(report)}${warn}\nDone: finish now with one short sentence for the person, and no more tool calls.`;
     return `FAILED in the person's browser (attempt ${run.attempts} of 5):\n${formatReport(report)}\nThe preview has been rolled back to your next submission. Investigate (inspect_page / find_elements) and submit a fixed version.`;
   }
@@ -248,14 +275,14 @@ export function createRuns({ db, changes, functions, provider = null, providerFo
   async function verifyRepair(run, client, proposalId, cfg) {
     const ownerId = run.repair.ownerId;
     // Prefer a live test in the person's browser when they are online on a page the change applies to.
-    if (hasStream(run.project, run.repair.reporterId)) {
+    if (await hasStream(run.project, run.repair.reporterId)) {
       pushUser(run.project, run.repair.reporterId, 'verify', { runId: run.id, change: { ...client, proposalId } });
       const r = await waitVerify(run, proposalId, 45000);
       if (r) return r;
     }
     // Otherwise check the anchors and selectors against the latest snapshot of the page.
     const dom = pageDom(run.context.snapshot);
-    const anchors = (client.version.anchors || []).filter((a) => !a.route || matchRoute([a.route], { pathname: new URL(run.context.url).pathname })).map((a) => ({ selector: a.selector, text: a.text, description: a.description, found: dom.count(a.selector, a.text) > 0 }));
+    const anchors = (client.version.anchors || []).filter((a) => !a.route || matchRoute([a.route], new URL(run.context.url))).map((a) => ({ selector: a.selector, text: a.text, description: a.description, found: dom.count(a.selector, a.text) > 0 }));
     const selectors = Array.from(String(client.version.js || '').matchAll(/ctx\.(?:watch|\$\$?|ready|hide|table)\(\s*(['"`])([^'"`]+)\1/g)).map((m) => m[2]).filter((s) => !s.includes('${'));
     const missing = selectors.filter((s) => dom.count(s) === 0);
     const checks = missing.map((s) => ({ type: 'exists', selector: s, status: 'fail', detail: 'not in the latest snapshot of the page', description: 'selector used by the js' }));
@@ -263,58 +290,109 @@ export function createRuns({ db, changes, functions, provider = null, providerFo
   }
 
   // Swap the repaired version in as soon as it passes, so no browser ever re-applies the broken one.
-  function activateRepair(run) {
+  async function activateRepair(run) {
     if (run.repairActivated) return;
-    const c = changes.get(run.repair.changeId);
+    const c = await changes.get(run.repair.changeId);
     if (!c || !run.proposal) return;
     run.repairActivated = true;
-    changes.activate(c.id, run.proposal.version, { status: 'active' });
-    functions.schedule(c.id);
-    if (c.scope !== 'global') functions.notify(run.project, c.user_id, { title: `Repaired “${c.title}”`, body: 'The app changed and your change stopped fitting. Liquid rewrote it to work with the new version.', source: 'Liquid', changeId: c.id });
+    await changes.activate(c.id, run.proposal.version, { status: 'active' });
+    await functions.schedule(c.id);
+    if (c.scope !== 'global') await functions.notify(run.project, c.user_id, { title: `Repaired “${c.title}”`, body: 'The app changed and your change stopped fitting. Liquid rewrote it to work with the new version.', source: 'Liquid', changeId: c.id });
     pushUser(run.project, c.scope === 'global' ? null : c.user_id, 'changes', { id: c.id });
   }
 
-  function finishRepair(run, result) {
-    const c = changes.get(run.repair.changeId);
+  async function finishRepair(run, result) {
+    const c = await changes.get(run.repair.changeId);
     if (run.proposal && run.lastReport && run.lastReport.ok && c) {
-      activateRepair(run);
+      await activateRepair(run);
       finish(run, 'repaired');
       return;
     }
     if (c) {
-      if (run.proposal && run.proposal.version > (c.current_version || 0)) changes.discard(c.id, run.proposal.version);
+      if (run.proposal && run.proposal.version > (c.current_version || 0)) await changes.discard(c.id, run.proposal.version);
       const attempts = (c.repair_attempts || 0) + 1;
       const maxAttempts = cfgFor(run.project).repair.maxAttempts || 2;
-      changes.update(c.id, { repair_attempts: attempts, status: attempts >= maxAttempts ? 'needs-attention' : 'broken' });
-      if (attempts >= maxAttempts && c.scope === 'user') functions.notify(run.project, c.user_id, { title: `“${c.title}” needs your attention`, body: 'The app changed and Liquid could not repair this change automatically. Open Changes and refine it, or turn it off.', source: 'Liquid', changeId: c.id });
+      await changes.update(c.id, { repair_attempts: attempts, status: attempts >= maxAttempts ? 'needs-attention' : 'broken' });
+      if (attempts >= maxAttempts) alert(run.project, 'repair-failed', { text: `Liquid could not repair “${c.title}” after the app changed (${attempts} attempts)`, changeId: c.id }).catch(() => {});
+      if (attempts >= maxAttempts && c.scope === 'user') await functions.notify(run.project, c.user_id, { title: `“${c.title}” needs your attention`, body: 'The app changed and Liquid could not repair this change automatically. Open Changes and refine it, or turn it off.', source: 'Liquid', changeId: c.id });
       pushUser(run.project, c.scope === 'global' ? null : c.user_id, 'changes', { id: c.id });
     }
     run.error = result.error || 'repair did not pass';
     finish(run, 'failed');
   }
 
-  function startRepair({ change, reporter, context, reason, details }) {
-    const v = changes.versionOf(change.id, change.current_version);
+  async function startRepair({ change, reporter, context, reason, details }) {
+    const v = await changes.versionOf(change.id, change.current_version);
     const cfg = cfgFor(change.project);
     const user = { id: reporter.id, name: reporter.name, owner: true, timezone: reporter.timezone };
-    changes.update(change.id, { status: 'repairing' });
-    return create({
+    // the run row exists before the change says "repairing", so cleanup never sees a repair without a run
+    const run = await create({
       project: change.project, user, prompt: '', changeId: change.id, context, kind: 'repair',
       repair: { changeId: change.id, ownerId: change.user_id, reporterId: reporter.id, title: change.title, intent: change.intent || change.summary, reason, details, version: v && v.version, model: cfg.ai.model },
     });
+    await changes.update(change.id, { status: 'repairing' });
+    return run;
   }
 
-  return {
+  // ---------- runs on other servers ----------
+  // A browser's event stream may reach a different server than the one running its request. Events travel over the
+  // cluster bus; a joining server first asks the owner to replay what it missed, so nothing is lost or duplicated.
+  const sendTo = (r, ev) => { if (ev.id <= r.lastId) return; r.lastId = ev.id; for (const s of r.streams) s.send(ev.type, ev.data, ev.id); };
+  const endRemote = (id) => { const r = remote.get(id); if (!r) return; for (const s of r.streams) { s.send('end', {}); s.close(); } remote.delete(id); };
+  function flush(id, events = []) {
+    const r = remote.get(id); if (!r || !r.buffering) return;
+    r.buffering = false; clearTimeout(r.timer);
+    for (const ev of [...events, ...r.buffer].sort((a, b) => a.id - b.id)) sendTo(r, ev);
+    r.buffer = [];
+    if (r.ended) endRemote(id);
+  }
+  if (cluster) {
+    cluster.on('run', (m, meta) => {
+      if (meta.local) return;
+      const r = remote.get(m.id); if (!r) return;
+      if (m.end) { if (r.buffering) r.ended = true; else endRemote(m.id); return; }
+      if (r.buffering) r.buffer.push(m.ev); else sendTo(r, m.ev);
+    });
+    cluster.on('run-replay', (m, meta) => { if (!meta.local && m.to === cluster.id) { flush(m.id, m.events || []); if (m.ended) endRemote(m.id); } });
+    cluster.on('run-ctl', async (m, meta) => {
+      if (meta.local) return;
+      const run = live.get(m.id); if (!run) return;
+      if (m.op === 'replay') { await cluster.publish('run-replay', { id: run.id, to: m.from, events: run.events.filter((e) => e.id > (m.after || 0)), ended: TERMINAL.has(run.status) && run.status !== 'ready' }); return; }
+      if (m.op === 'verify') api.verify(m.id, m.proposalId, m.report);
+      else if (m.op === 'reply') api.reply(m.id, m.text);
+      else if (m.op === 'cancel') await api.cancel(m.id);
+      else if (m.op === 'kept') finish(run, 'kept');
+      else if (m.op === 'discarded') finish(run, 'discarded');
+    });
+  }
+  const ctl = (op, id, extra = {}) => cluster.publish('run-ctl', { op, id, from: cluster.id, ...extra });
+  const OPEN = ['queued', 'running', 'waiting'];
+
+  const api = {
     create, startRepair, live,
     get: (id) => live.get(id) || null,
     record: (id) => db.get('SELECT * FROM runs WHERE id = ?', id),
-    subscribe(id, stream, after = 0) {
+    async subscribe(id, stream, after = 0) {
       const run = live.get(id);
       if (!run) {
-        const rec = db.get('SELECT * FROM runs WHERE id = ?', id);
+        const rec = await db.get('SELECT * FROM runs WHERE id = ?', id);
         if (!rec) return false;
-        for (const ev of pj(rec.events, []).filter((e) => e.id > after)) stream.send(ev.type, ev.data, ev.id);
-        stream.send('end', {}); stream.close();
+        const saved = pj(rec.events, []).filter((e) => e.id > after);
+        if (!shared || (TERMINAL.has(rec.status) && rec.status !== 'ready') || !OPEN.concat('ready').includes(rec.status)) {
+          for (const ev of saved) stream.send(ev.type, ev.data, ev.id);
+          stream.send('end', {}); stream.close();
+          return true;
+        }
+        let r = remote.get(id);
+        if (!r) {
+          r = { streams: new Set(), lastId: after, buffering: true, buffer: [], ended: false, timer: null };
+          remote.set(id, r);
+          // if the owner doesn't answer (it stopped), fall back to what was saved
+          r.timer = setTimeout(() => flush(id, saved), 3000); r.timer.unref?.();
+          ctl('replay', id, { after }).catch(() => flush(id, saved));
+        } else if (!r.buffering) for (const ev of saved) if (ev.id > after) stream.send(ev.type, ev.data, ev.id);
+        r.streams.add(stream);
+        stream.onclose = () => { r.streams.delete(stream); if (!r.streams.size && !r.buffering) remote.delete(id); };
         return true;
       }
       for (const ev of run.events.filter((e) => e.id > after)) stream.send(ev.type, ev.data, ev.id);
@@ -323,34 +401,71 @@ export function createRuns({ db, changes, functions, provider = null, providerFo
       stream.onclose = () => run.subscribers.delete(stream);
       return true;
     },
-    verify(id, proposalId, report) {
+    async verify(id, proposalId, report) {
       const run = live.get(id);
-      if (!run) return false;
+      if (!run) {
+        if (!shared) return false;
+        const rec = await db.get('SELECT status FROM runs WHERE id = ?', id);
+        if (!rec || !OPEN.includes(rec.status)) return false;
+        await ctl('verify', id, { proposalId, report });
+        return true;
+      }
       const w = proposalId ? run.waiters.verify.get(proposalId) : run.waiters.verify.values().next().value;
       if (!w) return false;
       w(report || { ok: false, errors: [{ message: 'empty report' }] });
       return true;
     },
-    reply(id, text) {
+    async reply(id, text) {
       const run = live.get(id);
-      if (!run || !run.waiters.reply) return false;
+      if (!run) {
+        if (!shared) return false;
+        const rec = await db.get('SELECT status FROM runs WHERE id = ?', id);
+        if (!rec || rec.status !== 'waiting') return false;
+        await ctl('reply', id, { text: String(text).slice(0, 2000) });
+        return true;
+      }
+      if (!run.waiters.reply) return false;
       run.waiters.reply(String(text).slice(0, 2000));
       return true;
     },
-    cancel(id) {
+    async cancel(id) {
       const run = live.get(id);
-      if (!run) return false;
+      if (!run) {
+        if (!shared) return false;
+        const rec = await db.get('SELECT status FROM runs WHERE id = ?', id);
+        if (!rec || TERMINAL.has(rec.status)) return false;
+        await ctl('cancel', id);
+        return true;
+      }
       run.status = 'cancelled';
       run.abort.abort();
       for (const w of run.waiters.verify.values()) w(null);
       if (run.waiters.reply) run.waiters.reply(null);
-      if (run.proposal) { const c = changes.get(run.proposal.id); if (c) changes.discard(c.id, run.proposal.version); }
+      if (run.proposal) { const c = await changes.get(run.proposal.id); if (c) await changes.discard(c.id, run.proposal.version); }
       finish(run, 'cancelled');
       return true;
     },
-    markKept(id) { const run = live.get(id); if (run) finish(run, 'kept'); else db.run("UPDATE runs SET status = 'kept', finished_at = ? WHERE id = ?", now(), id); },
-    markDiscarded(id) { const run = live.get(id); if (run) finish(run, 'discarded'); else db.run("UPDATE runs SET status = 'discarded', finished_at = ? WHERE id = ?", now(), id); },
-    activeFor(project, userId) { return Array.from(live.values()).filter((r) => r.project === project && r.userId === userId && r.kind === 'generate' && !TERMINAL.has(r.status) || (r.project === project && r.userId === userId && r.status === 'ready')); },
-    spentToday(project, userId) { return (db.get('SELECT COALESCE(SUM(cost_usd), 0) AS c FROM runs WHERE project = ? AND user_id = ? AND started_at > ?', project, userId, now() - 86400000) || {}).c || 0; },
+    async markKept(id) { const run = live.get(id); if (run) return finish(run, 'kept'); await db.run("UPDATE runs SET status = 'kept', finished_at = ? WHERE id = ?", now(), id); if (shared) await ctl('kept', id); },
+    async markDiscarded(id) { const run = live.get(id); if (run) return finish(run, 'discarded'); await db.run("UPDATE runs SET status = 'discarded', finished_at = ? WHERE id = ?", now(), id); if (shared) await ctl('discarded', id); },
+    // In progress or waiting for keep/undo, on any server. A proposal nobody acted on stops counting after 15 minutes.
+    async activeFor(project, userId) {
+      const rows = await db.all("SELECT id, project, user_id, kind, status, change_id, prompt FROM runs WHERE project = ? AND user_id = ? AND ((kind = 'generate' AND status IN ('queued','running','waiting') AND started_at > ?) OR (status = 'ready' AND finished_at > ?)) ORDER BY started_at",
+        project, userId, now() - 6 * 3600000, now() - 15 * 60000);
+      return rows.map((r) => ({ id: r.id, project: r.project, userId: r.user_id, kind: r.kind, status: r.status, changeId: r.change_id, prompt: r.prompt, proposalId: r.status === 'ready' ? r.change_id : null }));
+    },
+    async spentToday(project, userId) { return ((await db.get('SELECT COALESCE(SUM(cost_usd), 0) AS c FROM runs WHERE project = ? AND user_id = ? AND started_at > ?', project, userId, now() - 86400000)) || {}).c || 0; },
+    async spentTodayProject(project) { return ((await db.get('SELECT COALESCE(SUM(cost_usd), 0) AS c FROM runs WHERE project = ? AND started_at > ?', project, now() - 86400000)) || {}).c || 0; },
+    // On shutdown: stop every run here and record why, so nobody waits on a server that is gone.
+    async stopAll(reason = 'Interrupted: the Liquid server is restarting') {
+      for (const run of live.values()) {
+        if (TERMINAL.has(run.status)) continue;
+        run.status = 'cancelled'; run.abort.abort();
+        for (const w of run.waiters.verify.values()) w(null);
+        if (run.waiters.reply) run.waiters.reply(null);
+        finish(run, 'error', { message: 'The Liquid server restarted while working on this. Try again.', detail: reason });
+      }
+      await Promise.all(Array.from(live.values()).map((r) => r.saving).filter(Boolean));
+    },
   };
+  return api;
 }

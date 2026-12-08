@@ -74,5 +74,24 @@ export default function myConnector(options, { root }) {
 ```
 
 
+
+## Connection options
+
+```json
+"connectors": {
+  "app": {
+    "url": "env:DATABASE_URL",
+    "options": { "ssl": { "ca": "file:/etc/ssl/rds-global-bundle.pem" }, "poolSize": 8, "connectTimeoutMs": 10000 }
+  }
+}
+```
+
+- `ssl`: `"require"` (encrypted, any certificate: fine for most managed databases), `"verify"` (check it against the
+  system CAs or `NODE_EXTRA_CA_CERTS`), `false`, or an object for the driver such as `{ "ca": "file:…" }` with the
+  provider's CA (Amazon RDS, Azure Database, DigitalOcean and Google Cloud SQL publish theirs). `sslmode=require` in a
+  Postgres URL works too.
+- `poolSize` (4) connections per Liquid server, `connectTimeoutMs` (5000).
+- Any option value can be `"env:NAME"` or `"file:/path"`, at any depth.
+
 ---
 [Docs home](README.md) · [Getting started](getting-started.md) · [AI providers](ai-providers.md) · [Deploying](deploying.md) · [Configuration](configuration.md) · [CLI](cli.md)

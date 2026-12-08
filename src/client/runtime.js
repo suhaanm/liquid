@@ -1,8 +1,8 @@
 // The change runtime: applies each person's changes with reversible primitives, isolates errors,
 // re-applies across re-renders and route changes, checks health, and previews/verifies proposals.
-import { queryAll, query, watch, waitFor, byText, OWN_ATTR, isVisible, stableSelector, isOwn, addStyles } from './dom.js';
+import { queryAll, query, watch, waitFor, byText, OWN_ATTR, isVisible, stableSelector, isOwn, addStyles, setHTML, frameworkOwned, visibleText } from './dom.js';
 import { matchRoute } from '../shared/routes.js';
-import { compile } from './exec.js';
+import { compile, currentStrategy } from './exec.js';
 
 const MAX_ERRORS = 5;          // errors within ERROR_WINDOW before a change is switched off
 const ERROR_WINDOW = 10000;
@@ -27,7 +27,7 @@ function toNodes(content) {
   if (content instanceof Node) return [content];
   if (Array.isArray(content)) return content.flatMap(toNodes);
   const t = document.createElement('template');
-  t.innerHTML = String(content);
+  setHTML(t, String(content));
   return Array.from(t.content.childNodes);
 }
 
@@ -143,11 +143,37 @@ class Instance {
       };
     };
 
+    // New text or HTML for an element. Text-only content is edited in place; an element a framework renders keeps
+    // its own children (hidden, never removed) next to Liquid's; plain pages get a straight replacement.
+    const replaceContent = (el, spec) => {
+      const kids = Array.from(el.childNodes);
+      if ('text' in spec && kids.length && kids.every((n) => n.nodeType === 3)) {
+        const olds = kids.map((n) => n.data);
+        kids[0].data = String(spec.text ?? ''); for (const n of kids.slice(1)) n.data = '';
+        return () => kids.forEach((n, i) => { n.data = olds[i]; });
+      }
+      if (!frameworkOwned(el) && !kids.some(frameworkOwned)) {
+        if ('html' in spec) { const old = el.innerHTML; setHTML(el, spec.html); return () => { setHTML(el, old); }; }
+        const old = el.textContent; el.textContent = spec.text; return () => { el.textContent = old; };
+      }
+      const undo = [];
+      for (const n of kids) {
+        if (n.nodeType === 1) undo.push(hideEl(n));
+        else if (n.nodeType === 3) { const old = n.data; n.data = ''; undo.push(() => { n.data = old; }); }
+      }
+      const wrap = document.createElement('span');
+      inst.mark(wrap);
+      wrap.style.display = 'contents';
+      if ('html' in spec) setHTML(wrap, spec.html); else wrap.textContent = String(spec.text ?? '');
+      el.appendChild(wrap);
+      undo.push(() => wrap.remove());
+      return () => { while (undo.length) { try { undo.pop()(); } catch (_) {} } };
+    };
+
     const patchEl = (el, spec = {}) => {
       if (!el || el.nodeType !== 1) throw new Error('patch() needs an element');
       const undo = [];
-      if ('text' in spec) { const old = el.textContent; el.textContent = spec.text; undo.push(() => { el.textContent = old; }); }
-      if ('html' in spec) { const old = el.innerHTML; el.innerHTML = spec.html; undo.push(() => { el.innerHTML = old; }); }
+      if ('text' in spec || 'html' in spec) undo.push(replaceContent(el, spec));
       for (const [k, v] of Object.entries(spec.attrs || {})) {
         const had = el.hasAttribute(k); const old = el.getAttribute(k);
         if (v === null || v === false) el.removeAttribute(k); else el.setAttribute(k, v === true ? '' : String(v));
@@ -175,7 +201,7 @@ class Instance {
       const p = props || {};
       if (p.class || p.className) el.className = p.class || p.className;
       if (p.text != null) el.textContent = String(p.text);
-      if (p.html != null) el.innerHTML = String(p.html);
+      if (p.html != null) setHTML(el, p.html);
       if (typeof p.style === 'string') el.style.cssText = p.style;
       else if (p.style) Object.assign(el.style, p.style);
       for (const [k, v] of Object.entries(p.attrs || {})) if (v != null && v !== false) el.setAttribute(k, v === true ? '' : String(v));
@@ -198,7 +224,7 @@ class Instance {
       }
       inst.mark(el);
       if (opts.text != null) el.textContent = String(opts.text);
-      if (opts.html != null) el.innerHTML = String(opts.html);
+      if (opts.html != null) setHTML(el, opts.html);
       for (const [k, fn] of Object.entries(opts.on || {})) el.addEventListener(k, inst.guard(fn, `on:${k}`));
       for (const [k, v] of Object.entries(opts.attrs || {})) el.setAttribute(k, String(v));
       return el;
@@ -476,7 +502,7 @@ function evalCheckOnce(check, ctx) {
       return { pass, detail: `${n} found` };
     }
     case 'text': {
-      const texts = els.map((e) => e.textContent.replace(/\s+/g, ' ').trim());
+      const texts = els.map((e) => visibleText(e).replace(/\s+/g, ' ').trim());
       const ok = (t) => (check.equals != null ? t === String(check.equals) : check.matches ? new RegExp(check.matches, 'i').test(t) : t.toLowerCase().includes(String(check.contains ?? '').toLowerCase()));
       return { pass: texts.some(ok), detail: texts.length ? `text: "${texts[0].slice(0, 80)}"` : 'no element' };
     }
@@ -493,8 +519,15 @@ function evalCheckOnce(check, ctx) {
       return { pass: vals.some(ok), detail: vals.length ? `${check.name}=${vals[0]}` : 'no element' };
     }
     case 'js': {
+      // Known to be blocked here (the change itself had to load as a module): skip without trying.
+      if (currentStrategy() !== 'function') return { skip: true, pass: false, detail: 'js checks cannot run on this page (its Content-Security-Policy forbids eval)' };
+      let f;
       // eslint-disable-next-line no-new-func
-      const f = new Function('ctx', '$', '$$', `"use strict"; return (${check.code});`);
+      try { f = new Function('ctx', '$', '$$', `"use strict"; return (${check.code});`); } catch (e) {
+        // A page whose Content-Security-Policy forbids eval can't run js checks; that is not the change's fault.
+        if (e instanceof EvalError || /unsafe-eval|Trusted/i.test(String(e.message))) return { skip: true, pass: false, detail: 'js checks cannot run on this page (its Content-Security-Policy forbids eval)' };
+        throw e;
+      }
       const r = f(ctx, (s) => query(s), (s) => queryAll(s));
       return { pass: !!r, detail: `returned ${JSON.stringify(r)?.slice(0, 60)}` };
     }
@@ -510,10 +543,10 @@ export async function runChecks(checks = [], { timeout = 4000, ctx = {} } = {}) 
     let last = { pass: false, detail: '' };
     do {
       try { last = evalCheckOnce(check, ctx); } catch (e) { last = { pass: false, detail: `error: ${e.message}` }; }
-      if (last.pass) break;
+      if (last.pass || last.skip) break;
       await new Promise((r) => setTimeout(r, 150));
     } while (Date.now() < deadline);
-    results.push({ ...check, status: last.pass ? 'pass' : 'fail', detail: last.detail });
+    results.push({ ...check, status: last.skip ? 'skipped' : last.pass ? 'pass' : 'fail', detail: last.detail });
   }
   return results;
 }
@@ -626,6 +659,7 @@ export class Runtime {
     const key = `${e.id}:${e.version.version}:${location.pathname}`;
     this.healthDone = this.healthDone || new Set();
     if (this.healthDone.has(key)) return;
+    if (this.healthDone.size > 500) this.healthDone.clear();
     this.healthDone.add(key);
     setTimeout(async () => {
       if (!e.inst || e.state !== 'active') return;

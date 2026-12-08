@@ -4,12 +4,21 @@
 // the database; otherwise it is derived from the server's own secret.
 import crypto from 'node:crypto';
 
-const AI_FIELDS = ['provider', 'model', 'effort', 'baseUrl', 'authHeader', 'headers', 'extraBody', 'maxTokens', 'prices', 'maxConcurrent', 'budgetPerUserPerDayUsd'];
+const AI_FIELDS = ['provider', 'model', 'effort', 'baseUrl', 'authHeader', 'headers', 'extraBody', 'maxTokens', 'prices', 'maxConcurrent', 'budgetPerUserPerDayUsd', 'budgetPerProjectPerDayUsd', 'requestTimeoutMs', 'region', 'projectId', 'resource', 'apiVersion'];
 export const SERVER_SCOPE = '*';
 
-export function createSettings({ db, secret, env = process.env, log = console }) {
+export async function createSettings({ db, secret, env = process.env, log = console, onChange = null }) {
   const key = crypto.createHash('sha256').update(`liquid-settings:${env.LIQUID_SETTINGS_KEY || secret}`).digest();
   let version = 0;
+  // The settings table is tiny: it is read once into memory and re-read whenever any server changes it, so every
+  // lookup on the request path is synchronous.
+  let rows = new Map();
+  async function reload() {
+    const next = new Map();
+    for (const r of await db.all('SELECT scope, key, value FROM settings')) { try { next.set(`${r.scope}\u0000${r.key}`, JSON.parse(r.value)); } catch (_) {} }
+    rows = next; version++;
+  }
+  await reload();
 
   const encrypt = (text) => {
     const iv = crypto.randomBytes(12);
@@ -27,9 +36,10 @@ export function createSettings({ db, secret, env = process.env, log = console })
     } catch (_) { log.warn('[liquid] a saved API key could not be decrypted (did LIQUID_SETTINGS_KEY change?); enter it again in Settings'); return null; }
   };
 
-  const read = (scope, k) => { const r = db.get('SELECT value FROM settings WHERE scope = ? AND key = ?', scope, k); if (!r) return null; try { return JSON.parse(r.value); } catch (_) { return null; } };
-  const write = (scope, k, v) => { db.run('INSERT INTO settings (scope, key, value, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at', scope, k, JSON.stringify(v), Date.now()); version++; };
-  const remove = (scope, k) => { db.run('DELETE FROM settings WHERE scope = ? AND key = ?', scope, k); version++; };
+  const read = (scope, k) => rows.get(`${scope}\u0000${k}`) ?? null;
+  const changed = async () => { await reload(); if (onChange) await onChange(); };
+  const write = async (scope, k, v) => { await db.run('INSERT INTO settings (scope, key, value, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (scope, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at', scope, k, JSON.stringify(v), Date.now()); await changed(); };
+  const remove = async (scope, k) => { await db.run('DELETE FROM settings WHERE scope = ? AND key = ?', scope, k); await changed(); };
 
   // What is stored for one scope, with the key still encrypted.
   const storedAi = (scope) => read(scope, 'ai');
@@ -38,6 +48,7 @@ export function createSettings({ db, secret, env = process.env, log = console })
 
   return {
     get version() { return version; },
+    reload,
     // Saved AI settings for a project, merged with the server-wide ones, key decrypted. null when nothing is saved.
     ai(project) {
       const server = storedAi(SERVER_SCOPE); const own = storedAi(project);
@@ -63,18 +74,20 @@ export function createSettings({ db, secret, env = process.env, log = console })
       return out;
     },
     // patch.apiKey: a string sets it, '' or null clears it, undefined keeps what is saved.
-    setAi(scope, patch) {
+    async setAi(scope, patch) {
       const cur = storedAi(scope) || {};
       const next = { ...cur };
       for (const f of AI_FIELDS) if (f in patch) { if (patch[f] === undefined || patch[f] === null || patch[f] === '') delete next[f]; else next[f] = patch[f]; }
       if (patch.provider && cur.provider && patch.provider !== cur.provider && patch.apiKey === undefined) delete next.apiKeyEnc; // a new provider never reuses another's key
+      // nor does a new endpoint: a saved key is only ever sent to the address it was saved for
+      if ('baseUrl' in patch && (patch.baseUrl || '') !== (cur.baseUrl || '') && patch.apiKey === undefined) delete next.apiKeyEnc;
       if (patch.apiKey === '' || patch.apiKey === null) delete next.apiKeyEnc;
       else if (typeof patch.apiKey === 'string') next.apiKeyEnc = encrypt(patch.apiKey.trim());
       next.updatedAt = Date.now();
-      write(scope, 'ai', next);
+      await write(scope, 'ai', next);
       return this.describeAi(scope);
     },
-    clearAi(scope) { remove(scope, 'ai'); },
+    async clearAi(scope) { await remove(scope, 'ai'); },
     encrypt, decrypt,
   };
 }

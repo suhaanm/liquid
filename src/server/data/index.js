@@ -28,6 +28,7 @@ const WRITE_OPS = new Set(['insert', 'update', 'delete']);
 export function createData({ cfgFor, db, log = console, env = process.env, isLoopback = () => false }) {
   const live = new Map();
   const buckets = new Map();
+  setInterval(() => { const t = Date.now(); for (const [k, b] of buckets) if (t > b.reset) buckets.delete(k); }, 60000).unref();
 
   function configsFor(project) {
     const pc = cfgFor(project);
@@ -85,8 +86,8 @@ export function createData({ cfgFor, db, log = console, env = process.env, isLoo
 
   function audit(project, req, name, op, tables, rows, ms, error) {
     try {
-      db.run('INSERT INTO data_log (project, connector, op, tables, rows, ms, user_id, change_id, source, dry_run, ok, error, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        project, name, op, tables.join(','), rows, ms, req.user ? req.user.id : null, req.changeId || null, req.source || 'change', req.dryRun ? 1 : 0, error ? 0 : 1, error ? String(error).slice(0, 300) : null, Date.now());
+      Promise.resolve(db.run('INSERT INTO data_log (project, connector, op, tables, rows, ms, user_id, change_id, source, dry_run, ok, error, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        project, name, op, tables.join(','), rows, ms, req.user ? req.user.id : null, req.changeId || null, req.source || 'change', req.dryRun ? 1 : 0, error ? 0 : 1, error ? String(error).slice(0, 300) : null, Date.now())).catch((e) => log.warn('[liquid] could not write the data log:', e.message));
     } catch (_) {}
   }
 

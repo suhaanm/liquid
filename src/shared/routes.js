@@ -1,6 +1,8 @@
 // Route patterns shared by the browser runtime and the server.
 // "**" or "*" alone = every page. "*" = one path segment, "**" = anything, ":name" = one segment.
 // A pattern starting with "#" is matched against location.hash (for hash routers).
+// A pattern with "?" also requires those query parameters, for apps that route by query string (WordPress
+// admin.php?page=orders, classic .php/.aspx apps): "/wp-admin/admin.php?page=orders", "/view?tab=*".
 const cache = new Map();
 
 export function routeRegex(pattern) {
@@ -25,10 +27,19 @@ export function matchRoute(patterns, loc) {
   const list = Array.isArray(patterns) && patterns.length ? patterns : ['**'];
   const path = (loc && loc.pathname) || '/';
   const hash = (loc && loc.hash) || '';
+  const search = (loc && loc.search) || '';
   return list.some((pat) => {
     const s = String(pat || '');
     if (s.startsWith('#')) return routeRegex(s).test(hash || '#');
-    return routeRegex(s).test(path);
+    const q = s.indexOf('?');
+    if (q < 0) return routeRegex(s).test(path);
+    if (!routeRegex(s.slice(0, q) || '**').test(path)) return false;
+    const have = new URLSearchParams(search);
+    for (const [k, v] of new URLSearchParams(s.slice(q + 1))) {
+      if (!have.has(k)) return false;
+      if (v !== '*' && v !== '' && have.get(k) !== v) return false;
+    }
+    return true;
   });
 }
 

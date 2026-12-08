@@ -5,14 +5,57 @@ undoing a change never redeploys your app. You deploy Liquid once, next to your 
 
 ## What a deployment needs
 
-- A host that runs Node 22.13+ or containers (a VM, Fly.io, Render, Railway, Kubernetes…), reachable over **HTTPS**. Browsers
-  block public sites from loading scripts from `http://` or from someone's localhost.
-- A **persistent disk** for `LIQUID_DATA_DIR` (one SQLite database).
-- **Signed identity**, so people can't pretend to be each other: your backend signs a short token for the signed-in person.
-  See [Identity](identity.md).
-- An **API key** for an AI provider. The Claude Code sign-in is for your own machine; servers use a key.
+- A host that runs Node 22.13+ or containers (a VM, Kubernetes, ECS, Azure Container Apps, App Service, Cloud Run,
+  DigitalOcean, Fly.io, Render, Railway…), reachable over **HTTPS**. Browsers block public sites from loading scripts
+  from `http://` or from someone's localhost. Serverless functions (Vercel/Netlify functions, Lambda) don't fit: Liquid
+  is a long-running process with live connections and schedules. Run it beside them.
+- **Storage**: a persistent disk for one SQLite file, or a PostgreSQL database (below).
+- **Signed identity**, so people can't pretend to be each other. See [Identity](identity.md): tokens straight from your
+  sign-in provider (Auth0, Okta, Entra ID, Cognito, Clerk…) or signed by your backend.
+- **An AI provider**: an API key, or the cloud's own identity for Claude on Bedrock, Vertex AI or Foundry. The Claude
+  Code sign-in is for your own machine. See [AI providers](ai-providers.md).
 
-## Option A: the Docker image
+## Storage
+
+| | SQLite (default) | PostgreSQL |
+|---|---|---|
+| Set up | nothing: one file in `LIQUID_DATA_DIR` | `LIQUID_DATABASE_URL=postgres://…` |
+| Servers | one | as many as you like, behind any load balancer |
+| Disk | must survive restarts and deploys | none needed |
+| Fits | a VM, a container with a volume | Kubernetes, autoscaling, platforms that wipe the disk on deploy (DigitalOcean App Platform, Heroku, Cloud Run, App Service without storage) |
+
+Any PostgreSQL 12+ works: Amazon RDS and Aurora, Azure Database for PostgreSQL, Google Cloud SQL, DigitalOcean Managed
+Databases, Supabase, Neon, Crunchy, your own. Liquid creates its tables on first start (in a schema of its own if you
+like) and adds columns itself on upgrades.
+
+```bash
+LIQUID_DATABASE_URL='postgres://liquid:PASSWORD@db.example.com:5432/app?sslmode=require&schema=liquid'
+```
+
+- `schema=liquid` (or `LIQUID_DATABASE_SCHEMA`) keeps Liquid's tables apart when it shares a database with your app.
+- TLS: `sslmode=require` (encrypted; fine for managed databases with their own CA), `LIQUID_DATABASE_SSL=verify` to also
+  check the certificate, `LIQUID_DATABASE_CA=/path/ca.pem` for a provider's CA (RDS, Azure, DigitalOcean publish theirs).
+- `LIQUID_DATABASE_POOL` (10) connections per server.
+- A database that is still starting gets a minute before Liquid gives up (common with docker compose and Kubernetes).
+- Through PgBouncer or Supabase's transaction pooler (port 6543), use the default `public` schema or a database of its
+  own (poolers drop per-connection settings), and expect servers to talk by polling rather than instantly (LISTEN needs a
+  direct connection). Both work.
+
+## Several servers
+
+With PostgreSQL, run as many Liquid servers as you need. No sticky sessions: any server can answer any request.
+
+- Secrets (the session secret, the admin token) are created once in the database and shared.
+- A request runs on the server that received it; its progress streams to the browser through whichever server the
+  browser reached, and answers, keep, undo and cancel find their way back to it.
+- Dashboard settings reach every server at once; schedules are kept in step, and each scheduled job runs once (each
+  firing is claimed in the database first); cleanup and retention run on one server at a time.
+- If a server dies mid-request, another marks its runs as interrupted within a minute.
+- Servers talk through the database, instantly with LISTEN/NOTIFY, or by polling every second if that is unavailable.
+- `ai.maxConcurrent` and the API rate limits count per server.
+- `GET /v1/admin/status` (admin token) lists the servers that are up.
+
+## Option A: one container with a volume
 
 ```bash
 docker run -d --name liquid -p 4400:4400 -v liquid-data:/data \
@@ -25,45 +68,94 @@ docker run -d --name liquid -p 4400:4400 -v liquid-data:/data \
   ghcr.io/suhaanm/liquid
 ```
 
-Keep the three secrets somewhere safe (your platform's secret store): `LIQUID_SECRET` signs people's tokens (your backend needs it
-too), `LIQUID_SETTINGS_KEY` encrypts the API keys you save in the dashboard, and `LIQUID_ADMIN_TOKEN` opens the dashboard.
+Keep the three secrets somewhere safe (your platform's secret store): `LIQUID_SECRET` checks people's tokens (your backend
+needs it too, if it signs them), `LIQUID_SETTINGS_KEY` encrypts the API keys you save in the dashboard, and
+`LIQUID_ADMIN_TOKEN` opens the dashboard. Each can be a file instead: `LIQUID_SECRET_FILE=/run/secrets/liquid_secret`.
 
-For anything beyond these variables (data connectors, capabilities, several projects), mount a config file:
-`-v "$PWD/liquid.config.json:/app/liquid.config.json:ro"`. The image is built from the [Dockerfile](../Dockerfile) in this repo,
-if you'd rather build your own.
+For anything beyond variables (data connectors, capabilities, several projects), mount a config file:
+`-v "$PWD/liquid.config.json:/app/liquid.config.json:ro"`. The image is built from the [Dockerfile](../Dockerfile); it
+runs as a non-root user under `tini`, includes git (for `source.repository`) and the cloud clients for Bedrock, Vertex
+AI, Foundry and Claude Platform on AWS (build your own without them, about 70 MB smaller, with
+`docker build --build-arg CLOUD_SDKS= .`), and works with a read-only root filesystem (writable `/data` and `/tmp`).
 
-## Option B: Node directly
+## Option B: PostgreSQL and several servers
+
+[`examples/deploy/docker-compose.yml`](../examples/deploy/docker-compose.yml) runs PostgreSQL, two Liquid servers and nginx
+serving Liquid under `/liquid`. [`examples/deploy/kubernetes.yaml`](../examples/deploy/kubernetes.yaml) is a Deployment
+with probes, rolling updates that drop no one, and an Ingress with the right settings for live updates.
+
+## Option C: Node directly
 
 ```bash
 curl -fsSL https://suhaanm.github.io/liquid/install.sh | sh     # or: npm install -g useliquid
-LIQUID_HOST=0.0.0.0 LIQUID_PORT=4400 LIQUID_DATA_DIR=/var/lib/liquid \
+LIQUID_HOST=0.0.0.0 LIQUID_PORT=4400 LIQUID_DATABASE_URL=postgres://… \
 LIQUID_ORIGINS=https://app.example.com LIQUID_IDENTITY=signed \
 LIQUID_SECRET=… LIQUID_SETTINGS_KEY=… LIQUID_ADMIN_TOKEN=… liquid start
 ```
 
-Run it under your usual process manager (systemd, pm2, your platform's runner) from a folder holding `liquid.config.json` if you
-have one. The install script puts the command at `~/.useliquid/bin/liquid`; use that full path in a service file.
+Run it under your usual process manager (systemd, pm2, your platform's runner) from a folder holding `liquid.config.json`
+if you have one (or point `LIQUID_CONFIG` at it). The install script puts the command at `~/.useliquid/bin/liquid`; use
+that full path in a service file. `liquid start --port 8080 --host ::` overrides where it listens.
+
+## Platforms
+
+- **DigitalOcean**: App Platform wipes the disk on every deploy, so use a Managed PostgreSQL database
+  (`LIQUID_DATABASE_URL=${db.DATABASE_URL}`; its CA is in the database's settings). On a Droplet, either works.
+- **Azure**: Container Apps or App Service with Azure Database for PostgreSQL (`sslmode=require`). App Service passes
+  `WEBSITES_PORT`/`PORT`, which Liquid picks up. Claude through Microsoft Foundry, or Azure OpenAI, are both providers.
+  App Service's front end closes idle connections after 230 seconds; Liquid's live updates send a ping every 15.
+- **AWS**: ECS/Fargate, App Runner or EKS with RDS. Give the task role Bedrock access to use Claude on Bedrock with no key.
+  Keep the ALB idle timeout at 60 seconds or more (Liquid keeps connections open 65).
+- **Google Cloud**: Cloud Run with Cloud SQL. Set **minimum instances to 1** and CPU always allocated, or scheduled
+  functions won't run while no instance is up. Claude through Vertex AI uses the service account.
+- **Fly.io, Render, Railway, Heroku**: their PostgreSQL add-on and `LIQUID_DATABASE_URL`; `PORT` is picked up.
+- **Kubernetes**: see the example; probes at `/ready` and `/health`, `LIQUID_SHUTDOWN_DELAY_MS` for clean rollouts.
+
+## Under your app's own domain
+
+Serving Liquid at `https://app.example.com/liquid` (instead of its own subdomain) means no extra DNS or certificate, no
+cross-origin requests, and cookies from a sign-in proxy reach it too. Route `/liquid/` to Liquid in the proxy in front of
+your app and tell Liquid its public address:
+
+```bash
+LIQUID_PUBLIC_URL=https://app.example.com/liquid     # or LIQUID_BASE_PATH=/liquid
+```
+
+```html
+<script src="/liquid/liquid.js" data-project="my-app" async></script>
+```
+
+The widget finds the server from the script's own address. The proxy may keep or strip the prefix; both work. Examples:
+nginx ([`examples/deploy/nginx-base-path.conf`](../examples/deploy/nginx-base-path.conf)); Next.js
+`rewrites: [{ source: '/liquid/:path*', destination: 'https://liquid.internal/liquid/:path*' }]` (rewrites may buffer
+event streams, in which case the widget switches to polling by itself); Caddy `handle /liquid/* { reverse_proxy liquid:4400 }`.
 
 ## Then
 
 1. **Point your app at it**: `<script src="https://liquid.example.com/liquid.js" data-project="my-app" data-token="…" async></script>`,
-   where `data-token` is the signed token for the person viewing the page (or use `data-identity="/api/me"`, see [Identity](identity.md)).
-2. **Choose the AI** at `https://liquid.example.com/dashboard#token=<LIQUID_ADMIN_TOKEN>`: Settings → AI provider → choose a
-   provider → paste an API key → Test connection → Save. The next request uses it, with no restart. See [AI providers](ai-providers.md).
+   where `data-token` is the person's token (or use `data-identity="/api/me"`, see [Identity](identity.md)). The bare
+   URL revalidates cheaply (ETag); `liquid.js?v=<version>` may be cached forever.
+2. **Choose the AI** at `https://liquid.example.com/dashboard#token=<LIQUID_ADMIN_TOKEN>`: Settings → AI provider → choose
+   a provider → paste an API key (or fill in the cloud's region) → Test connection → Save. The next request uses it, on
+   every server, with no restart. See [AI providers](ai-providers.md).
 3. **Check it**: `liquid doctor --ai` on the server (or `docker exec liquid node src/cli/index.js doctor --ai`).
 
 ## Behind a reverse proxy
 
-Forward the public host, and let server-sent events through unbuffered. For nginx:
+Forward the public host and protocol, let live updates (server-sent events) through unbuffered, and allow request bodies
+of a few megabytes (the page context sent with a request). For nginx:
 
 ```nginx
+client_max_body_size 8m;
 location / {
   proxy_pass http://127.0.0.1:4400;
   proxy_set_header Host $host;
   proxy_set_header X-Forwarded-Host $host;
+  proxy_set_header X-Forwarded-Proto $scheme;
+  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
   proxy_http_version 1.1;
 }
-location ~ ^/v1/(stream|runs/.*/events) {
+location ~ ^/v1/(stream|runs/.*/events|admin/promotions/.*/events) {
   proxy_pass http://127.0.0.1:4400;
   proxy_set_header Host $host;
   proxy_http_version 1.1;
@@ -72,28 +164,47 @@ location ~ ^/v1/(stream|runs/.*/events) {
 }
 ```
 
-The dashboard is served by Liquid itself and doesn't need to be listed in `origins`.
+If something between the browser and Liquid holds event streams back anyway (some corporate proxies and CDNs do), the
+widget notices within seconds and polls instead; everything keeps working, only a little less instantly. Behind
+Cloudflare, nothing extra is needed. The dashboard is served by Liquid itself and doesn't need to be listed in `origins`.
 
-## Environment variables
+## Shutting down and health
 
-| Variable | Meaning |
-|---|---|
-| `LIQUID_HOST` | address to listen on (`127.0.0.1` by default; `0.0.0.0` on a server; the Docker image sets it) |
-| `LIQUID_PORT` | port (4400) |
-| `LIQUID_DATA_DIR` | where the SQLite database and admin token live (`.liquid`; `/data` in the Docker image) |
-| `LIQUID_PROJECT` | the project id (defaults to the folder name) |
-| `LIQUID_ORIGINS` | comma-separated sites allowed to embed Liquid, e.g. `https://app.example.com,https://*.example.com` |
-| `LIQUID_IDENTITY` | `open` (default, for local use) or `signed` |
-| `LIQUID_SECRET` | the HS256 secret your backend signs people's tokens with (required for `signed`) |
-| `LIQUID_OWNERS` | comma-separated user ids who get owner tools |
-| `LIQUID_ADMIN_TOKEN` | the dashboard's admin token (otherwise generated and stored in the data folder) |
-| `LIQUID_SETTINGS_KEY` | encrypts API keys saved in the dashboard (otherwise derived from a secret in the database) |
-| `LIQUID_PROVIDER`, `LIQUID_MODEL`, `LIQUID_EFFORT` | the AI provider, model and effort when nothing is saved in the dashboard |
-| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, … | provider keys; see [AI providers](ai-providers.md) |
-| `RESEND_API_KEY` | send server-function emails through Resend |
+- `GET /health`: the process is up (liveness). It says nothing about your configuration.
+- `GET /ready`: the database answers and the server is not shutting down (readiness; the Docker image's health check).
+- On SIGTERM, Liquid reports not-ready, waits `LIQUID_SHUTDOWN_DELAY_MS` (0; set it to a few seconds behind a load
+  balancer so it stops sending traffic first), lets requests in flight finish (up to `LIQUID_SHUTDOWN_TIMEOUT_MS`,
+  10 s), ends its runs with a clear "the server restarted" message (people can press Try again), and closes. A second
+  signal stops it at once.
 
-Settings saved in the dashboard win over the config file and these variables. The full config file is described in
-[Configuration](configuration.md).
+## Logs, retention and limits
+
+- `LIQUID_LOG_FORMAT=json` writes one JSON object per line (time, level, message, fields) for Datadog, CloudWatch,
+  Stackdriver, Loki or ELK. `LIQUID_LOG_LEVEL=warn` quiets it. Owner and admin actions also go to an audit log
+  (`GET /v1/admin/audit`).
+- Old records are deleted on a schedule (`retention` in [Configuration](configuration.md)); kept changes never are.
+- Rate limits protect the public API (`limits`), and daily budgets cap AI spend per person and per app.
+- A token set in the environment is never printed to the logs.
+- A few owner requests take a while: `liquid check` (it loads every changed page in a browser) and the dashboard's Insights
+  can run for a minute or more. Behind a proxy with a short timeout, run `liquid check` against Liquid's own address.
+
+## Corporate networks
+
+- **Outbound proxy**: `HTTPS_PROXY`/`HTTP_PROXY` (and `NO_PROXY`) send Liquid's own requests (models, server functions,
+  email, JWKS, your capabilities) through it. A proxy that inspects TLS needs `NODE_EXTRA_CA_CERTS=/path/ca.pem`.
+- **A sign-in proxy in front of everything** (Cloudflare Access, Google IAP, oauth2-proxy, Azure App Proxy): serve Liquid
+  under the app's domain and set `cors.credentials: true` with `data-credentials="include"`, so its requests carry the
+  proxy's cookie.
+- **IPv6-only clusters**: `LIQUID_HOST=::`.
+
+## Moving from SQLite to PostgreSQL
+
+```bash
+liquid db copy --to 'postgres://…'          # from this folder's .liquid/liquid.db; --from <file> for another
+```
+
+It copies everything (changes, versions, people, settings, history) into an empty Liquid database, then you start Liquid
+with `LIQUID_DATABASE_URL`. Copying again skips what is already there.
 
 ---
 [Docs home](README.md) · [Getting started](getting-started.md) · [AI providers](ai-providers.md) · [Deploying](deploying.md) · [Configuration](configuration.md) · [CLI](cli.md)

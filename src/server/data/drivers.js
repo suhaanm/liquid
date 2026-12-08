@@ -2,7 +2,7 @@
 // transaction (READ ONLY for reads, rolled back for dry runs), introspect() and close(). sqlConnector()
 // turns a driver into a full connector (the same interface plugins implement).
 import path from 'node:path';
-import { DataError } from './policy.js';
+import { sslOption, DataError } from './policy.js';
 import { compileSelect, compileInsert, compileUpdate, compileDelete, convertPlaceholders, quoteIdent } from './sql.js';
 
 async function optional(name, hint) {
@@ -17,7 +17,8 @@ class TooManyRows extends DataError {}
 export async function postgresDriver(conn) {
   const pg = await optional('pg', 'npm i pg');
   const Pool = pg.Pool || (pg.default && pg.default.Pool);
-  const pool = new Pool({ connectionString: conn.url, max: 4, idleTimeoutMillis: 30000, connectionTimeoutMillis: 5000, application_name: 'liquid', ...(conn.options.ssl ? { ssl: conn.options.ssl } : {}) });
+  const ssl = sslOption(conn.options.ssl);
+  const pool = new Pool({ connectionString: conn.url, max: Number(conn.options.poolSize) || 4, idleTimeoutMillis: 30000, connectionTimeoutMillis: Number(conn.options.connectTimeoutMs) || 5000, application_name: 'liquid', keepAlive: true, ...(ssl !== undefined ? { ssl } : {}) });
   pool.on('error', () => {});
   const schema = conn.schema || 'public';
   return {
@@ -58,7 +59,8 @@ export async function postgresDriver(conn) {
 
 export async function mysqlDriver(conn) {
   const mysql = await optional('mysql2/promise', 'npm i mysql2');
-  const pool = mysql.createPool({ uri: conn.url.replace(/^mariadb:/, 'mysql:'), connectionLimit: 4, dateStrings: true, supportBigNumbers: true, bigNumberStrings: true, multipleStatements: false, connectTimeout: 5000, ...(conn.options.ssl ? { ssl: conn.options.ssl } : {}) });
+  const ssl = sslOption(conn.options.ssl);
+  const pool = mysql.createPool({ uri: conn.url.replace(/^mariadb:/, 'mysql:'), connectionLimit: Number(conn.options.poolSize) || 4, dateStrings: true, supportBigNumbers: true, bigNumberStrings: true, multipleStatements: false, connectTimeout: Number(conn.options.connectTimeoutMs) || 5000, enableKeepAlive: true, ...(ssl ? { ssl } : {}) });
   return {
     dialect: 'mysql', schema: null,
     async exec(text, params = [], { readOnly = true, timeoutMs = conn.timeoutMs, dryRun = false, maxChanged = Infinity } = {}) {

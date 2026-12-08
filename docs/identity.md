@@ -2,21 +2,104 @@
 
 Liquid keeps every change personal, so it needs to know who each person is. How you tell it depends on where it runs.
 
-- **Open** (default, for local use): the page says who the person is (`data-user-id`, `Liquid.init({ user })`),
-  or Liquid uses an anonymous per-browser id.
-- **Signed** (for real users): set `identity.mode: "signed"` and `LIQUID_SECRET`. Your backend signs a standard
-  HS256 JWT with `sub`, `name`, `email`, and optionally `liquid_role: "owner"`; pass it as `data-token`. Any JWT
-  library works; helpers: `signUserToken` (`useliquid/node`), `sign_token` (Python).
-- **Owners** are listed in `identity.owners` or carry `liquid_role: "owner"`. They get Apply for everyone,
-  Promote to code and the dashboard link in the widget. The dashboard itself uses the admin token printed by
-  `liquid dev` (also `liquid token`).
-- In a single-page app, call `Liquid.identify(user, token)` after sign-in and `Liquid.identify(null)` on sign-out.
+## Open (local use)
+
+The default. The page says who the person is (`data-user-id`, `Liquid.init({ user })`), or Liquid uses an anonymous
+per-browser id. Anyone can claim to be anyone, so use it on your own machine only; data connectors refuse open identity
+when Liquid is reachable from other machines.
+
+## Signed (real users)
+
+Set `identity.mode: "signed"` and give Liquid a way to check tokens. The page passes the token as `data-token` (or
+`Liquid.identify(user, token)`, or from `data-identity`, below). Any of these, in any mix:
+
+**Straight from your sign-in provider (no backend code).** Point Liquid at the provider's JWKS and pass the ID token
+(or access token) the app already has:
+
+```json
+"identity": {
+  "mode": "signed",
+  "jwksUrl": "https://YOUR_TENANT.auth0.com/.well-known/jwks.json",
+  "issuer": "https://YOUR_TENANT.auth0.com/",
+  "audience": "YOUR_CLIENT_ID"
+}
+```
+
+| Provider | `jwksUrl` | `issuer` | id claim |
+|---|---|---|---|
+| Auth0 | `https://TENANT.auth0.com/.well-known/jwks.json` | `https://TENANT.auth0.com/` | `sub` |
+| Okta | `https://ORG.okta.com/oauth2/default/v1/keys` | `https://ORG.okta.com/oauth2/default` | `sub` (or `uid`) |
+| Microsoft Entra ID | `https://login.microsoftonline.com/TENANT_ID/discovery/v2.0/keys` | `https://login.microsoftonline.com/TENANT_ID/v2.0` | `oid` |
+| Amazon Cognito | `https://cognito-idp.REGION.amazonaws.com/POOL_ID/.well-known/jwks.json` | `https://cognito-idp.REGION.amazonaws.com/POOL_ID` | `sub` |
+| Clerk | `https://YOUR_APP.clerk.accounts.dev/.well-known/jwks.json` | `https://YOUR_APP.clerk.accounts.dev` | `sub` |
+| Firebase Auth | `https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com` | `https://securetoken.google.com/PROJECT_ID` | `user_id` / `sub` |
+| Supabase | `https://PROJECT.supabase.co/auth/v1/.well-known/jwks.json` | `https://PROJECT.supabase.co/auth/v1` | `sub` |
+| Keycloak | `https://HOST/realms/REALM/protocol/openid-connect/certs` | `https://HOST/realms/REALM` | `sub` |
+
+RS256/384/512, PS256/384/512, ES256/384/512 and EdDSA are accepted; keys are cached and refetched when the provider
+rotates them. `issuer` and `audience` (a string or a list) are checked when set, and tokens must carry an expiry.
+
+**A public key** of your own: `"publicKey": "file:/run/secrets/liquid.pub"` (or the PEM text, or `env:NAME`).
+
+**A shared secret** (HS256), signed by your backend: `LIQUID_SECRET` or `identity.secret`. Helpers: `signUserToken`
+(`useliquid/node`), `signLiquidToken` (`useliquid/next`), `sign_token` (Python); any JWT library works, with `sub`,
+`name`, `email`. To rotate, list both: `"secrets": ["new", "old"]` (or `LIQUID_SECRETS=new,old`), switch your backend
+to the new one, then drop the old.
+
+A token checked one way is never checked another: a shared-secret (HS) token is only compared with secrets, never with a
+public key.
+
+## Claims, owners and tenants
+
+```json
+"identity": {
+  "claims": { "id": "oid", "name": "name", "email": "preferred_username", "tenant": "org_id" },
+  "owners": ["user-id-1"],
+  "ownerRules": [{ "claim": "roles", "includes": "liquid-admin" }, { "claim": "https://acme.com/role", "equals": "owner" }],
+  "ownerEmails": ["cto@acme.com"],
+  "ownerDomains": ["acme.com"]
+}
+```
+
+- **`claims`** maps Liquid's fields to your token's claim names (exact names first, so namespaced claims like
+  `https://acme.com/roles` work, then dotted paths like `app_metadata.org`). Other simple claims (strings, numbers,
+  lists of strings such as `roles` and `groups`) are kept so data connectors can scope rows by them.
+- **Owners** get Apply for everyone, Promote to code, and the dashboard from the widget. A person is an owner when their
+  id is in `owners`, the token says `liquid_role: "owner"`, a rule matches (`equals`, `includes`, `in`, `endsWith`,
+  `matches` a regular expression, `truthy`), or their verified email is in `ownerEmails` or `ownerDomains` (an
+  `email_verified: false` claim never counts).
+- **Tenants** (multi-tenant SaaS): with `claims.tenant` set (or `LIQUID_TENANT_CLAIM`), each person belongs to a tenant.
+  An owner's "Apply for everyone" reaches everyone **in their tenant**, never another customer; an owner's dashboard
+  shows only their tenant's people, changes, requests and runs; they can't change the AI provider (that is the
+  operator's call). The admin token sees every tenant and can apply a change to one tenant or to all.
+
+## Signed-out visitors
+
+On a public site, `"anonymous": true` gives signed-out visitors a personal session tied to their browser
+(`anon:<id>`). They can make changes for themselves, never as owners, and never with data connectors that need a person.
+
+## Sessions
+
+Liquid exchanges the token for its own session (12 hours; `identity.sessionHours`). The browser renews it before it
+expires and whenever Liquid answers 401, first with the same token, then with a fresh one: pass `getToken` and Liquid
+asks for it (`Liquid.init({ getToken: async () => (await auth0.getTokenSilently()) })`), or it asks `data-identity`
+again. Tabs left open all day keep working. Removing someone's owner role applies at their next renewal.
+
+## Telling Liquid who is signed in
+
+- **In the page**: `data-token="…"` (signed), or `data-user-id` / `Liquid.init({ user })` (open).
+- **In a single-page app**: call `Liquid.identify(user, token)` after sign-in and `Liquid.identify(null)` on sign-out.
 - **From your app** (`data-identity="/api/me"`): when only the server knows who is signed in, Liquid asks this
   same-origin URL (with cookies) and asks again after navigation, so signing in and out without a reload works.
   It accepts `{ token }` (signed mode), `{ user }`, `{ customer }`, `{ data: { user } }` or the user object itself
   (`id`, `name` or `first_name`/`last_name`, `email`). Medusa's `/admin/users/me` works as is. Return 200 with
   `{ "user": null }` when signed out (a 401 also works, but browsers log it).
 
+## The dashboard
+
+The admin token (printed by `liquid dev`, `liquid token`, or set with `LIQUID_ADMIN_TOKEN`; several with
+`LIQUID_ADMIN_TOKENS` while rotating) opens the dashboard for every project. Owners don't need it: **Owner dashboard**
+in the widget opens it with their own session, limited to their project (and tenant), for as long as the session lasts.
 
 ---
 [Docs home](README.md) · [Getting started](getting-started.md) · [AI providers](ai-providers.md) · [Deploying](deploying.md) · [Configuration](configuration.md) · [CLI](cli.md)

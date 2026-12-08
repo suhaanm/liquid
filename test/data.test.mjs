@@ -45,7 +45,7 @@ const shopTables = {
   audit: true,
 };
 let projectCfg = {};
-const ldb = openDb(':memory:');
+const ldb = await openDb(':memory:');
 let loopback = true;
 const data = createData({ cfgFor: () => projectCfg, db: ldb, isLoopback: () => loopback });
 const useCfg = (connectors, extra = {}) => { projectCfg = { identity: { mode: 'open' }, cwd: dir, connectors, ...extra }; };
@@ -244,7 +244,7 @@ await t('scope by a signed-token claim (e.g. customer_id)', async () => {
 });
 
 await t('every access is audited with person, change, rows and errors', async () => {
-  const rows = ldb.all('SELECT * FROM data_log');
+  await new Promise((r) => setTimeout(r, 50)); const rows = await ldb.all('SELECT * FROM data_log');
   assert.ok(rows.length > 40);
   assert.ok(rows.some((r) => !r.ok && /not available/.test(r.error)));
   assert.ok(rows.some((r) => r.ok && r.op === 'insert' && r.user_id === 'u_ana'));
