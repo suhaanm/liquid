@@ -52,8 +52,13 @@ otherwise.
 node test/identity.test.mjs         # JWKS from a sign-in provider (RS/PS/ES/EdDSA), claims, owner rules, rotation, tenants
 node test/deploy-features.test.mjs  # base path, caching and compression, readiness, rate limits, secrets from files,
                                     # an outbound proxy, SMTP and signed webhooks, alerts, signed capability calls
+node test/code-tools.test.mjs       # the agent's code tools on a 25,000-file monorepo: complete listings, .gitignore,
+                                    # secrets never read, the server stays responsive while it searches
+node test/operations.test.mjs       # Prometheus metrics, request ids, background jobs, liquid check from CI, settings key
+                                    # rotation, settings locked to configuration, redaction, a person's export and erasure
 node test/cluster.test.mjs          # two servers on one Postgres: shared secrets and settings, cross-server pushes and runs,
-                                    # schedules in step, exactly-once claims, cleanup after a crash, liquid db copy
+                                    # schedules in step, exactly-once claims, a cap across servers, jobs read anywhere,
+                                    # cleanup after a crash, liquid db copy
 ```
 
 and in a browser:
@@ -61,6 +66,10 @@ and in a browser:
 ```bash
 node test/e2e-hardening.mjs   # strict CSP + Trusted Types, Liquid under /liquid, blocked event streams (polling),
                               # session renewal, privacy markers, framework-owned DOM, owner options
+node test/e2e-overlays.mjs    # the widget over the app's overlays: a modal <dialog>, Radix/MUI/focus-trap style traps,
+                              # inert siblings, fullscreen, the app's shortcuts, right-to-left (BROWSER=firefox|webkit too)
+node test/e2e-real-overlays.mjs   # the same against real Radix (shadcn-admin) and MUI (Material Kit) dialogs; needs both
+                                  # apps up (demos/real-world/*/start.sh)
 ```
 
 The browser suite can also run against Liquid on Postgres, or against two Liquid servers sharing it behind a load

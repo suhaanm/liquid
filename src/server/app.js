@@ -23,6 +23,8 @@ import { VERSION } from '../version.js';
 import { setupOutboundProxy } from './net.js';
 import { createAlerts } from './alerts.js';
 import { prepareSources } from './source.js';
+import { createMetrics } from './metrics.js';
+import { createRedactor } from './redact.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export { VERSION };
@@ -112,6 +114,7 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
   const providers = new Map();
   // AI settings saved in the dashboard override the config file, live: no restart, no redeploy, on every server.
   const settings = await createSettings({ db, secret: serverSecret, log, onChange: async () => { providers.clear(); await cluster.publish('settings', {}); } });
+  await settings.rekey().catch((e) => log.warn('[liquid] could not re-encrypt saved API keys:', e.message));
   cluster.on('settings', async (m, meta) => { if (!meta.local) { await settings.reload(); providers.clear(); } });
   const merged = new Map();
   const cfgFor = (project) => {
@@ -119,7 +122,8 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
     if (!pc) return pc;
     const hit = merged.get(project);
     if (hit && hit.v === settings.version) return hit.cfg;
-    const saved = settings.ai(project);
+    // locked settings: configuration is the only source (anything saved earlier in the dashboard is ignored)
+    const saved = cfg.ai && cfg.ai.locked ? null : settings.ai(project);
     const out = saved ? { ...pc, ai: { ...pc.ai, ...saved, aiSource: 'dashboard' } } : pc;
     if (merged.size > 500) merged.delete(merged.keys().next().value);
     merged.set(project, { v: settings.version, cfg: out });
@@ -154,8 +158,41 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
   const userRow = (project, id) => db.get('SELECT * FROM users WHERE project = ? AND id = ?', project, id);
   const personOf = async (project, id) => { const u = await userRow(project, id); return u ? { id: u.id, name: u.name || u.id, email: u.email || null, tenant: u.tenant || null, claims: pj(u.claims, null) } : { id, name: id, email: null, tenant: null, claims: null }; };
   const alert = createAlerts({ cfgFor, log, db, cluster });
-  const functions = createFunctions({ db, changes, cfgFor, pushUser, data, personOf, cluster, log });
-  const runs = createRuns({ db, changes, functions, providerFor, cfgFor, pushUser, hasStream, data, personOf, cluster, alert, log });
+  // ---------- metrics ----------
+  const metrics = createMetrics();
+  const mHttp = metrics.counter('liquid_http_requests_total', 'HTTP requests, by route and status');
+  const mHttpTime = metrics.histogram('liquid_http_request_duration_seconds', 'HTTP request duration (event streams count when they close)', [0.005, 0.025, 0.1, 0.25, 0.5, 1, 2.5, 5, 15, 60]);
+  const mRuns = metrics.counter('liquid_runs_total', 'Agent runs that ended, by kind and outcome');
+  const mRunTime = metrics.histogram('liquid_run_duration_seconds', 'How long agent runs took, by kind', [5, 15, 30, 60, 120, 300, 600, 1800]);
+  const mCost = metrics.counter('liquid_ai_cost_usd_total', 'Estimated AI spend in US dollars, by project');
+  const mTokens = metrics.counter('liquid_ai_tokens_total', 'AI tokens, by direction');
+  const mFns = metrics.counter('liquid_function_runs_total', 'Server function runs, by trigger and outcome');
+  const onRunFinished = (run) => {
+    mRuns.inc({ kind: run.kind, status: run.status });
+    mRunTime.observe({ kind: run.kind }, (now() - run.startedAt) / 1000);
+    // label values stay bounded: configured projects by name, any other project id as "other"
+    if (run.costUsd) mCost.inc({ project: run.project === cfg.project || (cfg.projects && cfg.projects[run.project]) ? run.project : 'other' }, run.costUsd);
+    if (run.inputTokens) mTokens.inc({ direction: 'input' }, run.inputTokens);
+    if (run.outputTokens) mTokens.inc({ direction: 'output' }, run.outputTokens);
+  };
+  const functions = createFunctions({ db, changes, cfgFor, pushUser, data, personOf, cluster, log, onRun: (f) => { if (!f.dryRun) mFns.inc({ trigger: f.trigger || 'call', status: f.ok ? 'ok' : 'error' }); } });
+  // privacy.redact per project (cached per configuration)
+  const redactors = new Map();
+  const redactorFor = (project) => {
+    const pc = cfgFor(project) || cfg; const k = JSON.stringify(pc.privacy || null);
+    let hit = redactors.get(project);
+    if (!hit || hit.k !== k) { hit = { k, r: createRedactor(pc.privacy || {}) }; redactors.set(project, hit); }
+    return hit.r;
+  };
+  const runs = createRuns({ db, changes, functions, providerFor, cfgFor, pushUser, hasStream, data, personOf, cluster, alert, log, onFinish: onRunFinished, redactorFor });
+  metrics.gauge('liquid_info', 'Version and storage of this server', () => [{ labels: { version: VERSION, storage: db.dialect }, value: 1 }]);
+  metrics.gauge('liquid_streams_open', 'Live event streams held open by this server', () => { let n = 0; for (const users of streams.values()) for (const set of users.values()) n += set.size; return [{ value: n }]; });
+  metrics.gauge('liquid_runs_active', 'Agent runs executing on this server', () => [{ value: runs.stats().active }]);
+  metrics.gauge('liquid_runs_queued', 'Agent runs waiting for a free slot on this server', () => [{ value: runs.stats().queued }]);
+  metrics.gauge('liquid_jobs_running', 'Background jobs running on this server', () => [{ value: runningJobs.size }]);
+  metrics.gauge('liquid_bus_instant', '1 when servers reach each other instantly (LISTEN/NOTIFY), 0 when they poll', () => [{ value: cluster.shared ? (cluster.listening ? 1 : 0) : 1 }]);
+  metrics.gauge('liquid_servers_up', 'Liquid servers sharing this database that are up', async () => [{ value: cluster.shared ? (await cluster.servers()).length : 1 }]);
+  metrics.gauge('liquid_database_up', '1 when the database answers', async () => [{ value: await Promise.race([db.ping().then(() => 1, () => 0), new Promise((r) => setTimeout(() => r(0), 2000).unref())]) }]);
   const promoter = createPromoter({ db, changes, providerFor, cfgFor, log });
   await buildClient(log);
   const scheduled = await functions.scheduleAll();
@@ -181,6 +218,8 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
     await older('notifications', 'id', 'created_at', rt.notificationsDays);
     await older('requests', 'id', 'created_at', rt.requestsDays, " AND status IN ('done','declined')");
     await older('promotions', 'id', 'created_at', rt.promotionsDays);
+    await older('jobs', 'id', 'started_at', rt.jobsDays ?? 7, " AND status <> 'running'");
+    await older('snapshots', 'change_id', 'at', rt.snapshotsDays ?? 30);
     // Previews nobody kept or undid (a closed tab) are dropped after two days.
     const drafts = await db.all("SELECT id FROM changes WHERE status = 'draft' AND updated_at < ? LIMIT 2000", t - 2 * day);
     for (const d of drafts) await changes.remove(d.id);
@@ -240,6 +279,8 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
   });
 
   r.post('/v1/session', async (req) => {
+    // A coarse ceiling per address (a whole office behind one NAT address shares it), then one per person once they
+    // are known (verified, for signed tokens).
     limit(`session:${clientIp(req)}`, cfg.limits.sessionsPerMinutePerIp, 'Too many sign-ins from this address; try again in a minute');
     const body = await readJson(req);
     const project = String(body.project || cfg.project).slice(0, 100);
@@ -263,6 +304,7 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
       user = { id: u.id.slice(0, 128), name: String(u.name || u.id).slice(0, 100), email: typeof u.email === 'string' ? u.email.slice(0, 200) : null, anonymous: !!u.anonymous, tenant: typeof u.tenant === 'string' && u.tenant ? u.tenant.slice(0, 128) : null, claims: null };
       user.owner = isOwner(user, null, idc, false);
     }
+    limit(`session-user:${project}:${user.id}`, cfg.limits.sessionsPerMinutePerUser, 'Too many sign-ins for this person; try again in a minute');
     const tz = typeof body.timezone === 'string' && body.timezone.length < 64 ? body.timezone : null;
     const t = now();
     await db.run(`INSERT INTO users (project, id, name, email, owner, anonymous, timezone, claims, tenant, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -376,7 +418,7 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
       const dom = pageDom(body.snapshot);
       if (body.missing.every((a) => dom.count(a.selector, a.text) > 0)) return { ok: true, ignored: 'anchors present in snapshot' };
     }
-    if (body.snapshot) await db.run('INSERT INTO snapshots (change_id, url, context, at) VALUES (?, ?, ?, ?) ON CONFLICT (change_id) DO UPDATE SET url = excluded.url, context = excluded.context, at = excluded.at', c.id, body.url || '', j(context), now());
+    if (body.snapshot) await db.run('INSERT INTO snapshots (change_id, url, context, at) VALUES (?, ?, ?, ?) ON CONFLICT (change_id) DO UPDATE SET url = excluded.url, context = excluded.context, at = excluded.at', c.id, body.url || '', j(redactorFor(c.project).context(context)), now());
     if (c.status === 'repairing') return { ok: true, repairing: true };
     const pc = cfgFor(u.project);
     const details = status === 'crashed' ? (body.errors || []).map((e) => `${e.message}${e.stack ? `\n${e.stack}` : ''}`).join('\n') || 'it threw an error' : `missing: ${(body.missing || []).map((a) => `${a.selector}${a.text ? ` containing "${a.text}"` : ''}${a.description ? ` (${a.description})` : ''}`).join(', ')}`;
@@ -724,6 +766,57 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
     return functions.invoke({ project: a.project, userId: c.user_id, changeId: c.id, name: String(body.name || ''), input: body.input ?? null, trigger: 'owner' });
   });
   r.get('/v1/admin/outbox', async (req, res, { url }) => { const a = authAdmin(req, url); const [tu, args] = tq(a, 'u.tenant'); return { emails: await db.all(`SELECT o.* FROM outbox o LEFT JOIN users u ON u.project = o.project AND u.id = o.user_id WHERE o.project = ?${tu} ORDER BY o.created_at DESC LIMIT 100`, a.project, ...args) }; });
+  // ---------- one person's data: export and erasure (access and deletion requests) ----------
+  // Owners limited to a tenant reach only people of that tenant. Erasure removes the person, their own changes and
+  // stored data, their requests, runs, notifications, emails and function logs; changes they applied for everyone
+  // stay (they belong to the app) without their name, and the data-access log keeps its entries anonymised.
+  const personFor = async (a, id) => {
+    const u = await db.get('SELECT * FROM users WHERE project = ? AND id = ?', a.project, id);
+    if (!u || (a.tenant && u.tenant !== a.tenant)) throw new HttpError(404, 'No such person');
+    return u;
+  };
+  r.get('/v1/admin/users/:id/export', async (req, res, { params, url }) => {
+    const a = authAdmin(req, url); const u = await personFor(a, params.id);
+    const own = await db.all("SELECT * FROM changes WHERE project = ? AND user_id = ? AND scope = 'user'", a.project, u.id);
+    const out = {
+      exportedAt: new Date().toISOString(), project: a.project,
+      person: { id: u.id, name: u.name, email: u.email, owner: !!u.owner, anonymous: !!u.anonymous, timezone: u.timezone, tenant: u.tenant || null, claims: pj(u.claims, null), firstSeen: u.first_seen, lastSeen: u.last_seen },
+      changes: await Promise.all(own.map(async (c) => ({ id: c.id, title: c.title, request: c.intent, summary: c.summary, status: c.status, enabled: !!c.enabled, createdAt: c.created_at, updatedAt: c.updated_at, versions: (await changes.allVersions(c.id)).map((v) => ({ version: v.version, routes: v.routes, css: v.css, js: v.js, summary: v.summary, reason: v.reason, createdAt: v.createdAt || v.created_at })) }))),
+      pageSnapshots: (await Promise.all(own.map((c) => db.get('SELECT change_id, url, context, at FROM snapshots WHERE change_id = ?', c.id)))).filter(Boolean).map((x) => ({ changeId: x.change_id, url: x.url, context: pj(x.context, null), at: x.at })),
+      hiddenChanges: (await db.all('SELECT change_id FROM hidden WHERE project = ? AND user_id = ?', a.project, u.id)).map((x) => x.change_id),
+      storedData: (await db.all('SELECT change_id, key, value, updated_at FROM store WHERE project = ? AND user_id = ?', a.project, u.id)).map((x) => ({ changeId: x.change_id, key: x.key, value: pj(x.value, x.value), updatedAt: x.updated_at })),
+      requests: (await db.all('SELECT text, url, status, created_at FROM requests WHERE project = ? AND user_id = ?', a.project, u.id)).map((x) => ({ text: x.text, url: x.url, status: x.status, createdAt: x.created_at })),
+      runs: (await db.all('SELECT id, kind, prompt, status, error, cost_usd, started_at, finished_at FROM runs WHERE project = ? AND user_id = ? ORDER BY started_at', a.project, u.id)).map((x) => ({ id: x.id, kind: x.kind, request: x.prompt, status: x.status, error: x.error, costUsd: x.cost_usd, startedAt: x.started_at, finishedAt: x.finished_at })),
+      notifications: (await db.all('SELECT title, body, source, read, created_at FROM notifications WHERE project = ? AND user_id = ?', a.project, u.id)).map((x) => ({ title: x.title, body: x.body, source: x.source, read: !!x.read, createdAt: x.created_at })),
+      emails: (await db.all('SELECT to_addr, subject, text, status, created_at FROM outbox WHERE project = ? AND user_id = ?', a.project, u.id)).map((x) => ({ to: x.to_addr, subject: x.subject, text: x.text, status: x.status, createdAt: x.created_at })),
+      functionRuns: (await db.all('SELECT name, trigger, status, at FROM fn_runs WHERE project = ? AND user_id = ? ORDER BY at DESC LIMIT 5000', a.project, u.id)).map((x) => ({ name: x.name, trigger: x.trigger, status: x.status, at: x.at })),
+      dataAccess: (await db.all('SELECT connector, op, tables, rows, at FROM data_log WHERE project = ? AND user_id = ? ORDER BY at DESC LIMIT 5000', a.project, u.id)).map((x) => ({ connector: x.connector, op: x.op, tables: x.tables, rows: x.rows, at: x.at })),
+    };
+    await audit(a, 'export person', u.id);
+    res.setHeader('Content-Disposition', `attachment; filename="liquid-${a.project}-${u.id.replace(/[^\w.-]/g, '_')}.json"`);
+    return out;
+  });
+  r.delete('/v1/admin/users/:id', async (req, res, { params, url }) => {
+    const a = authAdmin(req, url); const u = await personFor(a, params.id);
+    for (const run of await db.all("SELECT id FROM runs WHERE project = ? AND user_id = ? AND status IN ('queued','running','waiting')", a.project, u.id)) await runs.cancel(run.id).catch(() => {});
+    const own = await db.all("SELECT id FROM changes WHERE project = ? AND user_id = ? AND scope = 'user'", a.project, u.id);
+    // Before anything is removed: the changes whose health this person reported (their page snapshots may hold what
+    // was on their screen; a snapshot is only a repair aid and is taken again at the next report).
+    const reported = (await db.all('SELECT DISTINCT h.change_id FROM health h JOIN changes c ON c.id = h.change_id WHERE c.project = ? AND h.user_id IN (?, ?)', a.project, u.id, `check:${u.id}`)).map((x) => x.change_id);
+    const ownIds = own.map((c) => c.id);
+    for (const cid of new Set([...ownIds, ...reported])) await db.run('DELETE FROM snapshots WHERE change_id = ?', cid);
+    for (const cid of ownIds) await db.run('DELETE FROM health WHERE change_id = ?', cid);
+    for (const cid of reported) await db.run('DELETE FROM health WHERE change_id = ? AND user_id IN (?, ?)', cid, u.id, `check:${u.id}`);
+    for (const c of own) { await functions.unschedule(c.id).catch(() => {}); await changes.remove(c.id); }
+    await db.tx(async (q) => {
+      for (const t of ['store', 'hidden', 'runs', 'requests', 'notifications', 'outbox', 'fn_runs', 'presence']) await q.run(`DELETE FROM ${t} WHERE project = ? AND user_id = ?`, a.project, u.id);
+      await q.run("UPDATE data_log SET user_id = 'erased' WHERE project = ? AND user_id = ?", a.project, u.id);
+      await q.run("UPDATE changes SET user_id = 'erased' WHERE project = ? AND user_id = ? AND scope = 'global'", a.project, u.id);
+      await q.run('DELETE FROM users WHERE project = ? AND id = ?', a.project, u.id);
+    });
+    await audit(a, 'erase person', u.id, { changes: own.length });
+    return { ok: true, erased: u.id, changes: own.length };
+  });
   r.get('/v1/admin/users', async (req, res, { url }) => { const a = authAdmin(req, url); const [tu, args] = tq(a, 'u.tenant'); return { users: await db.all(`SELECT u.*, (SELECT COUNT(*) FROM changes c WHERE c.project = u.project AND c.user_id = u.id AND c.status != 'draft' AND c.scope = 'user') AS changes FROM users u WHERE u.project = ?${tu} ORDER BY last_seen DESC LIMIT 500`, a.project, ...args) }; });
   r.get('/v1/admin/audit', async (req, res, { url }) => { const a = authAdmin(req, url); return { entries: (await db.all("SELECT value FROM kv WHERE key LIKE ? ESCAPE '\\' ORDER BY key DESC LIMIT 300", `audit:${a.project.replace(/[\\%_]/g, '\\$&')}:%`)).map((x) => pj(x.value)).filter((e) => e && (!a.tenant || e.tenant === a.tenant)) }; });
   r.get('/v1/admin/status', async (req, res, { url }) => {
@@ -742,7 +835,11 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
   // Who may change them: the admin token always. An owner only for their own project, only when their identity is
   // verified (or Liquid is reachable from this machine alone), never in a multi-tenant app (that is the operator's
   // call), and never the endpoint or headers, which decide where prompts and keys are sent.
+  // With settings locked (ai.locked, LIQUID_SETTINGS_LOCKED=1) the AI provider comes from configuration only, for
+  // teams that manage it as code: the dashboard shows it and can test it, nobody can change it there.
+  const settingsLocked = () => !!(cfg.ai && cfg.ai.locked);
   const authSettings = (req, url, body = {}) => {
+    if (settingsLocked()) throw new HttpError(403, 'AI settings are managed in configuration on this server (settings are locked)');
     const a = authAdmin(req, url);
     if (a.admin) return a;
     if (a.tenant) throw new HttpError(403, 'In a multi-tenant app only the admin token can change the AI provider');
@@ -809,7 +906,8 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
       effective: { provider: ai.provider, label: preset ? preset.label : ai.provider, model: ai.model || '', effort: pc.ai.effort || null, baseUrl: ai.baseUrl || '', authHeader: pc.ai.authHeader || '', maxConcurrent: pc.ai.maxConcurrent, budgetPerUserPerDayUsd: pc.ai.budgetPerUserPerDayUsd, budgetPerProjectPerDayUsd: pc.ai.budgetPerProjectPerDayUsd || null, requestTimeoutMs: pc.ai.requestTimeoutMs || null, prices: pc.ai.prices || null, maxTokens: pc.ai.maxTokens || null, headers: pc.ai.headers ? Object.keys(pc.ai.headers) : [], keySet: !!ai.apiKey, keySource, source: pc.ai.aiSource === 'dashboard' ? 'dashboard' : 'config file', problem: providerOverride ? null : aiSetupProblem(pc.ai) },
       saved: { project: settings.describeAi(project), server: settings.describeAi(SERVER_SCOPE) },
       configFile: { provider: pcBase.ai.provider || 'auto', model: pcBase.ai.model || '', effort: pcBase.ai.effort || null },
-      settingsKeyFromEnv: !!process.env.LIQUID_SETTINGS_KEY,
+      settingsKeyFromEnv: !!(process.env.LIQUID_SETTINGS_KEY || process.env.LIQUID_SETTINGS_KEYS),
+      locked: settingsLocked(),
     };
   }
   // A draft (unsaved form) on top of what is in effect; a key is only reused for the same provider and endpoint.
@@ -865,8 +963,39 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
     const rows = await db.all(`SELECT l.*, u.name AS user_name, c.title AS change_title FROM data_log l LEFT JOIN users u ON u.project = l.project AND u.id = l.user_id LEFT JOIN changes c ON c.id = l.change_id WHERE l.project = ?${tu} ORDER BY l.at DESC LIMIT 200`, a.project, ...args);
     return { log: rows.map((x) => ({ id: x.id, connector: x.connector, op: x.op, tables: x.tables ? x.tables.split(',') : [], rows: x.rows, ms: x.ms, userId: x.user_id, userName: x.user_name, changeId: x.change_id, changeTitle: x.change_title, source: x.source, dryRun: !!x.dry_run, ok: !!x.ok, error: x.error, at: x.at })) };
   });
+  // ---------- background jobs ----------
+  // Owner requests that can take minutes (Insights, a check run on this server) answer at once with a job id when
+  // asked to ({ "async": true } or "Prefer: respond-async"), so no proxy timeout cuts them off; any server then
+  // answers GET /v1/admin/jobs/:id from the database until the result is in.
+  const runningJobs = new Map();
+  async function startJob(a, kind, input, fn) {
+    const id = uid('job_');
+    await db.run('INSERT INTO jobs (id, project, tenant, kind, status, input, created_by, instance_id, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', id, a.project, a.tenant || null, kind, 'running', JSON.stringify(input || {}).slice(0, 20000), a.userId || 'admin', cluster.id, now());
+    const p = (async () => {
+      try {
+        const result = await fn();
+        await db.run("UPDATE jobs SET status = 'done', result = ?, finished_at = ? WHERE id = ? AND status = 'running'", JSON.stringify(result ?? null), now(), id);
+      } catch (e) {
+        await db.run("UPDATE jobs SET status = 'error', error = ?, finished_at = ? WHERE id = ? AND status = 'running'", String((e && e.message) || e).slice(0, 2000), now(), id).catch(() => {});
+      }
+    })();
+    runningJobs.set(id, p); p.finally(() => runningJobs.delete(id));
+    return { jobId: id, status: 'running' };
+  }
+  const wantsJob = (req, body) => !!(body && body.async === true) || /respond-async/i.test(String(req.headers.prefer || ''));
+  r.get('/v1/admin/jobs/:id', async (req, res, { params, url }) => {
+    const a = authAdmin(req, url);
+    const row = await db.get('SELECT * FROM jobs WHERE id = ? AND project = ?', params.id, a.project);
+    if (!row || (a.tenant && row.tenant !== a.tenant)) throw new HttpError(404, 'No such job');
+    return { id: row.id, kind: row.kind, status: row.status, result: pj(row.result, null), error: row.error || null, startedAt: row.started_at, finishedAt: row.finished_at || null };
+  });
+
   r.post('/v1/admin/insights', async (req, res, { url }) => {
-    const a = authAdmin(req, url); const [tc, tcArgs] = tq(a, 'c.tenant'); const [tu, tuArgs] = tq(a, 'u.tenant');
+    const a = authAdmin(req, url); const body = await readJson(req).catch(() => ({}));
+    if (wantsJob(req, body)) { res.statusCode = 202; return startJob(a, 'insights', {}, () => insights(a)); }
+    return insights(a);
+  });
+  async function insights(a) { const [tc, tcArgs] = tq(a, 'c.tenant'); const [tu, tuArgs] = tq(a, 'u.tenant');
     const kept = await db.all(`SELECT c.title, c.intent, c.summary, c.scope FROM changes c WHERE c.project = ? AND c.status != 'draft'${tc} ORDER BY c.created_at DESC LIMIT 150`, a.project, ...tcArgs);
     const reqs = await db.all(`SELECT q.text, q.status FROM requests q LEFT JOIN users u ON u.project = q.project AND u.id = q.user_id WHERE q.project = ?${tu} ORDER BY q.created_at DESC LIMIT 150`, a.project, ...tuArgs);
     const asked = await db.all(`SELECT r.prompt, r.status FROM runs r LEFT JOIN users u ON u.project = r.project AND u.id = r.user_id WHERE r.project = ? AND r.kind = 'generate' AND r.prompt != ''${tu} ORDER BY r.started_at DESC LIMIT 200`, a.project, ...tuArgs);
@@ -880,14 +1009,44 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
     if (result.error) throw new HttpError(502, result.error);
     if (result.costUsd) await db.run('INSERT INTO runs (id, project, user_id, kind, prompt, status, events, cost_usd, turns, started_at, finished_at, model, instance_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', uid('run_'), a.project, a.userId || 'admin', 'insights', '', 'answered', '[]', result.costUsd, result.turns || 1, now(), now(), resolveAi(pc.ai).model, cluster.id).catch(() => {});
     return { text: result.finalText };
+  }
+  // ---------- liquid check ----------
+  // Short sessions for the people whose changes a check loads pages as.
+  const mintCheckSession = async (project, userId) => { const u = (await userRow(project, userId)) || {}; return signJwt({ p: project, u: userId, o: u.owner ? 1 : 0, ...(u.tenant ? { t: u.tenant } : {}) }, sessionSecret, { expiresIn: 3600 }); };
+  const checkRepair = async (c, userId, context, reason, details) => runs.startRepair({ change: await changes.get(c.id), reporter: (await userRow(c.project, userId)) || { id: userId, name: userId }, context, reason, details });
+  let checksRunning = 0;
+  const checkDeps = (a) => ({ project: a.project, db, changes, mintSession: mintCheckSession, startRepair: checkRepair, tenant: a.tenant || null });
+  // The CLI runs the browser itself (in CI, where Playwright is): it asks for the plan, loads the pages, and sends
+  // the results back. A plan holds sessions for other people, so only the admin token may ask for one.
+  r.post('/v1/admin/check/plan', async (req, res, { url }) => {
+    const a = authAdmin(req, url); const body = await readJson(req).catch(() => ({}));
+    if (!a.admin) throw new HttpError(403, 'Planning a check needs the admin token');
+    const { planCheck } = await import('./check.js');
+    return planCheck({ ...checkDeps(a), users: Array.isArray(body.users) ? body.users.map(String) : null });
   });
+  r.post('/v1/admin/check/results', async (req, res, { url }) => {
+    const a = authAdmin(req, url); const body = await readJson(req, 16 * 1024 * 1024);
+    if (!a.admin) throw new HttpError(403, 'Recording a check needs the admin token');
+    const { recordCheck } = await import('./check.js');
+    audit(a, 'check', `${(body.results || []).length} results${body.repair ? ', with repairs' : ''}`);
+    return recordCheck({ ...checkDeps(a), results: Array.isArray(body.results) ? body.results.slice(0, 5000) : [] });
+  });
+  // Or everything here, on the Liquid server (needs Playwright installed next to it), as a job when asked.
   r.post('/v1/admin/check', async (req, res, { url }) => {
     const a = authAdmin(req, url); const body = await readJson(req);
-    const { runCheck } = await import('./check.js');
-    const mintSession = async (project, userId) => { const u = (await userRow(project, userId)) || {}; return signJwt({ p: project, u: userId, o: u.owner ? 1 : 0, ...(u.tenant ? { t: u.tenant } : {}) }, sessionSecret, { expiresIn: 3600 }); };
-    const startRepair = async (c, userId, context, reason, details) => runs.startRepair({ change: await changes.get(c.id), reporter: (await userRow(c.project, userId)) || { id: userId, name: userId }, context, reason, details });
+    const { runCheck, loadPlaywright } = await import('./check.js');
+    await loadPlaywright();
     const server = `http://${req.socket.localAddress && req.socket.localAddress.includes(':') ? `[${req.socket.localAddress}]` : req.socket.localAddress || '127.0.0.1'}:${req.socket.localPort}${base}`;
-    return await runCheck({ server, project: a.project, baseUrl: body.url, db, changes, mintSession, startRepair, users: body.users, repair: !!body.repair, headless: body.headless !== false });
+    if (!body.url) throw new HttpError(400, 'Pass the URL of the running app to check, e.g. --url http://localhost:3000');
+    // One browser-driven check at a time on each server (they start Chromium); CI runs its own browser instead.
+    if (checksRunning >= 1) throw new HttpError(429, 'A check is already running on this server; try again when it finishes, or run liquid check with Playwright installed where it runs');
+    const go = async () => {
+      checksRunning++;
+      try { return await runCheck({ ...checkDeps(a), server, baseUrl: body.url, users: Array.isArray(body.users) ? body.users.map(String) : null, repair: !!body.repair, headless: body.headless !== false }); }
+      finally { checksRunning--; }
+    };
+    if (wantsJob(req, body)) { res.statusCode = 202; return startJob(a, 'check', { url: body.url, repair: !!body.repair }, go); }
+    return go();
   });
 
   // ---------- static ----------
@@ -924,13 +1083,37 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
   const allOrigins = Array.from(new Set([...(cfg.origins || []), ...Object.values(cfg.projects || {}).flatMap((p) => (p && p.origins) || [])]));
   const corsOpts = { credentials: !!(cfg.cors && cfg.cors.credentials) };
 
+  // A request id from the proxy in front (X-Request-Id) or a new one: echoed back, and in error logs and replies.
+  const ridOf = (req) => { const h = String(req.headers['x-request-id'] || req.headers['x-correlation-id'] || ''); return /^[\w.:@/+=-]{1,128}$/.test(h) ? h : crypto.randomUUID(); };
+  const accessLog = /^(1|true|yes|on)$/i.test(process.env.LIQUID_ACCESS_LOG || '');
+  const metricsOpen = () => !!(cfg.metrics && cfg.metrics.public);
+  const metricsToken = process.env.LIQUID_METRICS_TOKEN || (cfg.metrics && cfg.metrics.token) || null;
+  async function serveMetrics(req, res) {
+    const t = bearer(req);
+    if (!metricsOpen() && !isAdminToken(t) && !(metricsToken && t && safeEqual(t, metricsToken))) { send(res, 401, { error: 'Metrics need the admin token, LIQUID_METRICS_TOKEN, or metrics.public' }); return; }
+    res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(await metrics.render());
+  }
   const handler = async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     // Served under a prefix (/liquid…) by the app's own proxy, or at the root; both work.
     let pathname = url.pathname;
     if (base && (pathname === base || pathname.startsWith(`${base}/`))) pathname = pathname.slice(base.length) || '/';
+    const rid = ridOf(req); res.setHeader('X-Request-Id', rid); req.liquidRequestId = rid;
+    const t0 = performance.now(); let route = 'other';
+    let counted = false;
+    const count = () => {
+      if (counted) return; counted = true;
+      const status = res.writableFinished || res.headersSent ? res.statusCode : 499; const secs = (performance.now() - t0) / 1000;
+      mHttp.inc({ method: req.method, route, status: String(status) }); mHttpTime.observe({ route }, secs);
+      if (accessLog && log.event) log.event('info', 'request', { method: req.method, path: pathname, route, status, ms: Math.round(secs * 1000), requestId: rid, ip: req.socket.remoteAddress });
+    };
+    // "finish" when the response went out; "close" also covers event streams and requests the client gave up on (499)
+    res.once('finish', count); res.once('close', count);
     try {
+      if (pathname === '/metrics' && (req.method === 'GET' || req.method === 'HEAD')) { route = '/metrics'; await serveMetrics(req, res); return; }
       const isPublicAsset = /^\/(liquid(\.min)?\.m?js(\.map)?)$/.test(pathname) || pathname.startsWith('/v1/code/') || pathname.startsWith('/fonts/') || pathname === '/health' || pathname === '/ready';
+      route = isPublicAsset ? (pathname.startsWith('/v1/code/') ? '/v1/code/:id' : pathname === '/health' || pathname === '/ready' ? pathname : 'asset') : pathname.startsWith('/dashboard') || pathname === '/' ? 'dashboard' : 'not_found';
       if (isPublicAsset) res.setHeader('Access-Control-Allow-Origin', '*');
       else if (!sameOrigin(req) && !cors(req, res, allOrigins, corsOpts)) { send(res, 403, { error: `Origin ${req.headers.origin} is not allowed. Add it to "origins" in liquid.config (or LIQUID_ORIGINS).` }); return; }
       if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
@@ -964,18 +1147,20 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
         if (html) { send(res, 200, html, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache', 'X-Frame-Options': 'DENY' }); return; }
       }
       const m = r.match(req.method, pathname);
+      if (m && m.pattern) route = m.pattern;
       if (!m) { send(res, 404, { error: 'Not found' }); return; }
       if (m.methodNotAllowed) { send(res, 405, { error: 'Method not allowed' }); return; }
       const out = await m.handler(req, res, { params: m.params, url });
-      if (out !== undefined && !res.headersSent) send(res, 200, out);
+      if (out !== undefined && !res.headersSent) send(res, res.statusCode && res.statusCode !== 200 ? res.statusCode : 200, out);
     } catch (e) {
       const status = e.status || 500;
-      if (status >= 500) log.error('[liquid]', req.method, pathname, e);
-      if (!res.headersSent) send(res, status, { error: status >= 500 && !(e instanceof HttpError) ? 'Server error' : e.message || 'Server error' });
+      if (status >= 500) { if (log.json && log.event) log.event('error', 'request failed', { method: req.method, path: pathname, requestId: rid, error: String((e && e.stack) || e) }); else log.error('[liquid]', req.method, pathname, `(request ${rid})`, e); }
+      if (!res.headersSent) send(res, status, { error: status >= 500 && !(e instanceof HttpError) ? 'Server error' : e.message || 'Server error', ...(status >= 500 ? { requestId: rid } : {}) });
       else try { res.end(); } catch (_) {}
     }
   };
 
+  let metricsServer = null;
   const server = http.createServer(handler);
   // Longer than the idle timeouts of common load balancers (AWS ALB 60 s), so they never reuse a connection Node closed.
   server.keepAliveTimeout = Number(process.env.LIQUID_KEEPALIVE_MS) || 65000;
@@ -989,6 +1174,18 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
     get accepting() { return accepting; },
     listen(port = cfg.port, host = cfg.host) {
       boundHost = host;
+      // Metrics on a port of their own (LIQUID_METRICS_PORT), open to whoever can reach it: for scrapers inside the
+      // cluster, kept off the public ingress.
+      const mPort = Number(process.env.LIQUID_METRICS_PORT || (cfg.metrics && cfg.metrics.port)) || 0;
+      if (mPort && !metricsServer) {
+        metricsServer = http.createServer(async (req, res) => {
+          if (new URL(req.url, 'http://x').pathname !== '/metrics') { res.writeHead(404); res.end(); return; }
+          res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(await metrics.render());
+        });
+        metricsServer.on('error', (e) => { log.warn(`[liquid] metrics port ${mPort} unavailable: ${e.message}`); metricsServer = null; });
+        metricsServer.listen(mPort, host);
+      }
       return new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, () => { server.off('error', reject); const h = host === '0.0.0.0' || host === '::' ? 'localhost' : host.includes(':') ? `[${host}]` : host; resolve(`http://${h}:${server.address().port}${base}`); }); });
     },
     // Graceful: report not-ready, give the load balancer a moment to notice (LIQUID_SHUTDOWN_DELAY_MS), let requests
@@ -1002,8 +1199,11 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
       const closed = new Promise((r2) => server.close(() => r2()));
       if (server.closeIdleConnections) server.closeIdleConnections();
       await runs.stopAll();
+      if (runningJobs.size) await db.run("UPDATE jobs SET status = 'error', error = 'Interrupted: the Liquid server restarted', finished_at = ? WHERE status = 'running' AND instance_id = ?", now(), cluster.id).catch(() => {});
       let timer; await Promise.race([closed, new Promise((r2) => { timer = setTimeout(r2, timeoutMs); timer.unref(); })]); clearTimeout(timer);
       for (const s of sockets) s.destroy();
+      if (metricsServer) { metricsServer.close(); metricsServer = null; }
+      metrics.close();
       await cluster.close();
       await data.closeAll();
       await db.close();

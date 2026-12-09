@@ -127,6 +127,23 @@ await t('an expired or revoked session is renewed by itself; requests carry on',
   await p.close();
 });
 
+await t('a multi-page app: navigations in a tab reuse one session instead of signing in on every page', async () => {
+  const p = await ctx.newPage();
+  let sessions = 0; p.on('request', (r) => { if (r.method() === 'POST' && r.url().endsWith('/v1/session')) sessions++; });
+  await p.goto(`${APP}/same-origin`); await ready(p);
+  for (let i = 0; i < 3; i++) { await p.reload(); await ready(p); }
+  assert.equal(sessions, 1, `one sign-in for four page loads (saw ${sessions})`);
+  // reused for ten minutes at most, so changes of role or tenant arrive soon
+  await p.evaluate(() => { const k = Object.keys(sessionStorage).find((x) => x.startsWith('liquid:session:')); const v = JSON.parse(sessionStorage.getItem(k)); v.at -= 11 * 60000; sessionStorage.setItem(k, JSON.stringify(v)); });
+  await p.reload(); await ready(p);
+  assert.equal(sessions, 2, 'a session older than ten minutes is not reused');
+  // another person in the same tab gets a session of their own
+  await p.evaluate(() => window.Liquid.identify({ id: 'quinn', name: 'Quinn' }));
+  await p.waitForFunction(() => window.Liquid.core.state.user && window.Liquid.core.state.user.id === 'quinn', null, { timeout: 10000 });
+  assert.equal(sessions, 3);
+  await p.close();
+});
+
 await t('a network that holds back event streams: Liquid notices and polls; a request still completes', async () => {
   const p = await ctx.newPage();
   await p.goto(`${APP}/blocked-streams`); await ready(p);
@@ -158,6 +175,10 @@ await t('an adapter that passes server: undefined keeps the script tag\'s server
   assert.equal(await p.evaluate(() => window.Liquid.core.settings.server), `${APP}/liquid`);
   await p.evaluate(() => window.Liquid.destroy());
   assert.equal(await p.evaluate(() => !!document.querySelector('liquid-widget')), false, 'destroy() removes everything');
+  // and nothing brings it back: dialog, details and fullscreen events, the shortcut, the placement timer
+  await p.evaluate(() => { for (const type of ['close', 'toggle', 'fullscreenchange']) document.dispatchEvent(new Event(type)); });
+  await p.keyboard.press('Alt+L'); await p.waitForTimeout(1300);
+  assert.equal(await p.evaluate(() => !!document.querySelector('liquid-widget')), false, 'it stays gone');
   await p.close();
 });
 

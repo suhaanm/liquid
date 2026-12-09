@@ -1,6 +1,6 @@
 {
   "name": "useliquid",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Let each person reshape your web app by asking. A script tag adds an AI command bar; changes apply live, are tested in the browser, and stay personal until the owner ships them.",
   "keywords": [
     "ai",

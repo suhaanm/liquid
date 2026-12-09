@@ -16,7 +16,7 @@ function hostAllowed(u, allowHosts) {
   });
 }
 
-export function createFunctions({ db, changes, cfgFor, pushUser, data = null, personOf = null, cluster = null, log = console }) {
+export function createFunctions({ db, changes, cfgFor, pushUser, data = null, personOf = null, cluster = null, onRun = null, log = console }) {
   const jobs = new Map(); // `${changeId}:${fn}` -> { job, signature }
 
   function secretsFor(cfg, host) {
@@ -239,6 +239,7 @@ export function createFunctions({ db, changes, cfgFor, pushUser, data = null, pe
     const person = personOf ? await personOf(project, userId) : null;
     const host = makeHost({ project, user, person, owner, changeId: changeId || 'test', changeTitle: c ? c.title : 'Test', dryRun: dryRun || trigger === 'preview', captured });
     const r = await runFunction({ code: fnCode, name, input, user, change: { id: changeId, title: c ? c.title : '' }, host, limits: cfg.functions.limits || {} });
+    if (onRun) { try { onRun({ trigger, ok: r.ok, ms: r.ms, dryRun: !!dryRun }); } catch (_) {} }
     if (!dryRun) {
       await db.run('INSERT INTO fn_runs (id, project, user_id, change_id, name, trigger, status, ms, logs, error, result, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         uid('fnr_'), project, userId, changeId, name, trigger, r.ok ? 'ok' : 'error', r.ms, j(r.logs), r.error || null, r.ok ? j(r.result)?.slice(0, 4000) : null, now());

@@ -213,7 +213,8 @@ await step('data connector: the change reads data in the browser and a server fu
 await step('offline: changes still apply from cache when the server is unreachable', async () => {
   await page.route(`${SERVER}/v1/**`, (route) => route.abort());
   await page.reload();
-  await page.locator('td.lq-gbp, tr.lq-big').first().waitFor({ timeout: 8000 });
+  try { await page.locator('td.lq-gbp, tr.lq-big').first().waitFor({ timeout: 8000 }); }
+  catch (e) { throw new Error(`${e.message.split('\n')[0]}\n      runtime: ${await page.evaluate(() => JSON.stringify(window.Liquid && window.Liquid.core ? { changes: window.Liquid.core.changes().map((c) => [c.title, c.status, c.enabled]), runtime: window.Liquid.core.runtime.list().map((x) => [x.title, x.state, (x.errors || []).map((er) => er.message).join('|').slice(0, 200)]), exec: window.Liquid.core.execUsed, url: location.href, big: document.querySelectorAll('tr.lq-big').length, bigVisible: Array.from(document.querySelectorAll('tr.lq-big')).filter((r) => r.getClientRects().length).length, gbp: document.querySelectorAll('td.lq-gbp').length, rows: document.querySelectorAll('tr').length, sample: Array.from(document.querySelectorAll('table tbody tr')).slice(0, 3).map((tr) => [tr.className, Array.from(tr.children).map((c) => (c.hasAttribute('data-liquid') ? '*' : '') + c.textContent.trim().slice(0, 14))]), tables: document.querySelectorAll('table').length } : 'no Liquid'))}`); }
   await page.unroute(`${SERVER}/v1/**`);
 });
 await step('no unexpected console errors in the host page', async () => {

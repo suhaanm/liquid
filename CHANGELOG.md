@@ -5,6 +5,45 @@ and versions follow [Semantic Versioning](https://semver.org/) (while in 0.x, mi
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-09
+
+Liquid inside complex apps and large, multi-server deployments.
+
+### Added
+
+- **The widget over the app's own overlays**: while a modal `<dialog>` or fullscreen element is open Liquid moves inside it
+  (into the top layer where popovers are supported), it follows focus traps (Radix/shadcn, MUI, Headless UI, Bootstrap,
+  focus-trap, react-focus-lock) into their container, and its clicks, keys, focus and scrolling never reach the app, so
+  typing in Liquid no longer triggers the app's shortcuts or closes the dialog being changed. Tested on real shadcn-admin
+  and Material Kit dialogs.
+- **`liquid check` in CI runs its browser on the CI machine**: the server plans and records (`/v1/admin/check/plan`,
+  `/v1/admin/check/results`), so it needs no browser and no request runs long. `--on-server` runs it on the server instead.
+- **Background jobs** for owner requests that take minutes (Insights, a server-side check): `{ "async": true }` or
+  `Prefer: respond-async` returns a job id; `GET /v1/admin/jobs/:id` answers from any server.
+- **Prometheus metrics** at `/metrics` (admin token, `LIQUID_METRICS_TOKEN`, `LIQUID_METRICS_PUBLIC` or a port of its own),
+  **request ids** (`X-Request-Id`, in error replies and logs) and an optional access log (`LIQUID_ACCESS_LOG`).
+- **A cap on AI requests across servers**: `ai.maxConcurrentTotal` / `LIQUID_MAX_CONCURRENT_TOTAL`.
+- **Server-side redaction** (`privacy.redact` / `LIQUID_REDACT`) of emails, phones, card numbers, SSNs, IBANs, IPs, tokens
+  or your own patterns in everything the AI sees from the page and from data; tokens are redacted by default.
+- **A person's data**: export (`GET /v1/admin/users/:id/export`) or erase (`DELETE /v1/admin/users/:id`), also on the
+  dashboard's People page, with audit entries.
+- **Settings key rotation** (`LIQUID_SETTINGS_KEYS=new,old`, re-encrypted on start) and **AI settings locked to
+  configuration** (`ai.locked` / `LIQUID_SETTINGS_LOCKED`).
+- The agent's code tools on large monorepos: complete file lists from git (honouring `.gitignore`, up to 200,000 files),
+  ripgrep when installed (now in the Docker image), and reads that never block the server.
+- `ghcr.io/suhaanm/liquid:slim`, an image without the cloud SDKs.
+- Translated labels reach every word the widget shows, with `{placeholders}` for messages with values; `data-dir="rtl"`.
+- Offices behind one NAT address: the pages of a tab reuse one session instead of signing in on every page load, the
+  per-address sign-in ceiling is far higher (1200 a minute), and a per-person limit (`limits.sessionsPerMinutePerUser`)
+  protects each account.
+
+### Fixed
+
+- The agent's file listing and search stopped after the first 4,000 files, missing most of a large repository.
+- Placeholders, tooltips and several messages ignored `labels`.
+- `ctx.table().addColumn(…, { before: 0 })` put the column at the end of rows instead of the start.
+- Page snapshots saved for repairs had no retention; they are kept 30 days now (`retention.snapshotsDays`).
+
 ## [0.2.0] - 2026-12-08
 
 Liquid for large, real-world deployments and stacks.
@@ -94,6 +133,7 @@ First public release.
 - Server configuration through environment variables alone (`LIQUID_ORIGINS`, `LIQUID_IDENTITY`, `LIQUID_OWNERS`,
   `LIQUID_PROJECT`), and `https://*.example.com` origin patterns.
 
-[Unreleased]: https://github.com/suhaanm/liquid/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/suhaanm/liquid/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/suhaanm/liquid/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/suhaanm/liquid/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/suhaanm/liquid/releases/tag/v0.1.0

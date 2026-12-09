@@ -31,10 +31,17 @@ same options in camelCase, or pass them to `Liquid.init(options)` when bundling 
 | `data-orb="false"` | `orb` | no floating button; the shortcut and `Liquid.open()` still work (open it from your own menu) |
 | `data-widget="false"` | `widget` | no UI at all: changes still apply |
 | `data-z-index` | `zIndex` | if something of yours must sit above the widget |
-| `data-labels='{"Keep":"Behalten"}'` | `labels` | rename or translate any of the widget's words, by their English text |
+| `data-labels='{"Keep":"Behalten"}'` | `labels` | rename or translate any of the widget's words, by their English text (every word it shows, tooltips and messages included; messages with values use `{names}`, e.g. `"Building it on {branch}"`) |
+| `data-dir="rtl"` | `dir` | right-to-left; automatic on an RTL page that gives Liquid its own labels |
 | `data-exclude="/checkout/**,/admin/billing"` | `exclude` | routes where Liquid stays out of the way entirely (no orb, no changes) |
 | `data-fonts` | `fonts` | Liquid loads Geist from its server except where the page's Content-Security-Policy would block it; `true`/`false` overrides |
 | `data-frames="true"` | `frames` | show the widget inside an iframe whose parent page also runs Liquid (off by default; no double orb) |
+
+The widget stays usable over the app's own overlays: while a modal `<dialog>` or a fullscreen element is open it moves
+inside it (and into the browser's top layer), it follows focus traps (Radix/shadcn, MUI, Headless UI, Bootstrap,
+focus-trap, react-focus-lock) into their container, and its clicks, keys, focus and scrolling never reach the app. So
+typing in Liquid never triggers the app's keyboard shortcuts, and clicking it never closes the dialog being changed;
+Escape in Liquid closes Liquid only.
 
 ## Privacy and strict pages
 

@@ -52,7 +52,9 @@ With PostgreSQL, run as many Liquid servers as you need. No sticky sessions: any
   firing is claimed in the database first); cleanup and retention run on one server at a time.
 - If a server dies mid-request, another marks its runs as interrupted within a minute.
 - Servers talk through the database, instantly with LISTEN/NOTIFY, or by polling every second if that is unavailable.
-- `ai.maxConcurrent` and the API rate limits count per server.
+- `ai.maxConcurrent` and the API rate limits count per server; `ai.maxConcurrentTotal` (`LIQUID_MAX_CONCURRENT_TOTAL`)
+  caps requests running across all servers and projects, to stay inside the AI provider's rate limits.
+- Long owner requests (Insights, a check run on the server) are background jobs that any server can report on.
 - `GET /v1/admin/status` (admin token) lists the servers that are up.
 
 ## Option A: one container with a volume
@@ -75,8 +77,9 @@ needs it too, if it signs them), `LIQUID_SETTINGS_KEY` encrypts the API keys you
 For anything beyond variables (data connectors, capabilities, several projects), mount a config file:
 `-v "$PWD/liquid.config.json:/app/liquid.config.json:ro"`. The image is built from the [Dockerfile](../Dockerfile); it
 runs as a non-root user under `tini`, includes git (for `source.repository`) and the cloud clients for Bedrock, Vertex
-AI, Foundry and Claude Platform on AWS (build your own without them, about 70 MB smaller, with
-`docker build --build-arg CLOUD_SDKS= .`), and works with a read-only root filesystem (writable `/data` and `/tmp`).
+AI, Foundry and Claude Platform on AWS (`ghcr.io/suhaanm/liquid:slim` leaves them out and is about 70 MB smaller; or build
+it with `docker build --build-arg CLOUD_SDKS= .`), plus ripgrep for fast code search, and works with a read-only root
+filesystem (writable `/data` and `/tmp`).
 
 ## Option B: PostgreSQL and several servers
 
@@ -185,8 +188,44 @@ Cloudflare, nothing extra is needed. The dashboard is served by Liquid itself an
 - Old records are deleted on a schedule (`retention` in [Configuration](configuration.md)); kept changes never are.
 - Rate limits protect the public API (`limits`), and daily budgets cap AI spend per person and per app.
 - A token set in the environment is never printed to the logs.
-- A few owner requests take a while: `liquid check` (it loads every changed page in a browser) and the dashboard's Insights
-  can run for a minute or more. Behind a proxy with a short timeout, run `liquid check` against Liquid's own address.
+- Every response carries an `X-Request-Id` (the one your proxy sent, or a new one); server errors include it in the reply
+  and the log. `LIQUID_ACCESS_LOG=1` logs every request (method, route, status, time, request id).
+- Owner requests that take minutes run as background jobs (Insights; `liquid check` on the server), and `liquid check` in CI
+  runs its browser on the CI machine, so no request outlives a proxy's timeout.
+
+## Metrics
+
+`GET /metrics` serves Prometheus metrics: requests by route and status with their durations, agent runs by kind and
+outcome, AI spend and tokens, server function runs, open event streams, queued and active runs, background jobs, how many
+servers are up, whether the database answers and whether servers reach each other instantly, plus memory and event loop
+delay. Counters are per server (Prometheus adds them up); route labels are patterns, never ids.
+
+- Scrape it with the admin token, a token of its own (`LIQUID_METRICS_TOKEN`, or `metrics.token`), or openly with
+  `LIQUID_METRICS_PUBLIC=1` when only your network can reach Liquid.
+- Or on a port of its own that stays off the public ingress: `LIQUID_METRICS_PORT=9464` (no token there).
+
+```yaml
+# Prometheus
+scrape_configs:
+  - job_name: liquid
+    authorization: { credentials: <LIQUID_METRICS_TOKEN> }
+    static_configs: [{ targets: ['liquid:4400'] }]
+```
+
+## Keys, settings as code, and privacy
+
+- **Rotating the settings key**: list the new key first and the old one after, `LIQUID_SETTINGS_KEYS=new,old`. Saved API
+  keys are re-encrypted with the new key when Liquid starts; then drop the old one. Setting a key for the first time works
+  the same way (keys saved before are moved to it).
+- **AI settings managed as code**: `LIQUID_SETTINGS_LOCKED=1` (or `ai.locked: true`) makes the configuration the only
+  source. The dashboard shows the provider and can test it, and nobody can change it there.
+- **Redaction**: `privacy.redact` (or `LIQUID_REDACT=emails,phones,cards`) replaces matching values in what the AI sees from
+  the page (the page context, saved snapshots, and what the agent reads from the page and from data connectors) before
+  it is stored or sent, whatever version of `liquid.js` the browser runs. Rules: `emails`, `phones`, `cards` (only numbers
+  that pass the card checksum), `ssns`, `ibans`, `ips`, `tokens` (on by default) and your own patterns. See
+  [Security](security.md).
+- **Access and deletion requests**: export or erase one person's data from the People page, or with
+  `GET /v1/admin/users/:id/export` and `DELETE /v1/admin/users/:id`.
 
 ## Corporate networks
 

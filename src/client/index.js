@@ -45,6 +45,7 @@ function fromScript() {
   if (d.credentials) out.credentials = d.credentials;
   if (d.accent) out.accent = d.accent;
   if (d.lang) out.lang = d.lang;
+  if (d.dir) out.dir = d.dir;
   if (d.zIndex) out.zIndex = Number(d.zIndex);
   if (d.exclude) out.exclude = d.exclude.split(',').map((s) => s.trim()).filter(Boolean);
   if (d.network) out.network = bool(d.network);

@@ -219,17 +219,48 @@ async function cmdInit(args) {
 
 async function cmdCheck(args) {
   const { cfg } = await load(args);
-  const server = args.server || `http://localhost:${cfg.port}`;
+  const server = String(args.server || `http://localhost:${cfg.port}`).replace(/\/+$/, '');
   const tokenFile = path.join(cfg.dataDir, 'admin-token');
   const token = args.token || process.env.LIQUID_ADMIN_TOKEN || (fs.existsSync(tokenFile) ? fs.readFileSync(tokenFile, 'utf8').trim() : null);
-  if (!args.url) { console.error('Usage: liquid check --url <app-url>'); process.exit(2); }
+  if (!args.url) { console.error('Usage: liquid check --url <app-url> [--server <liquid-url>] [--on-server] [--repair] [--json]'); process.exit(2); }
   if (!token) { console.error(c.r('No admin token. Start the server once with `liquid dev`, or pass --token.')); process.exit(2); }
-  let res;
+  const project = args.project || cfg.project;
+  const users = args.users ? String(args.users).split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+  const call = async (method, p, body) => {
+    let res;
+    try { res = await fetch(`${server}${p}${p.includes('?') ? '&' : '?'}project=${encodeURIComponent(project)}`, { method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) }); }
+    catch (e) { console.error(c.r(`Cannot reach the Liquid server at ${server}: ${e.message}`)); process.exit(2); }
+    let data = null; try { data = await res.json(); } catch (_) {}
+    if (!res.ok && res.status !== 202) { const e = new Error((data && data.error) || `${p} failed (${res.status})`); e.status = res.status; throw e; }
+    return data;
+  };
+  const progress = args.json ? () => {} : (m) => process.stderr.write(c.d(`  ${m}\n`));
+  let data;
   try {
-    res = await fetch(`${server}/v1/admin/check?project=${encodeURIComponent(args.project || cfg.project)}`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ url: args.url, users: args.users ? String(args.users).split(',') : null, repair: !!args.repair }) });
-  } catch (e) { console.error(c.r(`Cannot reach the Liquid server at ${server}: ${e.message}`)); process.exit(2); }
-  const data = await res.json();
-  if (!res.ok) { console.error(c.r(data.error || `check failed (${res.status})`)); process.exit(2); }
+    // The browser runs here (in CI, where Playwright is installed) unless --on-server or Playwright is missing:
+    // the server plans who sees which pages, and records what this machine found.
+    let chromium = null;
+    if (!args.onServer && !args['on-server']) { try { const { loadPlaywright } = await import('../server/check.js'); chromium = await loadPlaywright(); } catch (_) {} }
+    if (chromium) {
+      const { executeCheck } = await import('../server/check.js');
+      const plan = await call('POST', '/v1/admin/check/plan', { users });
+      progress(`checking ${plan.targets.reduce((n, t) => n + t.changes.length, 0)} changes for ${plan.targets.length} people in a browser here`);
+      const results = await executeCheck({ plan, baseUrl: args.url, server, chromium, headless: !args.headed, repair: !!args.repair, timeoutMs: Number(args.timeout || 20000), log: progress });
+      data = await call('POST', '/v1/admin/check/results', { results, repair: !!args.repair });
+    } else {
+      // On the Liquid server, as a background job (no proxy timeout can cut it off), polled until done.
+      progress(args.onServer || args['on-server'] ? 'checking on the Liquid server' : 'Playwright is not installed here, so the check runs on the Liquid server');
+      const job = await call('POST', '/v1/admin/check', { url: args.url, users, repair: !!args.repair, async: true });
+      if (job && job.jobId) {
+        for (;;) {
+          await new Promise((r) => setTimeout(r, 1500));
+          const st = await call('GET', `/v1/admin/jobs/${job.jobId}`);
+          if (st.status === 'done') { data = st.result; break; }
+          if (st.status === 'error') throw new Error(st.error || 'the check failed');
+        }
+      } else data = job;
+    }
+  } catch (e) { console.error(c.r(e.message)); process.exit(2); }
   if (args.json) { console.log(JSON.stringify(data, null, 2)); process.exit(data.ok ? 0 : 1); }
   const icon = { ok: c.g('✓'), warning: c.y('!'), broken: c.r('✕'), crashed: c.r('✕'), error: c.r('✕'), skipped: c.d('–') };
   console.log('');

@@ -2,6 +2,7 @@
 import { z } from 'zod';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFile, spawn } from 'node:child_process';
 import { pageDom } from './pagedom.js';
 import { formatReport } from './prompt.js';
 
@@ -181,18 +182,76 @@ export function safeResolve(root, p) {
   return abs;
 }
 
-function walkFiles(root, dir = root, out = [], max = 4000) {
-  let entries = [];
-  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return out; }
-  for (const e of entries) {
-    if (out.length >= max) break;
-    const abs = path.join(dir, e.name);
-    const rel = posix(path.relative(root, abs));
-    if (SKIP_DIR.test(rel)) continue;
-    if (e.isDirectory()) walkFiles(root, abs, out, max);
-    else if (e.isFile() && !isSecretPath(rel)) out.push(rel);
+// The project's files, from git when the code is a repository (fast on monorepos, and it honours .gitignore), else
+// from a walk that skips dependency and build folders. Secret files are never listed. Cached briefly per folder,
+// read without blocking the server, and complete up to 200,000 files.
+const MAX_FILES = 200000;
+const LIST_TTL_MS = 30000;
+const lists = new Map();
+const yieldNow = () => new Promise((r) => setImmediate(r));
+function gitList(root) {
+  return new Promise((resolve) => {
+    execFile('git', ['-C', root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], { maxBuffer: 512 * 1024 * 1024, timeout: 30000, windowsHide: true }, (err, stdout) => resolve(err ? null : stdout.split('\0').filter(Boolean)));
+  });
+}
+async function walkList(root) {
+  const out = []; const stack = [''];
+  for (let n = 0; stack.length && out.length < MAX_FILES; n++) {
+    const rel = stack.pop();
+    let entries = [];
+    try { entries = await fs.promises.readdir(path.join(root, rel), { withFileTypes: true }); } catch (_) { continue; }
+    for (const e of entries) {
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (SKIP_DIR.test(r)) continue;
+      if (e.isDirectory()) stack.push(r);
+      else if (e.isFile()) out.push(r);
+    }
+    if (n % 200 === 199) await yieldNow();
   }
-  return out;
+  return out.sort();
+}
+export async function listFiles(root) {
+  const hit = lists.get(root);
+  if (hit && Date.now() - hit.at < LIST_TTL_MS) return hit.files;
+  // an empty listing (a folder git ignores, inside some enclosing repository) means: walk it instead
+  const fromGit = await gitList(root);
+  const raw = fromGit && fromGit.length ? fromGit : await walkList(root);
+  const files = raw.map(posix).filter((f) => !SKIP_DIR.test(f) && !isSecretPath(f)).slice(0, MAX_FILES);
+  lists.set(root, { at: Date.now(), files });
+  return files;
+}
+
+// ripgrep, when installed, searches large trees in a fraction of the time; it is used if it is on the PATH.
+let rgOk = null;
+function hasRipgrep() {
+  if (rgOk !== null) return Promise.resolve(rgOk);
+  return new Promise((resolve) => execFile('rg', ['--version'], { timeout: 5000, windowsHide: true }, (err) => resolve((rgOk = !err))));
+}
+function ripgrep(root, pattern, glob, max) {
+  return new Promise((resolve) => {
+    const args = ['--line-number', '--no-heading', '--color', 'never', '--ignore-case', '--hidden', '--max-columns', '400', '--max-filesize', '1M', '--max-count', '50'];
+    for (const d of ['node_modules', '.git', '.next', 'dist', 'build', '.venv', 'venv', '__pycache__', '.liquid', 'coverage', '.turbo', '.cache']) args.push('-g', `!**/${d}/**`);
+    if (glob) args.push('-g', glob);
+    args.push('-e', pattern, '--', '.');
+    const p = spawn('rg', args, { cwd: root, windowsHide: true });
+    p.stdout.setEncoding('utf8'); // characters split across chunks stay whole
+    const out = []; let buf = ''; let err = ''; let done = false;
+    const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    const timer = setTimeout(() => { p.kill(); finish({ lines: out, partial: true }); }, 15000);
+    p.stdout.on('data', (d) => {
+      buf += d; let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).replace(/^\.\//, ''); buf = buf.slice(i + 1);
+        const file = line.slice(0, line.indexOf(':'));
+        if (file && !isSecretPath(file) && !SKIP_DIR.test(file)) out.push(line.length > 300 ? `${line.slice(0, 300)}…` : line);
+        if (out.length >= max) { clearTimeout(timer); p.kill(); return finish({ lines: out }); }
+      }
+    });
+    p.stderr.on('data', (d) => { err += d; });
+    p.on('error', () => { clearTimeout(timer); finish(null); });
+    // 1 = no matches; 2 with nothing found = a pattern ripgrep can't read (it has no look-around): use the JS search
+    p.on('close', (code) => { clearTimeout(timer); finish(code === 2 && !out.length ? null : { lines: out }); });
+  });
 }
 
 function globToRegex(glob) {
@@ -212,9 +271,13 @@ export function codeTools(root) {
   return [
     {
       name: 'list_files',
-      description: 'List project files matching a glob (e.g. "src/**/*.tsx"). Skips node_modules, build output and secret files.',
+      description: 'List project files matching a glob (e.g. "src/**/*.tsx"). Honours .gitignore; skips node_modules, build output and secret files.',
       shape: { pattern: z.string() },
-      handler: async ({ pattern }) => { const re = globToRegex(pattern); const files = walkFiles(root).filter((f) => re.test(f)); return files.length ? files.slice(0, 300).join('\n') + (files.length > 300 ? `\n…${files.length - 300} more` : '') : 'No files match.'; },
+      handler: async ({ pattern }) => {
+        const re = globToRegex(pattern);
+        const files = (await listFiles(root)).filter((f) => re.test(f));
+        return files.length ? files.slice(0, 300).join('\n') + (files.length > 300 ? `\n…${files.length - 300} more (narrow the pattern)` : '') : 'No files match.';
+      },
     },
     {
       name: 'read_file',
@@ -222,30 +285,38 @@ export function codeTools(root) {
       shape: { path: z.string(), offset: z.number().optional(), limit: z.number().optional() },
       handler: async ({ path: p, offset, limit }) => {
         const abs = safeResolve(root, p);
-        const st = fs.statSync(abs);
+        const st = await fs.promises.stat(abs);
         if (st.size > 2_000_000) return 'File is too large to read.';
-        const lines = fs.readFileSync(abs, 'utf8').split('\n');
+        const lines = (await fs.promises.readFile(abs, 'utf8')).split('\n');
         const start = Math.max(0, (offset || 1) - 1); const end = Math.min(lines.length, start + (limit || 400));
         return lines.slice(start, end).map((l, i) => `${String(start + i + 1).padStart(5)}  ${l}`).join('\n') + (end < lines.length ? `\n… ${lines.length - end} more lines` : '');
       },
     },
     {
       name: 'search_code',
-      description: 'Search project files for a regular expression. Returns matching lines with file and line number.',
+      description: 'Search project files for a regular expression (case-insensitive). Returns matching lines with file and line number. Pass a glob to narrow it on large codebases.',
       shape: { pattern: z.string(), glob: z.string().optional() },
       handler: async ({ pattern, glob }) => {
-        let re; try { re = new RegExp(pattern, 'i'); } catch (e) { return `Bad regex: ${e.message}`; }
-        const g = glob ? globToRegex(glob) : null;
-        const out = [];
-        for (const f of walkFiles(root)) {
-          if (g && !g.test(f)) continue;
-          if (/\.(png|jpe?g|gif|webp|ico|woff2?|ttf|mp4|zip|pdf|lock)$/i.test(f)) continue;
-          let text; try { const abs = path.join(root, f); if (fs.statSync(abs).size > 1_000_000) continue; text = fs.readFileSync(abs, 'utf8'); } catch (_) { continue; }
-          const lines = text.split('\n');
-          for (let i = 0; i < lines.length && out.length < 200; i++) if (re.test(lines[i])) out.push(`${f}:${i + 1}: ${lines[i].trim().slice(0, 200)}`);
-          if (out.length >= 200) break;
+        let re; let whole; try { re = new RegExp(pattern, 'i'); whole = new RegExp(pattern, 'im'); } catch (e) { return `Bad regex: ${e.message}`; }
+        const MAX = 200;
+        if (await hasRipgrep()) {
+          const r = await ripgrep(root, pattern, glob, MAX);
+          if (r) return r.lines.length ? r.lines.join('\n') + (r.partial ? '\n… (stopped after 15 seconds; narrow it with a glob)' : '') : 'No matches.';
         }
-        return out.length ? out.join('\n') : 'No matches.';
+        // Without ripgrep: read files a few at a time, giving the server room between them, for up to 15 seconds.
+        const g = glob ? globToRegex(glob) : null;
+        const out = []; const deadline = Date.now() + 15000; let partial = false; let n = 0;
+        for (const f of await listFiles(root)) {
+          if (g && !g.test(f)) continue;
+          if (/\.(png|jpe?g|gif|webp|ico|svg|woff2?|ttf|eot|mp[34]|webm|zip|gz|tgz|pdf|lock|map|wasm|bin|exe|dll|so|dylib|jar|class)$/i.test(f)) continue;
+          if (++n % 25 === 0) { await yieldNow(); if (Date.now() > deadline) { partial = true; break; } }
+          let text; try { const abs = path.join(root, f); const st = await fs.promises.stat(abs); if (st.size > 1_000_000) continue; text = await fs.promises.readFile(abs, 'utf8'); } catch (_) { continue; }
+          if (!whole.test(text)) continue; // ^ and $ per line, as in the line search below
+          const lines = text.split('\n');
+          for (let i = 0; i < lines.length && out.length < MAX; i++) if (re.test(lines[i])) out.push(`${f}:${i + 1}: ${lines[i].trim().slice(0, 200)}`);
+          if (out.length >= MAX) break;
+        }
+        return out.length ? out.join('\n') + (partial ? '\n… (stopped after 15 seconds; narrow it with a glob)' : '') : partial ? 'No matches in the files searched within 15 seconds; narrow it with a glob.' : 'No matches.';
       },
     },
   ];

@@ -9,7 +9,7 @@ The `liquid` command comes from the [`useliquid`](https://www.npmjs.com/package/
 | `liquid dev [--port 4400] [--proxy URL] [--proxy-port 4401]` | start the server (and optionally the zero-setup proxy in front of your app). Prints the dashboard link |
 | `liquid start [--port] [--host]` | the same as `liquid dev`; the name to use on servers. Shuts down gracefully on SIGTERM |
 | `liquid proxy <url> [--port 4401] [--server URL]` | proxy only, in front of an app, pointing at a running server |
-| `liquid check --url <app> [--users a,b] [--repair] [--json]` | load the app as each person in headless Chromium and verify every change still fits (for CI; exit code 1 if any broke). Needs Playwright (`npm i -D playwright`) |
+| `liquid check --url <app> [--server URL] [--users a,b] [--repair] [--json] [--on-server] [--headed] [--timeout ms]` | load the app as each person in headless Chromium and verify every change still fits (for CI; exit code 1 if any broke). The browser runs on this machine when Playwright is installed here (`npm i -D playwright`); otherwise, or with `--on-server`, on the Liquid server as a background job |
 | `liquid sign <user> [--name] [--email] [--owner] [--expires 3600]` | print a signed user token, for testing signed identity |
 | `liquid doctor [--ai]` | check Node, the AI provider in effect (and where it was set), config, source access, git, data connectors and Playwright; `--ai` also sends one small test request |
 | `liquid token` | print the dashboard link with its admin token (read from PostgreSQL when Liquid stores its data there) |

@@ -31,7 +31,7 @@ function ownerInstructions(cfg) {
 
 const TERMINAL = new Set(['ready', 'kept', 'discarded', 'cannot', 'answered', 'error', 'cancelled', 'expired', 'repaired', 'failed']);
 
-export function createRuns({ db, changes, functions, provider = null, providerFor = null, cfgFor, pushUser, hasStream, data = null, personOf = null, cluster = null, alert = async () => {}, log = console }) {
+export function createRuns({ db, changes, functions, provider = null, providerFor = null, cfgFor, pushUser, hasStream, data = null, personOf = null, cluster = null, alert = async () => {}, onFinish = null, redactorFor = null, log = console }) {
   const providerOf = (project) => (providerFor ? providerFor(project) : provider);
   const live = new Map();          // runId -> run (runs this server is executing)
   const queue = [];                // runs waiting for a slot
@@ -54,10 +54,13 @@ export function createRuns({ db, changes, functions, provider = null, providerFo
     if (['proposal', 'question', 'cannot', 'done', 'error', 'cancelled', 'status'].includes(type)) persist(run);
   }
 
+  const PAGE_DATA_TOOLS = new Set(['inspect_page', 'find_elements', 'get_api_call', 'query_data', 'describe_data', 'test_server_function']);
   function setStatus(run, status, label) { run.status = status; emit(run, 'status', { status, label }); }
 
   async function create({ project, user, prompt, changeId = null, context = {}, kind = 'generate', repair = null }) {
     const id = uid('run_');
+    const redactor = redactorFor ? redactorFor(project) : null;
+    if (redactor && redactor.active) context = redactor.context(context || {});
     const run = {
       id, project, userId: user.id, user, prompt, changeId, refineOf: changeId, context, kind, repair, status: 'queued', events: [], subscribers: new Set(),
       waiters: { verify: new Map(), reply: null }, attempts: 0, proposal: null, outcome: null, abort: new AbortController(), startedAt: now(), costUsd: 0, turns: 0, lastReport: null,
@@ -70,11 +73,26 @@ export function createRuns({ db, changes, functions, provider = null, providerFo
     return run;
   }
 
+  // ai.maxConcurrent counts per server; ai.maxConcurrentTotal (with several servers) caps requests running across
+  // all of them and all projects, counted in the database before each start (two servers starting at the same instant
+  // can briefly go one over; a request that resumes after asking the person a question is not counted again).
+  let totalCheck = null;
+  const waitForSlot = () => { for (const r of queue) if (r.status === 'queued') emit(r, 'status', { status: 'queued', label: 'Waiting for a free slot' }); };
   function pump() {
     while (queue.length) {
       const run = queue[0];
       const cfg = cfgFor(run.project);
-      if (active >= (cfg.ai.maxConcurrent || 3)) { for (const r of queue) if (r.status === 'queued') emit(r, 'status', { status: 'queued', label: 'Waiting for a free slot' }); return; }
+      if (active >= (cfg.ai.maxConcurrent || 3)) { waitForSlot(); return; }
+      const total = shared ? Number(cfg.ai.maxConcurrentTotal) || 0 : 0;
+      if (total && !run.slotChecked) {
+        if (totalCheck) return;
+        // a slow database never stalls the queue: after 5 s the run starts anyway
+        totalCheck = Promise.race([db.get("SELECT COUNT(*) AS n FROM runs WHERE status = 'running'"), new Promise((r) => { const tm = setTimeout(() => r({ n: 0 }), 5000); tm.unref?.(); })]).then((r) => {
+          totalCheck = null;
+          if (Number(r && r.n) < total) { run.slotChecked = true; pump(); } else { waitForSlot(); setTimeout(pump, 1500).unref?.(); }
+        }, () => { totalCheck = null; run.slotChecked = true; pump(); });
+        return;
+      }
       queue.shift();
       if (run.status === 'cancelled') continue;
       active++;
@@ -86,6 +104,7 @@ export function createRuns({ db, changes, functions, provider = null, providerFo
     if (run.finalized) return;
     run.finalized = true;
     run.status = status;
+    if (onFinish) { try { onFinish(run); } catch (_) {} }
     if (status === 'error') {
       // The full error is kept for the owner (dashboard, and owners' own widget); everyone else gets a plain
       // message, because provider errors can mention the operator's account.
@@ -150,7 +169,12 @@ export function createRuns({ db, changes, functions, provider = null, providerFo
         deps.data = { connectors: avail.connectors.filter((c) => !c.error), all: avail.connectors, run: (name, op) => data.run(run.project, req, name, op) };
       } catch (e) { log.warn('[liquid] data connectors unavailable:', e.message); }
     }
-    const tools = makeTools(run, deps);
+    let tools = makeTools(run, deps);
+    // What the page and the data show passes through the operator's redaction rules on its way to the model.
+    const redactor = redactorFor ? redactorFor(run.project) : null;
+    if (redactor && redactor.active) {
+      tools = tools.map((t) => (PAGE_DATA_TOOLS.has(t.name) ? { ...t, handler: async (a) => { const out = await t.handler(a); return typeof out === 'string' ? redactor.text(out) : redactor.deep(out); } } : t));
+    }
     const root = cfg.source && cfg.source.root;
     if (root) tools.splice(tools.length - 3, 0, ...codeTools(root));
 
@@ -455,6 +479,7 @@ export function createRuns({ db, changes, functions, provider = null, providerFo
     },
     async spentToday(project, userId) { return ((await db.get('SELECT COALESCE(SUM(cost_usd), 0) AS c FROM runs WHERE project = ? AND user_id = ? AND started_at > ?', project, userId, now() - 86400000)) || {}).c || 0; },
     async spentTodayProject(project) { return ((await db.get('SELECT COALESCE(SUM(cost_usd), 0) AS c FROM runs WHERE project = ? AND started_at > ?', project, now() - 86400000)) || {}).c || 0; },
+    stats() { return { active, queued: queue.filter((r) => r.status === 'queued').length }; },
     // On shutdown: stop every run here and record why, so nobody waits on a server that is gone.
     async stopAll(reason = 'Interrupted: the Liquid server is restarting') {
       for (const run of live.values()) {

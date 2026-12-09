@@ -89,17 +89,22 @@ SDK (a 190 MB download you don't need when Claude Code is installed or you use a
   (JWKS), your own keys, owner rules from roles or email domains, tenants. [More](docs/identity.md)
 - **Built to deploy.** SQLite for one server, PostgreSQL for as many as you like behind any load balancer; Docker, Kubernetes
   and every major cloud; under your app's own domain; graceful shutdown, readiness, JSON logs, retention, rate limits,
-  corporate proxies. [More](docs/deploying.md)
+  corporate proxies, Prometheus metrics, request ids, a cap on AI requests across servers. [More](docs/deploying.md)
+- **Privacy built in.** Server-side redaction of emails, phone and card numbers, tokens or your own patterns before anything
+  reaches the model, export or erasure of one person's data, settings key rotation, AI settings locked to configuration.
+  [More](docs/security.md)
 - **Real data, safely.** Postgres, MySQL and SQLite connectors (or a small plugin for anything else): read-only, owners-only and
   secret columns hidden by default, rows scoped to each person, every query parsed, checked and logged. [More](docs/data-connectors.md)
 - **Server functions.** Per-person scheduled jobs, outside data, emails and calls to your backend, in a QuickJS WebAssembly
   sandbox with memory, CPU and network limits. [More](docs/server-functions.md)
 - **Owner dashboard.** What people changed and asked for, health and repair history, agent runs with full timelines and cost,
   and an AI summary of what people want built next. [More](docs/owner-tools.md)
-- **CI.** `liquid check --url …` loads your new build as each person and fails if a change no longer fits.
+- **CI.** `liquid check --url …` loads your new build as each person, in a browser on the CI machine, and fails if a change
+  no longer fits.
 - **Works with anything on the web.** A script tag, adapters for React, Next.js, Vue and Svelte, or a zero-setup proxy in front
   of any app (Rails, Django, Streamlit, Go, PHP…). Strict Content-Security-Policies and Trusted Types work, networks that
-  block live updates fall back to polling, and privacy markers you already use for session replay are respected.
+  block live updates fall back to polling, privacy markers you already use for session replay are respected, and the widget
+  keeps working over modal dialogs, focus traps and fullscreen, in any language and right to left.
 - **Safe failure.** Every change is validated and linted before it reaches a browser, errors are contained per change, and
   `?liquid=off` loads any page with no changes. [Safety model](docs/security.md)
 

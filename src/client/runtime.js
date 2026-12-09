@@ -439,8 +439,10 @@ function makeTable(inst, target, { inject, create }) {
         if (before != null) { const i = colIndex(before); return i < 0 ? n - 1 : i - 1; }
         return n - 1;
       };
+      // idx is the cell to go after; -1 means before the first cell (before: 0)
       const place = (row, cell, idx) => {
         const own = ownFree(Array.from(row.children));
+        if (idx < 0 && own[0]) { own[0].before(cell); return; }
         const ref = own[idx];
         if (ref) ref.after(cell); else row.appendChild(cell);
       };

@@ -83,7 +83,9 @@ On a public site, `"anonymous": true` gives signed-out visitors a personal sessi
 Liquid exchanges the token for its own session (12 hours; `identity.sessionHours`). The browser renews it before it
 expires and whenever Liquid answers 401, first with the same token, then with a fresh one: pass `getToken` and Liquid
 asks for it (`Liquid.init({ getToken: async () => (await auth0.getTokenSilently()) })`), or it asks `data-identity`
-again. Tabs left open all day keep working. Removing someone's owner role applies at their next renewal.
+again. Tabs left open all day keep working. The pages of one tab share a session for up to ten minutes (a multi-page
+app doesn't sign in again on every page), so a change of role, tenant or claims applies within ten minutes on the next
+page load, or at the next renewal in a tab that stays open.
 
 ## Telling Liquid who is signed in
 

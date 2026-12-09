@@ -23,8 +23,9 @@ LABEL org.opencontainers.image.source="https://github.com/suhaanm/liquid" \
       org.opencontainers.image.licenses="MIT"
 # tini: PID 1 that forwards signals, so `docker stop` and Kubernetes shut Liquid down gracefully.
 # git: for source.repository (the agent reads the app's code) and Promote (push a branch, open a pull request).
+# ripgrep: fast code search for the agent on large repositories.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends tini git ca-certificates \
+ && apt-get install -y --no-install-recommends tini git ca-certificates ripgrep \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 ENV NODE_ENV=production LIQUID_HOST=0.0.0.0 LIQUID_PORT=4400 LIQUID_DATA_DIR=/data

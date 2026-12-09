@@ -25,9 +25,9 @@ export const DEFAULTS = {
   email: { provider: 'outbox', from: 'Liquid <liquid@localhost>', resendApiKey: null, webhook: null },
   repair: { auto: true, maxAttempts: 2, maxPerChangePerDay: 6 },
   // Old records are deleted after this many days (0 keeps them forever). Kept changes are never deleted.
-  retention: { runsDays: 180, healthDays: 14, logsDays: 30, outboxDays: 30, notificationsDays: 90, requestsDays: 365, promotionsDays: 180 },
+  retention: { runsDays: 180, healthDays: 14, logsDays: 30, outboxDays: 30, notificationsDays: 90, requestsDays: 365, promotionsDays: 180, jobsDays: 7, snapshotsDays: 30 },
   // Per-server safety limits on the public API (requests per minute).
-  limits: { sessionsPerMinutePerIp: 120, writesPerMinutePerUser: 240, functionCallsPerMinutePerUser: 120, maxConcurrentFunctions: 16, healthReportsPerMinutePerUser: 120 },
+  limits: { sessionsPerMinutePerIp: 1200, sessionsPerMinutePerUser: 60, writesPerMinutePerUser: 240, functionCallsPerMinutePerUser: 120, maxConcurrentFunctions: 16, healthReportsPerMinutePerUser: 120 },
   promote: { enabled: true, branchPrefix: 'liquid/', maxTurns: 60 },
   proxy: null,
   // Owner alerts to a Slack/Teams/any webhook: { webhook: "env:SLACK_WEBHOOK_URL", events: [...] }
@@ -146,11 +146,15 @@ export function resolveConfig(raw = {}, { cwd = process.cwd(), env = process.env
   if (env.LIQUID_MOCK) cfg.ai = { ...cfg.ai, provider: 'mock', mock: path.resolve(cwd, env.LIQUID_MOCK) };
   if (env.LIQUID_DATA_DIR) cfg.dataDir = env.LIQUID_DATA_DIR;
   if (env.LIQUID_ALERT_WEBHOOK) cfg.alerts = { ...(cfg.alerts || {}), webhook: env.LIQUID_ALERT_WEBHOOK };
+  if (env.LIQUID_REDACT) cfg.privacy = { ...(cfg.privacy || {}), redact: env.LIQUID_REDACT.split(',').map((x) => x.trim()).filter(Boolean) };
+  if (env.LIQUID_METRICS_PUBLIC) cfg.metrics = { ...(cfg.metrics || {}), public: /^(1|true|yes|on)$/i.test(env.LIQUID_METRICS_PUBLIC) };
   if (env.LIQUID_TRUST_PROXY) cfg.trustProxy = !/^(0|false|no|off)$/i.test(env.LIQUID_TRUST_PROXY);
   if (env.LIQUID_CORS_CREDENTIALS) cfg.cors = { ...cfg.cors, credentials: /^(1|true|yes|on)$/i.test(env.LIQUID_CORS_CREDENTIALS) };
   if (env.LIQUID_BUDGET_PER_USER) cfg.ai = { ...cfg.ai, budgetPerUserPerDayUsd: num('LIQUID_BUDGET_PER_USER', env.LIQUID_BUDGET_PER_USER) };
   if (env.LIQUID_BUDGET_PER_PROJECT) cfg.ai = { ...cfg.ai, budgetPerProjectPerDayUsd: num('LIQUID_BUDGET_PER_PROJECT', env.LIQUID_BUDGET_PER_PROJECT) };
   if (env.LIQUID_MAX_CONCURRENT) cfg.ai = { ...cfg.ai, maxConcurrent: num('LIQUID_MAX_CONCURRENT', env.LIQUID_MAX_CONCURRENT) };
+  if (env.LIQUID_MAX_CONCURRENT_TOTAL) cfg.ai = { ...cfg.ai, maxConcurrentTotal: num('LIQUID_MAX_CONCURRENT_TOTAL', env.LIQUID_MAX_CONCURRENT_TOTAL) };
+  if (env.LIQUID_SETTINGS_LOCKED) cfg.ai = { ...cfg.ai, locked: /^(1|true|yes|on)$/i.test(env.LIQUID_SETTINGS_LOCKED) };
   if (env.RESEND_API_KEY && !cfg.email.resendApiKey) cfg.email = { ...cfg.email, resendApiKey: env.RESEND_API_KEY, provider: cfg.email.provider === 'outbox' && raw.email?.provider === undefined ? 'resend' : cfg.email.provider };
   cfg.project = cfg.project || path.basename(cwd);
   cfg.dataDir = path.resolve(cwd, cfg.dataDir);
@@ -160,6 +164,13 @@ export function resolveConfig(raw = {}, { cwd = process.cwd(), env = process.env
   if (cfg.identity.secret) cfg.identity = { ...cfg.identity, secret: refEnv(cfg.identity.secret, env) };
   if (cfg.identity.mode === 'signed' && !cfg.identity.secret && !(cfg.identity.secrets || []).length && !cfg.identity.publicKey && !cfg.identity.jwksUrl) throw new Error('identity.mode is "signed" but nothing can verify tokens: set LIQUID_SECRET (identity.secret), LIQUID_JWKS_URL (identity.jwksUrl) or identity.publicKey');
   if (!Number.isInteger(cfg.port) || cfg.port < 0 || cfg.port > 65535) throw new Error(`port must be 0-65535 (got ${cfg.port})`);
+  if (cfg.privacy) {
+    for (const r of [...(Array.isArray(cfg.privacy.redact) ? cfg.privacy.redact : []), ...(cfg.privacy.custom || [])]) {
+      if (typeof r === 'string') { if (!['emails', 'phones', 'cards', 'ssns', 'ibans', 'ips', 'tokens', 'all'].includes(r)) throw new Error(`privacy.redact: unknown rule "${r}" (emails, phones, cards, ssns, ibans, ips, tokens, all, or { "pattern": "…" })`); }
+      else if (r && r.pattern) { try { new RegExp(r.pattern, r.flags || 'g'); } catch (e) { throw new Error(`privacy.redact: bad pattern ${r.pattern}: ${e.message}`); } }
+      else throw new Error('privacy.redact entries are rule names or { "pattern": "…", "replace": "…" }');
+    }
+  }
   cfg.cwd = cwd;
   return cfg;
 }

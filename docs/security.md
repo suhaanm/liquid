@@ -41,6 +41,11 @@ How Liquid keeps changes contained. To report a vulnerability, see [SECURITY.md]
   address it was saved for, and a key from the environment never to a changed base URL.
 - Calls to your backend are signed (HMAC-SHA256 over the timestamp, method, path and query, person and body); email and
   alert webhooks are signed too.
+- The settings key can be rotated (`LIQUID_SETTINGS_KEYS=new,old`: saved keys are re-encrypted on start), and
+  `LIQUID_SETTINGS_LOCKED=1` keeps the AI provider in configuration only (the dashboard can't change it).
+- `/metrics` needs the admin token or its own `LIQUID_METRICS_TOKEN` unless you open it on purpose.
+- A `liquid check` plan carries one-hour sessions for the people it loads pages as, so only the admin token can ask for
+  one (an owner's session can't).
 
 ## What leaves the browser
 
@@ -50,6 +55,28 @@ is left out and `data-liquid-mask` is masked, as are the markers for FullStory, 
 LogRocket. `beforeSend` can edit or redact anything else, `data-network="false"` turns off API observation, and
 `data-repair-snapshots="false"` keeps snapshots from being sent when a change breaks. See
 [Script tag and browser API](browser-api.md).
+
+On the server, `privacy.redact` (or `LIQUID_REDACT`) blanks out matching values in everything the AI sees from the page
+and from data connectors (the page context, saved snapshots, and what the agent reads from the page and queries), before
+anything is stored or sent to the model, whatever version of `liquid.js` a browser runs:
+
+```json
+"privacy": { "redact": ["emails", "phones", "cards", "tokens", { "pattern": "ACCT-\\d{6}", "replace": "[account]" }] }
+```
+
+`tokens` (JWTs and common API key formats) is on by default; `cards` only matches card numbers (issuer and checksum),
+`ibans` only valid IBANs (checksum), `phones` never matches dates, totals or ids, and `ips` also matches version strings
+of four numbers. Every rule runs in linear time, so no input can slow the server down. The page's address and route
+are never redacted. The person's own request text is left as they wrote it. The AI writes
+changes against what it sees, so a redacted value can't be used as an anchor; redact what matters for your data.
+
+## A person's data
+
+Export everything Liquid holds about one person (their changes and versions, stored data, requests, runs, notifications,
+emails, function and data-access logs) as JSON, or erase it, from the dashboard's People page or with
+`GET /v1/admin/users/:id/export` and `DELETE /v1/admin/users/:id`. Erasure removes the person and their own data; changes
+they applied for everyone stay without their name, and the data-access log keeps its entries anonymised. Owners limited
+to a tenant reach only their tenant's people. Both actions go to the audit log.
 
 ## Strict pages
 

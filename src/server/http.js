@@ -10,7 +10,7 @@ export function createRouter() {
     const keys = [];
     const re = new RegExp('^' + pattern.replace(/\/:([A-Za-z_]+)(\.[a-z]+)?/g, (_, k, ext) => { keys.push(k); return '/([^/]+?)' + (ext ? ext.replace('.', '\\.') : ''); }).replace(/\/\*$/, '/(.*)') + '/?$');
     if (pattern.endsWith('/*')) keys.push('rest');
-    routes.push({ method, re, keys, handler });
+    routes.push({ method, re, keys, handler, pattern });
   };
   const match = (method, pathname) => {
     let pathMatched = false;
@@ -21,7 +21,7 @@ export function createRouter() {
       if (r.method !== method && !(r.method === 'GET' && method === 'HEAD')) continue;
       const params = {};
       r.keys.forEach((k, i) => { params[k] = decodeURIComponent(m[i + 1] || ''); });
-      return { handler: r.handler, params };
+      return { handler: r.handler, params, pattern: r.pattern };
     }
     return pathMatched ? { methodNotAllowed: true } : null;
   };

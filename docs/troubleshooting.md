@@ -65,9 +65,10 @@ carries the admin token after `#token=`), or run `liquid token`. On a server the
 **Changes from before are gone.** Liquid keeps everything in the project's `.liquid/` folder (or `LIQUID_DATA_DIR`). On a server,
 make sure that folder is on a persistent disk.
 
-**The widget can't be typed into while one of the app's modal dialogs is open.** A modal dialog (`<dialog>` opened with
-`showModal()`, or a focus-trapping modal library) makes everything outside it unreachable, Liquid included. Close the dialog
-first, or ask for the change with the dialog closed and Liquid applies it when the dialog opens.
+**Liquid and the app's dialogs.** While a modal `<dialog>` or fullscreen element is open, Liquid moves inside it (into the
+top layer, where the browser supports popovers), and it follows focus traps (Radix/shadcn, MUI, Headless UI, Bootstrap,
+focus-trap, react-focus-lock) into their container, so it can be typed into and clicking it never closes the dialog. If an
+unusual dialog still takes focus back, note it in an issue, and ask for the change with the dialog closed in the meantime.
 
 ## Deployments
 

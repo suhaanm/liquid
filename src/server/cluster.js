@@ -117,6 +117,7 @@ export async function createCluster(db, { log = console, pollMs = Number(process
     const dead = shared || !startup ? '(instance_id IS NULL OR instance_id NOT IN (SELECT id FROM instances WHERE seen_at > ?))' : '(instance_id IS NULL OR instance_id <> ?)';
     const arg = shared || !startup ? cutoff : id;
     await db.run(`UPDATE runs SET status = 'error', error = 'Interrupted: the Liquid server running it stopped', finished_at = ? WHERE status IN ('queued','running','waiting') AND ${dead}`, now(), arg);
+    await db.run(`UPDATE jobs SET status = 'error', error = 'Interrupted: the Liquid server running it stopped', finished_at = ? WHERE status = 'running' AND ${dead}`, now(), arg);
     await db.run("UPDATE changes SET status = 'broken' WHERE status = 'repairing' AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.change_id = changes.id AND r.kind = 'repair' AND r.status IN ('queued','running','waiting'))");
     if (shared) {
       await db.run('DELETE FROM presence WHERE instance_id NOT IN (SELECT id FROM instances WHERE seen_at > ?)', cutoff);

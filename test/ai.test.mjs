@@ -199,12 +199,14 @@ await t('settings API: save a provider in the dashboard, used on the next reques
 await t('settings survive a restart and a changed LIQUID_SETTINGS_KEY fails safe', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'liquid-ai2-'));
   const mk = async () => createLiquidServer(resolveConfig({ project: 'app', ai: { provider: 'mock', mock: async () => 'm' } }, { cwd: dir, env: {} }), { log: { log() {}, warn() {}, error() {} } });
+  process.env.LIQUID_SETTINGS_KEY = 'the-first-key';
   let app = await mk();
   await app.settings.setAi('app', { provider: 'custom', baseUrl: FAKE, model: 'fake-large', apiKey: 'sk-saved' });
   await app.close();
   app = await mk();
   assert.equal(app.settings.ai('app').apiKey, 'sk-saved', 'decrypted after restart');
   await app.close();
+  // a different key that does not list the old one (LIQUID_SETTINGS_KEYS=new,old would re-encrypt instead)
   process.env.LIQUID_SETTINGS_KEY = 'a-different-key';
   app = await mk();
   const ai = app.settings.ai('app');

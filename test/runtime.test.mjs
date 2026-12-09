@@ -79,6 +79,14 @@ await t('table: a column survives re-sorting and new rows', async () => {
   await discard('w7');
   assert.equal(await page.evaluate(() => document.querySelectorAll('.dbl').length), 0);
 });
+await t('table: a column added before the first one goes first, in the header and in rows added later', async () => {
+  await apply('w7b', "ctx.table('#t').addColumn('Pick', () => 'x', { before: 0, className: 'pick' });");
+  await page.evaluate(() => { const tr = document.createElement('tr'); tr.innerHTML = '<td>R10</td><td>$70</td>'; document.querySelector('tbody').appendChild(tr); });
+  await page.waitForFunction(() => document.querySelectorAll('td.pick').length === document.querySelectorAll('tbody tr').length);
+  assert.equal(await page.evaluate(() => Array.from(document.querySelectorAll('tbody tr')).every((tr) => tr.firstElementChild.classList.contains('pick'))), true);
+  assert.equal(await page.evaluate(() => document.querySelector('thead tr').firstElementChild.classList.contains('pick')), true);
+  await discard('w7b');
+});
 await t('a change that throws while starting is switched off and the page is untouched', async () => {
   const r = await apply('w8', "ctx.inject('body', 'append', '<p class=\"tmp\">x</p>'); throw new Error('nope');");
   assert.equal(r.ok, false);

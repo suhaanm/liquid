@@ -22,9 +22,9 @@ const mock = async ({ prompt, call }) => {
   return 'plain answer';
 };
 const quiet = { log() {}, warn() {}, error() {} };
-const mk = async () => {
+const mk = async (ai = {}) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'liquid-cluster-'));
-  const cfg = resolveConfig({ project: 'cl', database: { url: DB }, origins: ['http://localhost:*'], ai: { provider: 'mock', mock } }, { cwd: dir, env: { LIQUID_BUS_POLL_MS: '300' } });
+  const cfg = resolveConfig({ project: 'cl', database: { url: DB }, origins: ['http://localhost:*'], ai: { provider: 'mock', mock, ...ai } }, { cwd: dir, env: { LIQUID_BUS_POLL_MS: '300' } });
   const app = await createLiquidServer(cfg, { log: quiet });
   const url = await app.listen(0, '127.0.0.1');
   return { app, url };
@@ -127,6 +127,26 @@ await t('a claim succeeds exactly once across servers (how one firing, retry or 
   assert.equal(results.filter(Boolean).length, 1);
   const vals = await Promise.all(Array.from({ length: 10 }, (_, i) => (i % 2 ? A : B).app.db.kvInit('race-key', `v${i}`)));
   assert.equal(new Set(vals).size, 1, 'servers starting together agree on one value');
+});
+
+await t('ai.maxConcurrentTotal caps requests across all servers: one waits while another server is at the cap', async () => {
+  const C = await mk({ maxConcurrentTotal: 1 }); const D = await mk({ maxConcurrentTotal: 1 });
+  const sc = await sess(C, 'gil'); const sd = await sess(D, 'hal');
+  await call(C, 'POST', '/v1/runs', { prompt: 'wait for it', context: { url: 'http://localhost:3000/' } }, sc);
+  await until(() => open, 5000, 'the first request running on C');
+  const second = await call(D, 'POST', '/v1/runs', { prompt: 'just answer', context: { url: 'http://localhost:3000/' } }, sd);
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.equal((await D.app.runs.record(second.data.runId)).status, 'queued', 'waits for the slot on the other server');
+  open(); open = null;
+  await until(async () => (await D.app.runs.record(second.data.runId)).status === 'answered', 8000, 'the second request ran once the slot was free');
+  await C.app.close(); await D.app.close();
+});
+
+await t('a background job started on one server is read from the other', async () => {
+  const r = await call(A, 'POST', '/v1/admin/insights', { async: true }, A.app.adminToken);
+  assert.equal(r.status, 202);
+  const done = await until(async () => { const j = await call(B, 'GET', `/v1/admin/jobs/${r.data.jobId}`, undefined, B.app.adminToken); return j.data.status !== 'running' && j.data; }, 8000, 'job result on B');
+  assert.equal(done.status, 'done', JSON.stringify(done));
 });
 
 await t('work left by a server that died is cleaned up; live servers are untouched', async () => {

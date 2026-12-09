@@ -34,10 +34,12 @@ jobs:
       - run: npm run build
       - name: Install Chromium for the browser suites
         run: npx playwright install --with-deps chromium
-      - name: Fast tests (unit, sandbox, providers, API edge cases, data, liquid init, AI settings, identity, deployment)
+      - name: Fast tests (unit, sandbox, providers, API edge cases, data, liquid init, AI settings, identity, deployment, code tools, operations)
         run: npm test
       - name: Browser hardening (strict CSP and Trusted Types, base path, blocked streams, privacy, sessions)
         run: node test/e2e-hardening.mjs
+      - name: The widget over modal dialogs, focus traps and fullscreen (Chromium)
+        run: node test/e2e-overlays.mjs
       - name: Change runtime in a real browser
         run: node test/runtime.test.mjs
       - name: Dashboard AI settings in a real browser

@@ -63,6 +63,10 @@ CREATE TABLE IF NOT EXISTS instances (id TEXT PRIMARY KEY, host TEXT, pid INTEGE
 CREATE TABLE IF NOT EXISTS presence (instance_id TEXT NOT NULL, project TEXT NOT NULL, user_id TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (instance_id, project, user_id));
 CREATE TABLE IF NOT EXISTS claims (key TEXT PRIMARY KEY, instance_id TEXT, at INTEGER);
 CREATE TABLE IF NOT EXISTS bus (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, origin TEXT, payload TEXT, at INTEGER);
+CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY, project TEXT NOT NULL, tenant TEXT, kind TEXT NOT NULL, status TEXT NOT NULL, input TEXT, result TEXT, error TEXT,
+  created_by TEXT, instance_id TEXT, started_at INTEGER, finished_at INTEGER
+);
 `;
 
 // Columns added after the first release; each is applied once to older databases.
@@ -98,6 +102,7 @@ const INDEXES = [
   'promotions_project ON promotions(project, created_at)',
   'data_log_project ON data_log(project, at)',
   'users_seen ON users(project, last_seen)',
+  'jobs_project ON jobs(project, started_at)',
   'claims_at ON claims(at)',
   'bus_at ON bus(at)',
 ];

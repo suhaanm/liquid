@@ -6,6 +6,16 @@
 // polling. Hidden tabs let their stream go after a minute and catch up when they come back.
 const nativeFetch = typeof window !== 'undefined' && window.fetch ? window.fetch.bind(window) : null;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// One session per tab and person: each page of a multi-page app (every navigation a fresh load) reuses it while it is
+// valid instead of signing in again, which matters when thousands of people share one address behind a NAT. The
+// identity is kept only as a hash; a different person or token gets a new session.
+function fingerprint(parts) {
+  const s = JSON.stringify(parts);
+  let a = 0x811c9dc5; let b = 0x9747b28c ^ s.length;
+  for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); a = Math.imul(a ^ c, 16777619); b = Math.imul(b ^ c, 0x5bd1e995); b ^= b >>> 13; }
+  return (a >>> 0).toString(36) + (b >>> 0).toString(36);
+}
+const store = () => { try { return window.sessionStorage; } catch (_) { return null; } };
 
 export class LiquidApi {
   constructor({ server, project, credentials = 'omit' }) {
@@ -25,20 +35,29 @@ export class LiquidApi {
   onStatus(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
   setOnline(v) { if (this.online !== v) { this.online = v; for (const fn of this.listeners) try { fn(v); } catch (_) {} } }
 
+  get sessionKey() { return `liquid:session:${this.project}`; }
+
   async start(identity) {
+    const fp = fingerprint([this.server, this.project, identity || null]);
+    try {
+      const c = JSON.parse((store() && store().getItem(this.sessionKey)) || 'null');
+      // reused for at most ten minutes, so a change of role, tenant or claims reaches the next page load soon
+      if (c && c.fp === fp && c.res && c.res.session && c.res.expiresIn && Date.now() < c.at + Math.min(c.res.expiresIn * 750, 10 * 60000)) { this.adopt(c.res, identity, c.at); return c.res; }
+    } catch (_) { /* no usable saved session */ }
     const body = { project: this.project, ...identity };
     const res = await this.request('POST', '/v1/session', body, { auth: false, retries: 2 });
     this.adopt(res, identity);
     return res;
   }
 
-  adopt(res, identity) {
+  adopt(res, identity, at = Date.now()) {
     this.token = res.session;
     this.session = res;
     this.identity = identity;
+    try { if (store()) store().setItem(this.sessionKey, JSON.stringify({ fp: fingerprint([this.server, this.project, identity || null]), at, res })); } catch (_) {}
     clearTimeout(this.renewTimer);
     // Renew at 80% of the session's life, so a tab left open all day keeps working.
-    if (res.expiresIn) { this.renewTimer = setTimeout(() => { this.renew().catch(() => {}); }, Math.max(60, res.expiresIn * 0.8) * 1000); if (this.renewTimer.unref) this.renewTimer.unref(); }
+    if (res.expiresIn) { const due = res.expiresIn * 800 - (Date.now() - at); this.renewTimer = setTimeout(() => { this.renew().catch(() => {}); }, Math.max(60000, due)); if (this.renewTimer.unref) this.renewTimer.unref(); }
   }
 
   // A new session for the same person: the same identity first, then a fresh one from the app (reauth) if the old

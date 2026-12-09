@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 let failed = 0;
 // cluster.test.mjs needs PostgreSQL (PG_TEST_URL or localhost:5433) and skips itself without it.
-for (const f of ['unit.test.mjs', 'sandbox.test.mjs', 'anthropic-provider.test.mjs', 'api-edge.test.mjs', 'data.test.mjs', 'install.test.mjs', 'ai.test.mjs', 'identity.test.mjs', 'deploy-features.test.mjs', 'cluster.test.mjs']) {
+for (const f of ['unit.test.mjs', 'sandbox.test.mjs', 'anthropic-provider.test.mjs', 'api-edge.test.mjs', 'data.test.mjs', 'install.test.mjs', 'ai.test.mjs', 'identity.test.mjs', 'deploy-features.test.mjs', 'code-tools.test.mjs', 'operations.test.mjs', 'cluster.test.mjs']) {
   const r = spawnSync(process.execPath, [path.join(here, f)], { stdio: 'inherit' });
   if (r.status !== 0) failed++;
 }

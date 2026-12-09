@@ -28,7 +28,14 @@ when someone sends a request or suggests a change for everyone, and when the app
 `text` (what Slack, Teams, Discord and Google Chat show) plus the details as fields; with `alerts.secret` it is signed
 like Liquid's other webhooks.
 - **`liquid check --url http://localhost:3000`** loads the app as each person in headless Chromium and checks
-  every change (exit code 1 if any broke; `--repair` starts repairs; `--json` for CI). Needs Playwright.
+  every change (exit code 1 if any broke; `--repair` starts repairs; `--json` for CI). The browser runs where the
+  command runs (your CI job, with Playwright installed): Liquid plans which pages to load as whom, and records what CI
+  found, so the server needs no browser and no request runs long. Without Playwright on that machine, or with
+  `--on-server`, it runs on the Liquid server as a background job instead.
+- **Insights** in the dashboard runs as a background job too, so a proxy's timeout never cuts it off.
+- **A person's data**: the People page exports everything Liquid holds about someone (JSON), or erases it: their own
+  changes, stored data, requests, runs, notifications and emails. Changes they applied for everyone stay, without their
+  name. Both are in the audit log. API: `GET /v1/admin/users/:id/export`, `DELETE /v1/admin/users/:id`.
 
 
 ---

@@ -1,6 +1,6 @@
 name: Release
 
-# Push a tag like v0.2.0 (matching package.json) to publish the npm package, the Docker image and the GitHub release.
+# Push a tag like v0.3.0 (matching package.json) to publish the npm package, the Docker image and the GitHub release.
 on:
   push:
     tags: ['v*']
@@ -100,6 +100,28 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      # A smaller image without the cloud SDKs (Bedrock, Vertex AI, Foundry, Claude Platform on AWS): 0.3.0-slim, slim.
+      - id: meta-slim
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=false
+            suffix=-slim,onlatest=true
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.check.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.check.outputs.tag }}
+            type=raw,value=slim,suffix=
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: CLOUD_SDKS=
+          tags: ${{ steps.meta-slim.outputs.tags }}
+          labels: ${{ steps.meta-slim.outputs.labels }}
+          cache-from: type=gha,scope=slim
+          cache-to: type=gha,mode=max,scope=slim
 
   github-release:
     needs: [check, npm, docker]
@@ -114,7 +136,7 @@ jobs:
         run: |
           v="${{ needs.check.outputs.version }}"; tag="${{ needs.check.outputs.tag }}"
           awk -v v="$v" '/^## \[/{ if (found) exit; if (index($0, "[" v "]")) { found=1; next } } found && !/^\[[^]]+\]: /' CHANGELOG.md > notes.md
-          printf '\n**Install:** `curl -fsSL https://suhaanm.github.io/liquid/install.sh | sh` · `npm install -g useliquid@%s` · `docker pull ghcr.io/%s:%s`\n' "$v" "${{ github.repository }}" "$v" >> notes.md
+          printf '\n**Install:** `curl -fsSL https://suhaanm.github.io/liquid/install.sh | sh` · `npm install -g useliquid@%s` · `docker pull ghcr.io/%s:%s` (or `:%s-slim` without the cloud SDKs)\n' "$v" "${{ github.repository }}" "$v" "$v" >> notes.md
           if gh release view "$tag" >/dev/null 2>&1; then gh release edit "$tag" --notes-file notes.md; else gh release create "$tag" --title "Liquid $v" --notes-file notes.md --verify-tag; fi
         env:
           GH_TOKEN: ${{ github.token }}

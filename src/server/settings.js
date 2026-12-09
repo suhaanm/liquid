@@ -1,14 +1,22 @@
 // Settings an owner changes from the dashboard while Liquid runs (no restart, no redeploy). Today: the AI
 // provider. Stored per project, or for every project on the server ("*"); a project's own settings win.
 // API keys are encrypted at rest (AES-256-GCM). Set LIQUID_SETTINGS_KEY to keep the encryption key outside
-// the database; otherwise it is derived from the server's own secret.
+// the database; otherwise it is derived from the server's own secret. To rotate it, list the new key first and the
+// old ones after (LIQUID_SETTINGS_KEYS=new,old): saved keys are re-encrypted with the new one on start.
 import crypto from 'node:crypto';
 
 const AI_FIELDS = ['provider', 'model', 'effort', 'baseUrl', 'authHeader', 'headers', 'extraBody', 'maxTokens', 'prices', 'maxConcurrent', 'budgetPerUserPerDayUsd', 'budgetPerProjectPerDayUsd', 'requestTimeoutMs', 'region', 'projectId', 'resource', 'apiVersion'];
 export const SERVER_SCOPE = '*';
 
 export async function createSettings({ db, secret, env = process.env, log = console, onChange = null }) {
-  const key = crypto.createHash('sha256').update(`liquid-settings:${env.LIQUID_SETTINGS_KEY || secret}`).digest();
+  const derive = (k) => crypto.createHash('sha256').update(`liquid-settings:${k}`).digest();
+  // LIQUID_SETTINGS_KEYS, when set, decides the order (its first key encrypts); a LIQUID_SETTINGS_KEY left beside it
+  // only helps decrypt, so a rotation is never undone by a variable nobody removed.
+  const given = String(env.LIQUID_SETTINGS_KEYS || '').split(',').map((k) => k.trim()).filter(Boolean);
+  if (env.LIQUID_SETTINGS_KEY && !given.includes(env.LIQUID_SETTINGS_KEY)) { if (given.length) given.push(env.LIQUID_SETTINGS_KEY); else given.unshift(env.LIQUID_SETTINGS_KEY); }
+  // The first key encrypts; every key (and the server secret, for keys saved before one was set) can decrypt.
+  const keys = [...given, secret].filter(Boolean).map(derive);
+  const key = keys[0];
   let version = 0;
   // The settings table is tiny: it is read once into memory and re-read whenever any server changes it, so every
   // lookup on the request path is synchronous.
@@ -26,15 +34,39 @@ export async function createSettings({ db, secret, env = process.env, log = cons
     const enc = Buffer.concat([c.update(String(text), 'utf8'), c.final()]);
     return `enc:v1:${Buffer.concat([iv, c.getAuthTag(), enc]).toString('base64')}`;
   };
+  // { text, index }: which key opened it, so values under an old key can be re-encrypted.
+  const open = (v) => {
+    const b = Buffer.from(String(v).slice(7), 'base64');
+    for (let i = 0; i < keys.length; i++) {
+      try {
+        const d = crypto.createDecipheriv('aes-256-gcm', keys[i], b.subarray(0, 12));
+        d.setAuthTag(b.subarray(12, 28));
+        return { text: Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8'), index: i };
+      } catch (_) { /* try the next key */ }
+    }
+    return null;
+  };
   const decrypt = (v) => {
     if (!v || !String(v).startsWith('enc:v1:')) return v || null;
-    try {
-      const b = Buffer.from(String(v).slice(7), 'base64');
-      const d = crypto.createDecipheriv('aes-256-gcm', key, b.subarray(0, 12));
-      d.setAuthTag(b.subarray(12, 28));
-      return Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8');
-    } catch (_) { log.warn('[liquid] a saved API key could not be decrypted (did LIQUID_SETTINGS_KEY change?); enter it again in Settings'); return null; }
+    const o = open(v);
+    if (!o) { log.warn('[liquid] a saved API key could not be decrypted (did LIQUID_SETTINGS_KEY change? list the old one in LIQUID_SETTINGS_KEYS); enter it again in Settings'); return null; }
+    return o.text;
   };
+  // Saved keys still under an older settings key move to the current one.
+  async function rekey() {
+    let moved = 0;
+    for (const r of await db.all('SELECT scope, key, value FROM settings')) {
+      let v; try { v = JSON.parse(r.value); } catch (_) { continue; }
+      if (!v || !v.apiKeyEnc || !String(v.apiKeyEnc).startsWith('enc:v1:')) continue;
+      const o = open(v.apiKeyEnc);
+      if (!o || o.index === 0) continue;
+      v.apiKeyEnc = encrypt(o.text);
+      await db.run('UPDATE settings SET value = ? WHERE scope = ? AND key = ?', JSON.stringify(v), r.scope, r.key);
+      moved++;
+    }
+    if (moved) { log.log(`[liquid] re-encrypted ${moved} saved API key${moved === 1 ? '' : 's'} with the current settings key`); await reload(); }
+    return moved;
+  }
 
   const read = (scope, k) => rows.get(`${scope}\u0000${k}`) ?? null;
   const changed = async () => { await reload(); if (onChange) await onChange(); };
@@ -48,7 +80,7 @@ export async function createSettings({ db, secret, env = process.env, log = cons
 
   return {
     get version() { return version; },
-    reload,
+    reload, rekey,
     // Saved AI settings for a project, merged with the server-wide ones, key decrypted. null when nothing is saved.
     ai(project) {
       const server = storedAi(SERVER_SCOPE); const own = storedAi(project);

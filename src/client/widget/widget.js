@@ -11,21 +11,27 @@ function h(tag, props, ...children) {
   if (props) for (const [k, v] of Object.entries(props)) {
     if (v == null || v === false) continue;
     if (k === 'class') el.className = v;
-    else if (k === 'text') el.textContent = v;
+    else if (k === 'text') el.textContent = L(v);
     else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
     // through the CSSOM: a style="" attribute is refused by a strict style-src policy, el.style is not
     else if (k === 'style') el.style.cssText = String(v);
-    else el.setAttribute(k, v === true ? '' : String(v));
+    else el.setAttribute(k, v === true ? '' : TRANSLATED.has(k) ? L(String(v)) : String(v));
   }
-  for (const c of children.flat(Infinity)) if (c != null && c !== false) el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  for (const c of children.flat(Infinity)) if (c != null && c !== false) el.append(c instanceof Node ? c : document.createTextNode(L(String(c))));
   return el;
 }
 const fill = (el, ...kids) => el.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false));
 const ago = (t) => { const s = Math.round((Date.now() - new Date(t).getTime()) / 1000); return s < 45 ? 'now' : s < 3600 ? `${Math.round(s / 60)}m` : s < 86400 ? `${Math.round(s / 3600)}h` : `${Math.round(s / 86400)}d`; };
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 // Every label can be renamed or translated by its English text: labels: { "Keep": "Behalten", "Undo": "Rückgängig" }.
+// Every string the widget shows passes through here (text, titles, aria-labels, placeholders, toasts); messages
+// with values use {names}: labels: { "Building it on {branch}": "Wird auf {branch} gebaut" }.
 let labels = {};
-const L = (en) => (labels && typeof labels[en] === 'string' ? labels[en] : en);
+const TRANSLATED = new Set(['title', 'aria-label', 'placeholder']);
+const L = (en, vars) => {
+  const s = labels && typeof labels[en] === 'string' ? labels[en] : en;
+  return vars ? s.replace(/\{(\w+)\}/g, (m, k) => (vars[k] != null ? String(vars[k]) : m)) : s;
+};
 
 function highlight(code) {
   const frag = document.createDocumentFragment();
@@ -72,6 +78,9 @@ function shouldLoadFonts(settings) {
 }
 
 export function mountWidget(core) {
+  // Listeners on the page, removed again by destroy()
+  const offs = []; let destroyed = false;
+  const listen = (target, type, fn, opts) => { target.addEventListener(type, fn, opts); offs.push(() => target.removeEventListener(type, fn, opts)); };
   labels = (core.settings && core.settings.labels) || {};
   const settings = core.settings;
   // Fonts must be declared at document level to be usable inside the shadow root. Pages with a strict
@@ -80,18 +89,29 @@ export function mountWidget(core) {
   try {
     if (shouldLoadFonts(settings)) {
       addStyles(document, fontFaces(settings.server), 'liquid-fonts');
-      document.addEventListener('securitypolicyviolation', (e) => { if (/^font-src|^default-src/.test(e.violatedDirective || e.effectiveDirective || '') && String(e.blockedURI || '').includes('/fonts/geist')) { try { localStorage.setItem('liquid:fonts-blocked', '1'); } catch (_) {} } });
+      listen(document, 'securitypolicyviolation', (e) => { if (/^font-src|^default-src/.test(e.violatedDirective || e.effectiveDirective || '') && String(e.blockedURI || '').includes('/fonts/geist')) { try { localStorage.setItem('liquid:fonts-blocked', '1'); } catch (_) {} } });
     }
   } catch (_) {}
   const host = document.createElement('liquid-widget');
   host.setAttribute(UI_ATTR, '');
   host.style.cssText = `all: initial; position: fixed; z-index: ${Number(settings.zIndex) || 2147483600}; top: 0; left: 0; width: 0; height: 0;`;
+  // react-focus-lock (Chakra, Reach UI) lets focus into elements marked like this while a modal is open.
+  host.setAttribute('data-no-focus-lock', '');
   const root = host.attachShadow({ mode: 'open' });
   addStyles(root, css, 'ui');
+  // Clicks, keys, focus and scrolling inside Liquid are Liquid's own: the app's "click outside closes it" layers,
+  // keyboard shortcuts, focus traps and scroll locks (Radix, MUI, Headless UI, Bootstrap, react-remove-scroll)
+  // never see them, so typing in Liquid doesn't close the dialog being changed or trigger the app's shortcuts.
+  for (const type of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick', 'auxclick', 'contextmenu', 'touchstart', 'touchend', 'touchmove', 'wheel', 'focusin', 'focusout', 'keydown', 'keyup', 'keypress', 'beforeinput', 'input', 'paste', 'copy', 'cut', 'compositionstart', 'compositionupdate', 'compositionend']) {
+    host.addEventListener(type, (e) => e.stopPropagation(), { passive: true });
+  }
 
   const mq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
   const light = () => settings.theme === 'light' || (settings.theme === 'auto' && mq && !mq.matches);
   const shell = h('div', { class: `lq${light() ? ' light' : ''}` });
+  // Right-to-left: data-dir="rtl", or automatically on an RTL page that gave Liquid its own labels.
+  const dir = settings.dir || (Object.keys(labels).length && /^rtl$/i.test((document.documentElement && document.documentElement.dir) || '') ? 'rtl' : '');
+  if (dir) shell.setAttribute('dir', dir);
   // An accent colour of the owner's choosing (data-accent="#4f46e5"), for the orb, buttons and highlights.
   if (settings.accent) {
     shell.style.setProperty('--accent', settings.accent);
@@ -100,7 +120,7 @@ export function mountWidget(core) {
     if (hex) { const v = hex[1].length === 3 ? hex[1].split('').map((c) => c + c).join('') : hex[1]; const [r, g, b] = [0, 2, 4].map((i) => parseInt(v.slice(i, i + 2), 16)); shell.style.setProperty('--accent-soft', `rgba(${r}, ${g}, ${b}, .14)`); shell.style.setProperty('--accent-ink', (r * 299 + g * 587 + b * 114) / 1000 > 150 ? '#11130c' : '#ffffff'); }
   }
   root.appendChild(shell);
-  if (mq && mq.addEventListener) mq.addEventListener('change', () => shell.classList.toggle('light', light()));
+  if (mq && mq.addEventListener) listen(mq, 'change', () => shell.classList.toggle('light', light()));
 
   const ui = { open: false, mode: 'input', sheet: null, menu: false, picked: null, refine: null, run: null, steps: [], card: null, startedAt: 0, prompt: '', lastPrompt: '', expanded: null, editing: null, confirm: null, sel: -1, suggestions: [] };
 
@@ -240,8 +260,9 @@ export function mountWidget(core) {
     if (!ui.open) focusBefore = document.activeElement && document.activeElement !== host ? document.activeElement : null;
     ui.open = true; shell.classList.add('open'); orb.setAttribute('aria-expanded', 'true'); tip.classList.remove('on');
     if (typeof prompt === 'string' && prompt) { input.value = prompt; grow(); }
+    place();
     renderBar(); renderSheet();
-    if (ui.mode === 'input' || ui.mode === 'question') setTimeout(() => input.focus(), 40);
+    if (ui.mode === 'input' || ui.mode === 'question') setTimeout(() => { input.focus(); setTimeout(followTrap, 90); }, 40);
   }
   let focusBefore = null;
   function close() {
@@ -255,6 +276,7 @@ export function mountWidget(core) {
   }
   function escape() {
     if (ui.menu) { ui.menu = false; renderBar(); return; }
+    if (ui.editing || ui.confirm) { ui.editing = ui.confirm = null; renderSheet(); return; }
     if (ui.sheet && ui.sheet !== 'question') { ui.sheet = null; ui.expanded = ui.editing = ui.confirm = null; renderSheet(); return; }
     close();
   }
@@ -262,7 +284,7 @@ export function mountWidget(core) {
 
   const combo = String(settings.shortcut || 'alt+l').toLowerCase().split('+');
   const key = combo.pop();
-  document.addEventListener('keydown', (e) => {
+  listen(document, 'keydown', (e) => {
     // "mod" is ⌘ on a Mac and Ctrl everywhere else.
     const want = { alt: combo.includes('alt'), shift: combo.includes('shift'), ctrl: combo.includes('ctrl') || (combo.includes('mod') && !isMac), meta: combo.includes('meta') || combo.includes('cmd') || (combo.includes('mod') && isMac) };
     const keyOk = (e.code || '').toLowerCase() === `key${key}` || (e.key || '').toLowerCase() === key;
@@ -272,8 +294,14 @@ export function mountWidget(core) {
     if (e.key === 'Escape' && inside) { e.preventDefault(); escape(); }
     if (ui.mode === 'result' && inside && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); keep(); }
   }, true);
+  // Escape inside Liquid closes Liquid, never the app's dialog underneath: dialog libraries listen for it on the
+  // document before anything else, so Liquid handles it first, on the window.
+  listen(window, 'keydown', (e) => {
+    if (e.key !== 'Escape' || !ui.open || picking || e.isComposing || !e.composedPath().includes(host)) return;
+    e.preventDefault(); e.stopImmediatePropagation(); escape();
+  }, true);
   // click outside closes menus and sheets (never the bar while a request is running)
-  document.addEventListener('pointerdown', (e) => {
+  listen(document, 'pointerdown', (e) => {
     if (!ui.open || picking || e.composedPath().includes(host)) return;
     if (ui.menu || ui.sheet) { ui.menu = false; if (ui.sheet !== 'question' && ui.sheet !== 'cannot' && ui.sheet !== 'answer') ui.sheet = null; renderBar(); renderSheet(); }
   }, true);
@@ -349,7 +377,7 @@ export function mountWidget(core) {
   }
 
   function setPlaceholder() {
-    input.placeholder = ui.mode === 'question' ? 'Or type an answer…' : ui.refine ? 'What should change about it?' : core.state.safeMode ? 'Safe mode is on' : 'Change anything…';
+    input.placeholder = L(ui.mode === 'question' ? 'Or type an answer…' : ui.refine ? 'What should change about it?' : core.state.safeMode ? 'Safe mode is on' : 'Change anything…');
   }
 
   function setSheet(name) { ui.sheet = ui.sheet === name ? null : name; ui.menu = false; ui.expanded = ui.editing = ui.confirm = null; renderBar(); renderSheet(); }
@@ -507,7 +535,7 @@ export function mountWidget(core) {
       (!isGlobal || core.owner) ? iconBtn('refine', 'Refine', (e) => { e.stopPropagation(); ui.refine = { id: c.id, title: c.title }; ui.sheet = null; renderBar(); renderSheet(); input.focus(); }, { el: 'act-refine' }) : null,
       (!isGlobal || core.owner) ? iconBtn('history', 'History', async (e) => { e.stopPropagation(); ui.expanded = ui.expanded === c.id ? null : c.id; if (ui.expanded) ui.versions = (await core.versions(c.id)).versions; renderSheet(); }, { el: 'act-history' }) : null,
       core.owner && !isGlobal ? iconBtn('globe', 'Apply for everyone', async (e) => { e.stopPropagation(); try { await core.makeGlobal(c.id); toast('Applied for everyone.', 'ok'); await core.refresh(); renderSheet(); } catch (err) { toast(err.message, 'bad'); } }, { el: 'act-global' }) : null,
-      core.owner ? iconBtn('branch', 'Promote to code', async (e) => { e.stopPropagation(); try { const r = await core.promote(c.id); toast(`Building it on ${r.branch}`, 'ok', 6000); } catch (err) { toast(err.message, 'bad', 6000); } }, { el: 'act-promote' }) : null,
+      core.owner ? iconBtn('branch', 'Promote to code', async (e) => { e.stopPropagation(); try { const r = await core.promote(c.id); toast(L('Building it on {branch}', { branch: r.branch }), 'ok', 6000); } catch (err) { toast(err.message, 'bad', 6000); } }, { el: 'act-promote' }) : null,
       !isGlobal && !core.owner ? iconBtn('globe', 'Suggest for everyone', async (e) => { e.stopPropagation(); try { await core.suggest(c.id); toast('Suggested to the app owner.', 'ok'); } catch (err) { toast(err.message, 'bad'); } }, { el: 'act-suggest' }) : null,
       (!isGlobal || core.owner) ? iconBtn('trash', 'Delete', (e) => { e.stopPropagation(); ui.confirm = c.id; renderSheet(); }, { el: 'act-delete' }) : null);
     const sw = h('button', { class: 'sw', role: 'switch', 'data-el': 'toggle', 'aria-checked': String(on), 'aria-label': `${on ? 'Turn off' : 'Turn on'} ${c.title}`, onclick: async (e) => {
@@ -522,7 +550,7 @@ export function mountWidget(core) {
     if (ui.expanded === c.id && ui.versions) {
       box.push(h('div', { class: 'sub-list' }, ui.versions.slice(0, 8).map((v) => h('div', { class: 'rowi', 'data-el': 'version' },
         h('span', { class: 'lbl', text: `v${v.version} · ${v.reason || 'edit'}` }), h('span', { class: 'meta', text: ago(v.createdAt) }),
-        v.version === (c.version && c.version.version) ? h('span', { class: 'meta', style: 'color:var(--ok)', text: L('live') }) : iconBtn('restore', `Restore v${v.version}`, async () => { await core.restore(c.id, v.version); ui.expanded = null; toast(`Restored v${v.version}.`, 'ok'); renderSheet(); })))));
+        v.version === (c.version && c.version.version) ? h('span', { class: 'meta', style: 'color:var(--ok)', text: L('live') }) : iconBtn('restore', L('Restore v{version}', { version: v.version }), async () => { await core.restore(c.id, v.version); ui.expanded = null; toast(L('Restored v{version}.', { version: v.version }), 'ok'); renderSheet(); })))));
     }
     return box;
   }
@@ -606,8 +634,8 @@ export function mountWidget(core) {
     const run = ui.run; const c = ui.card && ui.card.change;
     if (!run || !c) return;
     if (btn) btn.disabled = true;
-    try { await run.keep(); toast(`Kept · only you see it`, 'ok'); ui.refine = null; reset(); }
-    catch (err) { toast(`Couldn’t keep it: ${err.message}`, 'bad'); if (btn) btn.disabled = false; }
+    try { await run.keep(); toast('Kept · only you see it', 'ok'); ui.refine = null; reset(); }
+    catch (err) { toast(L('Couldn’t keep it: {error}', { error: err.message }), 'bad'); if (btn) btn.disabled = false; }
   }
   async function undo() { const run = ui.run; if (run) await run.discard(); reset(); toast('Undone.'); }
   async function reply(text) {
@@ -673,13 +701,58 @@ export function mountWidget(core) {
   core.on('excluded', (ex) => { if (ex && ui.open) close(); host.style.display = ex ? 'none' : ''; });
   if (core.excluded) host.style.display = 'none';
 
-  const mount = () => { if (!host.isConnected) (document.documentElement || document.body).appendChild(host); };
-  if (document.documentElement) mount(); else document.addEventListener('DOMContentLoaded', mount, { once: true });
-  const mountTimer = setInterval(mount, 1500);
+  // ---------- where Liquid lives ----------
+  // Normally on <html>, outside the app's own tree. A modal <dialog> makes everything outside it inert and
+  // fullscreen shows a single element, so while one is open Liquid moves inside it, and into the top layer above
+  // it where the browser supports popovers (unclipped, positioned against the viewport). A focus trap that pulls
+  // focus back out of Liquid (Radix, MUI, focus-trap, Bootstrap) is followed into its container the same way.
+  // shown: laid out, not visibility:hidden, not fully transparent (modals that stay mounted while closed)
+  const visible = (el) => { if (!el || !el.isConnected || !el.getClientRects().length) return false; const st = getComputedStyle(el); return st.visibility !== 'hidden' && Number(st.opacity) > 0; };
+  const TRAP = 'dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"], [data-focus-lock-disabled="false"], .modal.show';
+  let trapped = null; // a container seen holding focus while Liquid was open
+  function container() {
+    let modal = null;
+    try { const m = document.querySelectorAll('dialog:modal'); modal = m[m.length - 1] || null; } catch (_) { /* :modal is not supported */ }
+    if (!modal) { const m = document.querySelectorAll('[aria-modal="true"]'); for (let i = m.length - 1; i >= 0 && !modal; i--) if (visible(m[i])) modal = m[i]; }
+    if (!modal && trapped) { if (visible(trapped)) modal = trapped; else trapped = null; }
+    if (modal) return modal;
+    const fs = document.fullscreenElement || document.webkitFullscreenElement;
+    return fs && !/^(VIDEO|IFRAME|CANVAS|IMG|EMBED|OBJECT)$/.test(fs.tagName) ? fs : null;
+  }
+  function place() {
+    if (destroyed || !document.documentElement) return;
+    const target = container();
+    const parent = target || document.documentElement;
+    const focused = root.activeElement;
+    const moved = host.parentNode !== parent;
+    if (moved) parent.appendChild(host);
+    if (target && typeof host.showPopover === 'function') {
+      try { if (host.getAttribute('popover') !== 'manual') host.setAttribute('popover', 'manual'); if (!host.matches(':popover-open')) host.showPopover(); } catch (_) { /* not in the top layer, still usable */ }
+    } else if (host.hasAttribute('popover')) {
+      try { host.hidePopover(); } catch (_) {}
+      host.removeAttribute('popover');
+    }
+    if (focused && focused.isConnected && root.activeElement !== focused) { try { focused.focus({ preventScroll: true }); } catch (_) {} }
+    // Moving (or the browser entering fullscreen) can drop focus to the page body; an open bar takes it back,
+    // but never from an element of the app that has it.
+    else if (moved && ui.open && (ui.mode === 'input' || ui.mode === 'question') && (!document.activeElement || document.activeElement === document.body)) { try { input.focus({ preventScroll: true }); } catch (_) {} }
+  }
+  // Focus was taken back by the app: follow it into the container that holds it, then take focus again.
+  function followTrap() {
+    if (!ui.open || picking || root.activeElement) return;
+    const a = document.activeElement;
+    const c = a && a !== host && a !== document.body && a.closest ? a.closest(TRAP) : null;
+    if (!c || c === host.parentNode) return;
+    trapped = c; place();
+    if (ui.mode === 'input' || ui.mode === 'question') input.focus();
+  }
+  if (document.documentElement) place(); else listen(document, 'DOMContentLoaded', place, { once: true });
+  for (const type of ['close', 'cancel', 'toggle', 'fullscreenchange', 'webkitfullscreenchange']) listen(document, type, () => setTimeout(place, 0), true);
+  const mountTimer = setInterval(() => { if (!document.hidden) place(); }, 1000);
 
   renderBar(); renderSheet();
   return {
     open, close, toast, host,
-    destroy() { clearInterval(mountTimer); clearInterval(avoidTimer); clearInterval(tick); window.removeEventListener('resize', avoid); host.remove(); },
+    destroy() { destroyed = true; clearInterval(mountTimer); clearInterval(avoidTimer); clearInterval(tick); window.removeEventListener('resize', avoid); for (const off of offs.splice(0)) off(); host.remove(); },
   };
 }

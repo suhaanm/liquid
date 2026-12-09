@@ -80,11 +80,37 @@ await step('liquid check passes against the current build', async () => {
   assert.ok(r.checked >= 1);
 });
 
+// The CLI as CI runs it: the browser runs on this machine, the server plans and records.
+const cliCheck = (...extra) => new Promise((resolve) => {
+  const p = spawn(process.execPath, [path.join(ROOT, 'src/cli/index.js'), 'check', '--url', 'http://localhost:5101', '--server', SERVER, '--project', 'vanilla', '--token', ADMIN, '--json', ...extra], { cwd: DEMOS });
+  let out = ''; let err = ''; p.stdout.on('data', (d) => { out += d; }); p.stderr.on('data', (d) => { err += d; });
+  p.on('close', (code) => { let data = null; try { data = JSON.parse(out); } catch (_) {} resolve({ code, data, err, out }); });
+});
+
+await step('liquid check from the CLI runs the browser here and the server records it', async () => {
+  const r = await cliCheck();
+  assert.equal(r.code, 0, r.err + r.out);
+  assert.equal(r.data.ok, true); assert.ok(r.data.checked >= 1);
+});
+
+await step('liquid check on the server as a background job (no proxy timeout can cut it off)', async () => {
+  const res = await fetch(`${SERVER}/v1/admin/check?project=vanilla`, { method: 'POST', headers: { Authorization: `Bearer ${ADMIN}`, 'Content-Type': 'application/json', Prefer: 'respond-async' }, body: JSON.stringify({ url: 'http://localhost:5101' }) });
+  assert.equal(res.status, 202);
+  const { jobId } = await res.json();
+  let st;
+  for (let i = 0; i < 120; i++) { st = await admin(`/v1/admin/jobs/${jobId}`, 'vanilla'); if (st.status !== 'running') break; await new Promise((r) => setTimeout(r, 500)); }
+  assert.equal(st.status, 'done', JSON.stringify(st));
+  assert.equal(st.result.ok, true, JSON.stringify(st.result));
+});
+
 await step('liquid check flags changes an app update breaks (v2)', async () => {
   await startVanilla(true);
   const r = await admin('/v1/admin/check', 'vanilla', { method: 'POST', body: JSON.stringify({ url: 'http://localhost:5101' }) });
   assert.equal(r.ok, false);
   assert.ok(r.results.some((x) => x.status === 'broken' && x.missing.length), JSON.stringify(r.results));
+  const cli = await cliCheck();
+  assert.equal(cli.code, 1, 'the CLI fails the CI step');
+  assert.ok(cli.data.results.some((x) => x.status === 'broken'), cli.out);
 });
 
 await step('the app updates; the change breaks; Liquid repairs it live in the browser', async () => {

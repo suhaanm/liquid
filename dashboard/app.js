@@ -72,6 +72,18 @@ function readToken() {
   return session || localStorage.getItem('liquid:admin');
 }
 function forget() { localStorage.removeItem('liquid:admin'); sessionStorage.removeItem('liquid:session'); }
+// A long request answered with a job id: wait for its result (any server can answer).
+async function job(started) {
+  if (!started || !started.jobId) return started;
+  for (let i = 0; i < 600; i++) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const st = await api(`/v1/admin/jobs/${started.jobId}`);
+    if (st.status === 'done') return st.result;
+    if (st.status === 'error') throw new Error(st.error || 'It did not finish');
+  }
+  throw new Error('This is taking too long; try again later');
+}
+
 async function api(path, opts = {}) {
   const sep = path.includes('?') ? '&' : '?';
   const res = await fetch(`${BASE}${path}${state.project && !state.viaSession ? `${sep}project=${encodeURIComponent(state.project)}` : ''}`, { ...opts, headers: { Authorization: `Bearer ${state.token}`, 'Content-Type': 'application/json', ...(opts.headers || {}) } });
@@ -175,7 +187,7 @@ async function viewOverview() {
 async function openInsights() {
   const body = h('div', { class: 'db' }, h('p', { class: 'muted', text: 'Reading every request and kept change…' }));
   openDrawer(h('div', { class: 'dh' }, h('div', { style: 'flex:1' }, h('h2', { text: 'What people want' })), h('button', { class: 'icon-btn', 'aria-label': 'Close', onclick: closeDrawer }, icon('close'))), body);
-  try { const r = await api('/v1/admin/insights', { method: 'POST', body: '{}' }); fill(body, markdown(r.text)); } catch (e) { fill(body, h('p', { class: 'muted', text: e.message })); }
+  try { const r = await job(await api('/v1/admin/insights', { method: 'POST', body: '{"async":true}' })); fill(body, markdown(r.text)); } catch (e) { fill(body, h('p', { class: 'muted', text: e.message })); }
 }
 
 // ---------- changes ----------
@@ -353,9 +365,26 @@ async function viewRun(id) {
 // ---------- people ----------
 async function viewPeople() {
   const { users } = await api('/v1/admin/users');
-  page('People', [], users.length ? h('div', { class: 'card', style: 'overflow:auto' }, h('table', { class: 'tbl' }, h('thead', null, h('tr', null, ['Name', 'Changes', 'Time zone', 'Last seen'].map((t, i) => h('th', { class: i === 1 || i === 3 ? 'r' : '', text: t })))),
-    h('tbody', null, users.map((u) => h('tr', null, h('td', null, h('div', { class: 'ttl', text: u.name || u.id }, u.owner ? h('span', { class: 'tag', style: 'margin-left:8px', text: 'owner' }) : null), h('div', { class: 'sub', text: u.email || (u.anonymous ? 'anonymous' : u.id) })), h('td', { class: 'r num', text: u.changes }), h('td', { class: 'faint', text: u.timezone || '—' }), h('td', { class: 'r faint num', text: ago(u.last_seen) }))))))
+  page('People', [], users.length ? h('div', { class: 'card', style: 'overflow:auto' }, h('table', { class: 'tbl' }, h('thead', null, h('tr', null, ['Name', 'Changes', 'Time zone', 'Last seen', ''].map((t, i) => h('th', { class: i === 1 || i === 3 ? 'r' : '', text: t })))),
+    h('tbody', null, users.map((u) => h('tr', null, h('td', null, h('div', { class: 'ttl', text: u.name || u.id }, u.owner ? h('span', { class: 'tag', style: 'margin-left:8px', text: 'owner' }) : null), h('div', { class: 'sub', text: u.email || (u.anonymous ? 'anonymous' : u.id) })), h('td', { class: 'r num', text: u.changes }), h('td', { class: 'faint', text: u.timezone || '—' }), h('td', { class: 'r faint num', text: ago(u.last_seen) }), h('td', { class: 'r' }, personActions(u)))))))
     : h('div', { class: 'card empty' }, h('span', { class: 'big', text: 'Nobody yet' })));
+}
+
+// A person's data, for access and deletion requests: download everything Liquid holds about them, or erase it.
+function personActions(u) {
+  const exp = h('button', { class: 'btn ghost', title: 'Download everything Liquid holds about this person (JSON)', onclick: async (e) => {
+    e.currentTarget.disabled = true;
+    try {
+      const data = await api(`/v1/admin/users/${encodeURIComponent(u.id)}/export`);
+      const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })), download: `liquid-${u.id}.json` });
+      document.body.appendChild(a); a.click(); a.remove();
+    } catch (err) { toast(err.message); } finally { e.currentTarget.disabled = false; }
+  } }, h('span', { text: 'Export' }));
+  const del = h('button', { class: 'btn ghost', title: 'Erase this person and their own changes, requests, runs and stored data', onclick: async () => {
+    if (!window.confirm(`Erase ${u.name || u.id}? Their own changes, stored data, requests, runs, notifications and emails are deleted for good. Changes they applied for everyone stay, without their name.`)) return;
+    try { const r = await api(`/v1/admin/users/${encodeURIComponent(u.id)}`, { method: 'DELETE' }); toast(`Erased (${r.changes} change${r.changes === 1 ? '' : 's'})`); viewPeople(); } catch (err) { toast(err.message); }
+  } }, h('span', { text: 'Erase' }));
+  return h('div', { class: 'inrow' }, exp, del);
 }
 
 // ---------- settings ----------
@@ -493,12 +522,15 @@ function aiCard(state) {
   }) }, h('span', { text: 'Save' }));
   const resetBtn = saved ? h('button', { class: 'btn ghost', type: 'button', title: 'Forget what was set here and use liquid.config.json', onclick: (e) => act(e.currentTarget, async () => { await api(`/v1/admin/ai?scope=${v.scope}`, { method: 'DELETE' }); toast('Back to the config file settings'); await refreshOverview(); route(); }) }, 'Reset to config file') : null;
   const removeKey = saved && saved.keySet ? h('button', { class: 'linkish', type: 'button', onclick: (e) => act(e.currentTarget, async () => { await api('/v1/admin/ai', { method: 'PUT', body: JSON.stringify({ scope: v.scope, apiKey: null }) }); toast('Key removed'); await refreshOverview(); route(); }) }, 'Remove saved key') : null;
-  if (removeKey) keyField.appendChild(removeKey);
+  if (removeKey && !state.locked) keyField.appendChild(removeKey);
+  // Settings managed as code (ai.locked / LIQUID_SETTINGS_LOCKED): shown and testable, not changeable here.
+  if (state.locked) { saveBtn.disabled = true; saveBtn.title = 'AI settings are managed in configuration on this server'; }
 
   const card = h('div', { class: 'card ai' },
     h('div', { class: 'card-h' }, h('h2', { text: 'AI provider' }), h('span', { class: `pill ${eff.source === 'dashboard' ? 'info' : ''}`, text: eff.source === 'dashboard' ? 'Set here' : 'From config file' }), h('span', { class: 'sp' }), h('span', { class: 'faint', text: `Now: ${eff.label}${eff.model ? ` · ${eff.model}` : ''}` })),
     h('div', { class: 'card-b' },
       eff.problem ? h('div', { class: 'ai-warn', role: 'status' }, icon('alert', 15), h('span', { text: eff.problem })) : null,
+      state.locked ? h('div', { class: 'ai-warn', role: 'status' }, icon('shield', 15), h('span', { text: 'These settings are managed in configuration on this server (locked). You can test them here; change them in liquid.config.json or the environment.' })) : null,
       h('div', { class: 'form' },
         field('Provider', provSel), field('Model', h('div', { class: 'inrow' }, modelIn, loadBtn, modelList)),
         keyField, effortField, baseField, authField, cloudFields.region, cloudFields.projectId, cloudFields.resource, cloudFields.apiVersion),
@@ -510,8 +542,8 @@ function aiCard(state) {
           field('Requests at once', concIn, 'Others wait in a queue (per Liquid server)'), field('Request timeout (ms)', timeoutIn, 'How long one call to the model may take'),
           field('Max output tokens per reply', maxTokIn), field('Extra headers (JSON)', headersIn),
           field('Extra request fields (JSON)', extraIn, 'Sent with every request, e.g. reasoning settings'))),
-      h('div', { class: 'ai-foot' }, h('div', { class: 'scope' }, h('span', { class: 'lbl', text: 'Apply to' }), scopeSeg), h('span', { class: 'sp' }), status, resetBtn, testBtn, saveBtn),
-      h('p', { class: 'hint', text: `Saved settings apply to the next request, with no restart or redeploy. Keys are encrypted on the server${state.settingsKeyFromEnv ? ' with LIQUID_SETTINGS_KEY' : ''} and never shown again.` })));
+      h('div', { class: 'ai-foot' }, state.locked ? null : h('div', { class: 'scope' }, h('span', { class: 'lbl', text: 'Apply to' }), scopeSeg), h('span', { class: 'sp' }), status, state.locked ? null : resetBtn, testBtn, state.locked ? null : saveBtn),
+      state.locked ? null : h('p', { class: 'hint', text: `Saved settings apply to the next request, with no restart or redeploy. Keys are encrypted on the server${state.settingsKeyFromEnv ? ' with LIQUID_SETTINGS_KEY' : ''} and never shown again.` })));
   sync(false);
   return card;
 }
