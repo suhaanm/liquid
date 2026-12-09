@@ -179,8 +179,13 @@ ${code}
     return { ok: true, result: JSON.parse(json), logs, ms: Date.now() - started };
   } catch (e) {
     let message = e && e.message ? e.message : String(e);
-    if (/interrupted/i.test(message) || cpuUsed > L.cpuMs || Date.now() - started > L.timeoutMs) message = Date.now() - started > L.timeoutMs ? `timed out after ${L.timeoutMs} ms` : cpuUsed > L.cpuMs || /interrupted/i.test(message) ? `used more than ${L.cpuMs} ms of CPU time (infinite loop?)` : message;
+    // QuickJS checks the interrupt handler only every so many operations, so a heavy loop can overshoot both limits
+    // before it is stopped: code that used up its CPU budget is reported as such, waiting past the deadline as a timeout.
+    const overCpu = cpuUsed > L.cpuMs; const overTime = Date.now() - started > L.timeoutMs;
     if (/out of memory/i.test(message)) message = `ran out of memory (limit ${L.memoryMB} MB)`;
+    else if (overCpu) message = `used more than ${L.cpuMs} ms of CPU time (infinite loop?)`;
+    else if (overTime) message = `timed out after ${L.timeoutMs} ms`;
+    else if (/interrupted/i.test(message)) message = `used more than ${L.cpuMs} ms of CPU time (infinite loop?)`;
     return { ok: false, error: message, logs, ms: Date.now() - started };
   } finally {
     cleanup();
