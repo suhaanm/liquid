@@ -1,6 +1,8 @@
 // Vue adapter: app.use(LiquidPlugin, { project, user }) and useLiquidExpose() in setup().
 import { onBeforeUnmount } from 'vue';
-import { Liquid } from '../client/index.js';
+// The built browser bundle: it has everything the widget needs (icons, fonts) baked in, so apps that bundle this
+// adapter need nothing beyond useliquid itself.
+import { Liquid } from '../../dist/liquid.mjs';
 
 export const LiquidPlugin = {
   install(app, options = {}) {

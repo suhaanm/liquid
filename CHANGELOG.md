@@ -5,6 +5,93 @@ and versions follow [Semantic Versioning](https://semver.org/) (while in 0.x, mi
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-09
+
+Liquid on the front-ends, identity setups and infrastructure large organisations really run, with the safety to match.
+
+### Security
+
+- **Changes for everyone are never rewritten behind owners' backs**: a repair started by someone who isn't an owner
+  waits for an owner (`repair.applyGlobal`), can't widen the pages a change runs on or add server functions, and is only
+  tested in the reporter's browser when that report can be trusted.
+- **The change lint stops what injected instructions would produce**: no loading from other sites (images, styles,
+  frames, forms, pings) in JavaScript, CSS or check code (links stay allowed; `runtime.allowHosts` for a CDN), no
+  aliasing of `window`/`document`, `defaultView`, `Image`, `Worker`, WebRTC, `Reflect`, string timers, inline handlers or
+  `<script>`/`<iframe>` in markup; `js` checks are linted and must be one expression; check results are redacted.
+- **The app's source is read for owners only** (`source.agentAccess`), the list of secret files covers far more stacks
+  (`.git`, `.ssh`, `database.yml`, `appsettings.*.json`, `wp-config.php`, Terraform state, keystores…), and what the
+  code tools return is redacted.
+- A server function could hold the server's event loop by looping while a host call was pending; CPU time now counts
+  across every slice, with a wall-clock limit on top.
+- Raw SQL could read hidden columns through whole-row references (`to_jsonb(u)`, `u::text`); SQLite connector queries
+  ignored their time limit and blocked the server (now in a separate process, stopped on time); MySQL could fetch past
+  `maxRows`; the agent's code search could hang on a backtracking pattern (now PCRE2 or a worker with a time limit).
+- **Tenants fail closed**: a token without the configured tenant claim is refused instead of making an unscoped owner
+  (`identity.tenantOptional` to allow it).
+- **`LIQUID_BACKEND_SECRET`** signs calls to your backend with a secret that can't mint sign-in tokens; the Node and
+  Python helpers accept several secrets while rotating.
+- Per-address limits used the left-most `X-Forwarded-For` entry, which clients write themselves; `trustProxy` is now a
+  hop count and the address is taken from the right.
+- Spend: guests share one daily budget (`ai.budgetGuestsPerDayUsd`), a cost cap per request (`ai.maxCostPerRequestUsd`),
+  the app budget re-checked when a queued request starts, a bounded queue (`ai.maxQueued`) served fairly between
+  tenants, and every part of the page context size-limited.
+
+### Added
+
+- **Front-ends**: changes survive DOM morphing (Turbo 8, Phoenix LiveView, Livewire, htmx + idiomorph); Turbo's page
+  cache keeps no stale copies; a body swap that signs someone else in switches Liquid to them; Angular apps stay stable
+  (Liquid runs outside the zone); Prototype.js pages work; monitoring tools' tracing headers pass CORS; `ctx.api` writes
+  carry the framework's CSRF token (Rails, Django, Laravel, Phoenix, Spring, ASP.NET); `ctx.on` with `>>>` selectors.
+- **One live-update connection per browser**, shared by its tabs (six tabs on HTTP/1.1 no longer stall the app).
+- **Firefox and Safari's engine (WebKit)**: the browser suites run there (`BROWSER=firefox|webkit|chrome|msedge`), and so
+  does CI; Trusted Types now work in both.
+- **Identity**: several JWKS URLs, `{tenantid}` issuers (Entra multi-tenant), `requiredClaims` (Cognito access tokens,
+  chosen tenants), claim paths through keys with dots (Auth0 namespaces, Keycloak clients), `emailVerified`, a sign-in
+  proxy's header (`identity.header`: Cloudflare Access, Google IAP), environment variables for the id claim, owner rules,
+  required claims and guests, and rejected sign-ins logged with the reason.
+- **Integrations**: TypeScript types for every entry point; the React, Vue and Svelte adapters bundle from the npm package;
+  the backend signature documented with a test vector and code in Ruby, Go, Java, PHP, C# and Elixir;
+  `verifyLiquidRequest` takes Fetch `Headers` and `liquidCapability` works after a body parser; Python `request_path`
+  and `sign_token(tenant=, claims=)`.
+- **CLI**: `liquid project export|import` (staging → production), `liquid db backup`, `liquid doctor --json` (exits 1 on a
+  problem; checks identity settings, fetches the JWKS, flags unknown options), `liquid init` on Nx and Angular CLI
+  workspaces (and skips shared libraries).
+- **Operations**: PostgreSQL failovers and dropped connections never crash a server; query timeouts; schema changes only
+  when something is missing (lock timeout, indexes built concurrently); LISTEN checked before it is trusted (poolers);
+  heartbeats on the database's clock and no cleanup right after an outage; AI requests finish during a deploy
+  (`LIQUID_RUN_DRAIN_MS`) and new ones are sent elsewhere; repositories cloned in the background; scheduled functions
+  share a few slots and spread over their minute; indexes for background work on large tables; a schedule flag instead
+  of scanning every version; `LIQUID_CONFIG_JSON`; the image runs as OpenShift's random user; the Kubernetes example has a
+  ConfigMap, a PodDisruptionBudget, a startup probe and a pinned tag.
+- **Customisation**: `Liquid.configure({ theme, accent })`, theme `auto` follows the app's own dark mode, analytics events
+  (`open`, `close`, `request`, `kept`, `undone`), `data-lang`, `data-csrf`, `sharedStream`; calls made before Liquid starts
+  are queued.
+- Mobile: the widget stays above the on-screen keyboard and home indicator, and its field never makes iOS zoom.
+
+### Changed
+
+- **Page load**: cached changes apply before the identity lookup finishes, the widget is built when the browser is idle
+  (about 80 ms less blocking script on a slow phone), health reports go out in one request per page (and "ok" at most
+  every 10 minutes per change), and the changes list revalidates with an ETag.
+- Watchers look only at what changed since the last frame, and deep (`>>>`) queries use a list of known shadow roots:
+  far less CPU on very large, busy pages.
+- The agent's page snapshot no longer collapses the columns of a table row or the items of a navigation.
+- Saved API keys are re-encrypted with a new settings key only with `LIQUID_SETTINGS_REKEY=1` (rollbacks keep working).
+- A broken change for everyone writes at most one health row every 15 seconds and pushes to browsers only when its
+  status changes; browsers refetch spread over a few seconds.
+- Provider retries honour `retry-after-ms` and date `Retry-After` (up to a minute), retry mid-run instead of failing, and a
+  run that outgrows the model's context drops older tool output and carries on; the Anthropic engine uses `maxTokens` and
+  `extraBody` and caches the conversation as it grows.
+
+### Fixed
+
+- `read_change` never returned anything (a missing `await`).
+- Visitors whose browser blocks storage all shared one guest id.
+- Option/Alt + L swallowed `@` (German Macs) and `ł` (Polish) in the app's own fields.
+- `ctx.on` with a `>>>` selector never fired.
+- `/v1/stream` could leave a stream behind when the browser left while the database was slow.
+- `liquid doctor` read the provider from `/health`, which no longer reports it.
+
 ## [0.3.0] - 2026-12-09
 
 Liquid inside complex apps and large, multi-server deployments.
@@ -133,7 +220,8 @@ First public release.
 - Server configuration through environment variables alone (`LIQUID_ORIGINS`, `LIQUID_IDENTITY`, `LIQUID_OWNERS`,
   `LIQUID_PROJECT`), and `https://*.example.com` origin patterns.
 
-[Unreleased]: https://github.com/suhaanm/liquid/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/suhaanm/liquid/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/suhaanm/liquid/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/suhaanm/liquid/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/suhaanm/liquid/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/suhaanm/liquid/releases/tag/v0.1.0

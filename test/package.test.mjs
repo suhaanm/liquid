@@ -72,6 +72,56 @@ assert.doesNotMatch(g.stdout + g.stderr, /install-scripts|allow-scripts/i);
 assert.equal(execFileSync(path.join(prefix, 'bin/liquid'), ['--version'], { encoding: 'utf8' }).trim(), pkg.version);
 step('npm install -g works, with no install-script warnings');
 
+// 4b. The framework adapters bundle from the installed package (an app's bundler sees only what the package ships).
+{
+  const esbuild = await import('esbuild');
+  const appDir = fs.mkdtempSync(path.join(tmp, 'app-'));
+  const nm = path.join(prefix, process.platform === 'win32' ? 'node_modules' : 'lib/node_modules');
+  for (const [name, code] of [
+    ['react', "import { LiquidProvider, useLiquid } from 'useliquid/react'; console.log(typeof LiquidProvider, typeof useLiquid);"],
+    ['vue', "import { LiquidPlugin, useLiquidExpose } from 'useliquid/vue'; console.log(typeof LiquidPlugin, typeof useLiquidExpose);"],
+    ['svelte', "import { initLiquid, liquidExpose } from 'useliquid/svelte'; console.log(typeof initLiquid, typeof liquidExpose);"],
+    ['client', "import { Liquid } from 'useliquid/client'; console.log(Liquid.version);"],
+  ]) {
+    const entry = path.join(appDir, `${name}.js`); fs.writeFileSync(entry, code);
+    const out = await esbuild.build({ entryPoints: [entry], bundle: true, write: false, format: 'esm', platform: 'browser', external: ['react', 'vue', 'svelte', 'svelte/*'], nodePaths: [nm], logLevel: 'silent' }).catch((e) => ({ errors: e.errors || [{ text: e.message }] }));
+    assert.ok(!out.errors || !out.errors.length, `useliquid/${name} does not bundle: ${(out.errors || []).map((x) => x.text).join('; ')}`);
+  }
+}
+step('the React, Vue, Svelte and client entry points bundle from the installed package');
+
+// 4c. TypeScript projects get types for every entry point (strict, with bundler and node16 resolution).
+{
+  const tscPath = [path.join(root, 'node_modules/typescript/bin/tsc'), path.join(root, 'demos/angular/node_modules/typescript/bin/tsc'), process.env.TSC].find((p) => p && fs.existsSync(p));
+  if (!tscPath) console.log('  - TypeScript not found here: skipping the types check');
+  else {
+    const tsDir = fs.mkdtempSync(path.join(tmp, 'ts-'));
+    fs.mkdirSync(path.join(tsDir, 'node_modules'));
+    fs.symlinkSync(path.join(prefix, process.platform === 'win32' ? 'node_modules' : 'lib/node_modules', 'useliquid'), path.join(tsDir, 'node_modules/useliquid'), 'dir');
+    fs.writeFileSync(path.join(tsDir, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(tsDir, 'app.ts'), `import { Liquid } from 'useliquid/client';
+import { LiquidProvider, useLiquidExpose } from 'useliquid/react';
+import { LiquidPlugin } from 'useliquid/vue';
+import { initLiquid } from 'useliquid/svelte';
+import { LiquidScript, signLiquidToken } from 'useliquid/next';
+import { signUserToken, verifyLiquidRequest, liquidCapability } from 'useliquid/node';
+import { createLiquidServer, resolveConfig } from 'useliquid';
+Liquid.init({ project: 'x', theme: 'auto' }).configure({ accent: '#e11d48' });
+const off: () => void = Liquid.expose('cart', { get: () => [1] });
+const t: string = signUserToken({ id: 'u1', tenant: 'acme' });
+const who = verifyLiquidRequest(new Headers(), '', ['a', 'b']);
+if (who) console.log(who.userId);
+void [LiquidProvider, useLiquidExpose, LiquidPlugin, initLiquid, LiquidScript, signLiquidToken, liquidCapability, off, t, createLiquidServer, resolveConfig];
+`);
+    for (const [module, moduleResolution] of [['esnext', 'bundler'], ['node16', 'node16']]) {
+      fs.writeFileSync(path.join(tsDir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true, noEmit: true, module, moduleResolution, target: 'es2022', lib: ['es2022', 'dom'], types: [] }, files: ['app.ts'] }));
+      const tc = spawnSync(process.execPath, [tscPath, '-p', tsDir], { encoding: 'utf8' });
+      assert.equal(tc.status, 0, `${moduleResolution}: ${tc.stdout}${tc.stderr}`);
+    }
+  }
+}
+step('TypeScript: every entry point has types (strict; bundler and node16 resolution)');
+
 // 4. Old Node: a clear message, nothing installed.
 const fakeBin = path.join(tmp, 'fake-bin'); fs.mkdirSync(fakeBin);
 fs.writeFileSync(path.join(fakeBin, 'node'), '#!/bin/sh\necho 20.11.0\n'); fs.chmodSync(path.join(fakeBin, 'node'), 0o755);

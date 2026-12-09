@@ -135,12 +135,44 @@ export async function anthropicClient(cfg) {
   return new Anthropic(opts);
 }
 
+// ---------- shared by the engines ----------
+// How long a provider asks us to wait: retry-after-ms, Retry-After in seconds or as a date; capped at a minute.
+export function retryDelayMs(headers, attempt) {
+  const get = (k) => (headers && typeof headers.get === 'function' ? headers.get(k) : headers && headers[k]);
+  const ms = Number(get('retry-after-ms'));
+  if (ms > 0) return Math.min(ms, 60000);
+  const ra = get('retry-after');
+  if (ra != null && ra !== '') {
+    const secs = Number(ra);
+    if (Number.isFinite(secs)) return Math.min(Math.max(secs, 0) * 1000, 60000);
+    const at = Date.parse(ra);
+    if (Number.isFinite(at)) return Math.min(Math.max(at - Date.now(), 0), 60000);
+  }
+  return Math.min(2000 * 2 ** attempt, 30000) + Math.floor(Math.random() * 500);
+}
+export const CONTEXT_OVERFLOW = /prompt is too long|context.{0,20}(length|window|limit)|maximum context|too many (input )?tokens|input is too long|reduce the length/i;
+// Tool output from earlier turns is the bulk of a long run; when a run outgrows the model's context (or gets large),
+// older results are replaced by a note, keeping the most recent ones whole.
+const ELIDED = '[earlier tool output removed to save space; call the tool again if you need it]';
+export function compactHistory(messages, { keep = 4, toolResult, setToolResult }) {
+  let seen = 0; let changed = false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const r = toolResult(messages[i]);
+    if (r == null) continue;
+    if (seen++ < keep) continue;
+    if (r !== ELIDED && r.length > 200) { setToolResult(messages[i], ELIDED); changed = true; }
+  }
+  return changed;
+}
+const historySize = (messages) => { let n = 0; for (const m of messages) n += typeof m.content === 'string' ? m.content.length : JSON.stringify(m.content || '').length; return n; };
+const MAX_HISTORY_CHARS = 600000;
+
 function anthropicProvider(cfg) {
   let client = null;
   const preset = presetFor(cfg.provider) || {};
   return {
     name: cfg.provider || 'anthropic',
-    async run({ system, prompt, tools, model, effort, maxTurns = 40, signal, onStep = () => {} }) {
+    async run({ system, prompt, tools, model, effort, maxTurns = 40, signal, onStep = () => {}, maxCostUsd = null }) {
       if (!client) { try { client = await anthropicClient(cfg); } catch (e) { return { finalText: '', costUsd: 0, turns: 0, error: e.message, usage: { input: 0, output: 0 } }; } }
       const toolDefs = tools.map((t) => {
         const schema = z.toJSONSchema(z.object(t.shape));
@@ -150,15 +182,25 @@ function anthropicProvider(cfg) {
       const messages = [{ role: 'user', content: prompt }];
       let finalText = ''; let turns = 0; let costUsd = 0; let error = null; let jsonRetries = 0; const usage = { input: 0, output: 0 };
       const [pin, pout] = pricesFor(cfg, model) || CLAUDE_PRICES['claude-opus-5-5'];
+      // anthropic tool results live in user messages as { type: 'tool_result', content }
+      const trOf = (m) => (m.role === 'user' && Array.isArray(m.content) && m.content[0] && m.content[0].type === 'tool_result' ? m.content.map((b) => String(b.content || '')).join('') : null);
+      const setTr = (m, text) => { m.content = m.content.map((b) => ({ ...b, content: text })); };
+      let compacted = false; let busy = 0;
       while (turns < maxTurns) {
         if (signal && signal.aborted) { error = 'cancelled'; break; }
+        if (historySize(messages) > MAX_HISTORY_CHARS) compactHistory(messages, { toolResult: trOf, setToolResult: setTr });
         let msg;
         try {
+          // The system prompt and the conversation so far are cached: each turn pays full price only for what is new.
+          const last = messages[messages.length - 1];
+          const lastContent = typeof last.content === 'string' ? [{ type: 'text', text: last.content }] : last.content;
+          const sent = [...messages.slice(0, -1), { ...last, content: lastContent.map((b, i) => (i === lastContent.length - 1 ? { ...b, cache_control: { type: 'ephemeral' } } : b)) }];
           const params = {
-            model, max_tokens: 32000,
+            model, max_tokens: Number(cfg.maxTokens) || 32000,
             system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }],
-            tools: toolDefs, messages,
+            tools: toolDefs, messages: sent,
             ...(effort ? { output_config: { effort } } : {}),
+            ...(cfg.extraBody && typeof cfg.extraBody === 'object' ? cfg.extraBody : {}),
           };
           // Anthropic's server-side fallback exists on its own API only, not through clouds or gateways.
           const fallbackable = !preset.cloud && !cfg.baseUrl && /^claude-(opus-5|fable-5|sonnet-5-5)/.test(model);
@@ -171,6 +213,10 @@ function anthropicProvider(cfg) {
           if (signal && signal.aborted) { error = 'cancelled'; break; }
           const isApi = e && typeof e.status === 'number';
           if (!isApi && jsonRetries++ < 2) continue; // unparseable streamed tool input or dropped connection: re-issue the turn
+          // Outgrew the model's context: drop older tool output once and carry on.
+          if (isApi && e.status === 400 && CONTEXT_OVERFLOW.test(e.message || '') && !compacted) { compacted = true; if (compactHistory(messages, { keep: 2, toolResult: trOf, setToolResult: setTr })) continue; }
+          // Busy or rate limited in the middle of a run: wait as asked and retry this turn instead of losing the work.
+          if (isApi && RETRY_STATUS.has(e.status) && turns > 0 && busy++ < 4) { await new Promise((r) => setTimeout(r, retryDelayMs(e.headers, busy - 1))); continue; }
           error = isApi && e.status === 401 ? `The ${preset.label || 'Anthropic'} credentials are missing or invalid (${preset.cloud ? 'check the server\'s cloud credentials' : 'add the key in Settings → AI provider, or set ANTHROPIC_API_KEY'}).` : (e.message || String(e));
           break;
         }
@@ -178,7 +224,9 @@ function anthropicProvider(cfg) {
         const u = msg.usage || {};
         usage.input += (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0); usage.output += u.output_tokens || 0;
         costUsd += ((u.input_tokens || 0) * pin + (u.cache_creation_input_tokens || 0) * pin * 1.25 + (u.cache_read_input_tokens || 0) * pin * 0.05 + (u.output_tokens || 0) * pout) / 1e6;
+        busy = 0;
         if (msg.stop_reason === 'refusal') { error = 'Claude declined this request.'; break; }
+        if (maxCostUsd && costUsd >= maxCostUsd) { error = `This request reached its cost limit ($${maxCostUsd}).`; break; }
         messages.push({ role: 'assistant', content: msg.content });
         const uses = msg.content.filter((b) => b.type === 'tool_use');
         const texts = msg.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
@@ -276,7 +324,7 @@ function openAIProvider(cfg) {
   };
   return {
     name: cfg.provider || 'custom',
-    async run({ system, prompt, tools, model, maxTurns = 40, signal, onStep = () => {} }) {
+    async run({ system, prompt, tools, model, maxTurns = 40, signal, onStep = () => {}, maxCostUsd = null }) {
       const usage = { input: 0, output: 0 };
       if (!baseUrl) return { finalText: '', costUsd: 0, turns: 0, usage, error: 'No API address is set for this provider (Settings → AI provider → Base URL).' };
       if (!model) return { finalText: '', costUsd: 0, turns: 0, usage, error: `Choose a model for ${preset.label} in Settings → AI provider.` };
@@ -294,28 +342,32 @@ function openAIProvider(cfg) {
             res = await fetch(endpointUrl(baseUrl, '/chat/completions', cfg.apiVersion), { method: 'POST', headers: headersFor(), body: JSON.stringify(body), signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
           } catch (e) {
             if (signal && signal.aborted) throw Object.assign(new Error('cancelled'), { cancelled: true });
-            if (attempt < 2) { await new Promise((r) => setTimeout(r, 1500 * (attempt + 1))); continue; }
+            if (attempt < 3) { await new Promise((r) => setTimeout(r, 1500 * (attempt + 1))); continue; }
             throw new Error(`Could not reach ${preset.label} at ${baseUrl}: ${e.cause && e.cause.code ? e.cause.code : e.message}`);
           }
           const text = await res.text();
           let data = null; try { data = JSON.parse(text); } catch (_) {}
           if (res.ok && data) return data;
-          if (RETRY_STATUS.has(res.status) && attempt < 2) {
-            const wait = Math.min(20, Number(res.headers.get('retry-after')) || 2 * (attempt + 1));
-            await new Promise((r) => setTimeout(r, wait * 1000)); continue;
-          }
+          if (RETRY_STATUS.has(res.status) && attempt < 4) { await new Promise((r) => setTimeout(r, retryDelayMs(res.headers, attempt))); continue; }
           const msg = (data && (data.error && (data.error.message || data.error) || data.message || data.detail)) || text.slice(0, 300) || res.statusText;
           throw Object.assign(new Error(`${preset.label} returned ${res.status}: ${typeof msg === 'string' ? msg : JSON.stringify(msg)}`.slice(0, 600)), { status: res.status });
         }
       };
+      const trOf = (m) => (m.role === 'tool' ? String(m.content || '') : null);
+      const setTr = (m, text) => { m.content = text; };
+      let compacted = false;
       while (turns < maxTurns) {
         if (signal && signal.aborted) { error = 'cancelled'; break; }
+        if (historySize(messages) > MAX_HISTORY_CHARS) compactHistory(messages, { toolResult: trOf, setToolResult: setTr });
         const body = { model, messages, tools: toolDefs, ...(cfg.maxTokens ? { [preset.maxTokensParam || 'max_tokens']: Number(cfg.maxTokens) } : {}), ...(cfg.extraBody && typeof cfg.extraBody === 'object' ? cfg.extraBody : {}) };
         let data;
-        try { data = await post(body); } catch (e) { error = e.cancelled ? 'cancelled' : (e.status === 401 || e.status === 403 ? `${preset.label} rejected the API key (${e.message.split(': ').slice(1).join(': ').slice(0, 160)})` : e.message); break; }
+        try { data = await post(body); } catch (e) {
+          if (e.status === 400 && CONTEXT_OVERFLOW.test(e.message || '') && !compacted) { compacted = true; if (compactHistory(messages, { keep: 2, toolResult: trOf, setToolResult: setTr })) continue; }
+          error = e.cancelled ? 'cancelled' : (e.status === 401 || e.status === 403 ? `${preset.label} rejected the API key (${e.message.split(': ').slice(1).join(': ').slice(0, 160)})` : e.message); break; }
         turns++;
         const u = data.usage || {};
         usage.input += u.prompt_tokens || u.input_tokens || 0; usage.output += u.completion_tokens || u.output_tokens || 0;
+        if (maxCostUsd && prices && (usage.input * prices[0] + usage.output * prices[1]) / 1e6 >= maxCostUsd) { error = `This request reached its cost limit ($${maxCostUsd}).`; break; }
         const choice = (data.choices || [])[0];
         if (!choice || !choice.message) { error = `${preset.label} returned no message${data.error ? `: ${data.error.message || data.error}` : ''}`; break; }
         const msg = choice.message;

@@ -1,5 +1,6 @@
 // Per-person, per-change data that survives reloads and devices: cached locally, synced to the server,
 // writable by the change's server functions too (pushed back over the event stream).
+import { stringify } from './json.js';
 const MAX_VALUE_BYTES = 100_000;
 
 export function createStores(api, { cacheKey }) {
@@ -7,7 +8,7 @@ export function createStores(api, { cacheKey }) {
   const pendingKey = `${cacheKey}:pending`;
 
   const lsGet = (k) => { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch (_) { return null; } };
-  const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (_) {} };
+  const lsSet = (k, v) => { try { localStorage.setItem(k, stringify(v)); } catch (_) {} };
 
   function cacheFor(id) {
     let c = caches.get(id);
@@ -35,10 +36,10 @@ export function createStores(api, { cacheKey }) {
 
   function setLocal(id, key, value, doPersist = true) {
     const c = cacheFor(id);
-    const before = JSON.stringify(c.data.get(key));
+    const before = stringify(c.data.get(key));
     if (value === undefined) c.data.delete(key); else c.data.set(key, value);
     if (doPersist) persist(id);
-    if (before !== JSON.stringify(value)) notify(id, key, value);
+    if (before !== stringify(value)) notify(id, key, value);
   }
 
   async function flush() {
@@ -67,7 +68,7 @@ export function createStores(api, { cacheKey }) {
     const write = async (key, value, op) => {
       const k = String(key);
       if (op !== 'del') {
-        const size = JSON.stringify(value ?? null).length;
+        const size = stringify(value ?? null).length;
         if (size > MAX_VALUE_BYTES) throw new Error(`store value for "${k}" is ${size} bytes; the limit is ${MAX_VALUE_BYTES}`);
       }
       setLocal(id, k, op === 'del' ? undefined : value);

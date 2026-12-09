@@ -35,22 +35,24 @@ secrets, email settings, the alert webhook, connector options and the AI key.
 | `database` | Liquid's own storage. Leave it out for one SQLite file in `dataDir`; a PostgreSQL URL (`"postgres://…"`, or `{ "url", "schema", "poolSize", "ssl", "ca" }`) lets several servers share one database. See [Deploying](deploying.md#storage) |
 | `publicUrl` | how browsers reach Liquid when that differs from its own address, e.g. `https://app.example.com/liquid` behind the app's own proxy. Its path becomes `basePath` |
 | `basePath` | serve everything under a prefix such as `/liquid` (requests without the prefix still work) |
-| `identity` | `mode`, `secret`/`secrets`, `jwksUrl`, `publicKey`, `issuer`, `audience`, `claims`, `owners`, `ownerRules`, `ownerEmails`, `ownerDomains`, `anonymous`, `sessionHours`; see [Identity](identity.md) |
-| `ai` | provider, model, effort, limits, prices, `fallback`, `maxConcurrent` (per server), `maxConcurrentTotal` (across all servers and projects), `locked` (only configuration sets the provider; the dashboard can't change it); see [AI providers](ai-providers.md) |
-| `source` | `root`: the code the AI may read (never secret files) and Promote works in; or `repository` + `token` (+ `branch`, `path`) for Liquid to keep its own clone. See [What the AI can see](agent-context.md) |
+| `identity` | `mode`, `secret`/`secrets`, `jwksUrl` (one URL or a list), `publicKey`, `issuer` (may contain `{tenantid}`), `audience`, `requiredClaims`, `claims` (the `tenant` claim is then required unless `tenantOptional`), `owners`, `ownerRules`, `ownerEmails`, `ownerDomains`, `emailVerified`, `header` (a sign-in proxy's token header), `anonymous`, `sessionHours`; see [Identity](identity.md) |
+| `backendSecret` | signs Liquid's calls to your backend (`capabilities`); defaults to `identity.secret`. A separate secret can't be used to mint sign-in tokens |
+| `ai` | provider, model, effort, limits, prices, `fallback`, `maxConcurrent` (per server), `maxConcurrentTotal` (across all servers and projects), `locked` (only configuration sets the provider; the dashboard can't change it), `budgetPerUserPerDayUsd` (10), `budgetPerProjectPerDayUsd`, `budgetGuestsPerDayUsd` (5: one budget all signed-out visitors share), `maxCostPerRequestUsd` (10), `maxQueued` (200 waiting requests per project), `maxTokens`; see [AI providers](ai-providers.md) |
+| `source` | `root`: the code the AI may read (never secret files) and Promote works in; or `repository` + `token` (+ `branch`, `path`) for Liquid to keep its own clone; `agentAccess`: whose requests may read it, `owners` (default), `everyone` or `none`. See [What the AI can see](agent-context.md) |
+| `runtime` | `allowHosts`: sites besides the app's own that changes may load images, fonts and styles from (a CDN, `*.example-cdn.com`). Changes may link anywhere |
 | `context` | `instructions` (text or `"file:…"`) and `files` the AI should always read: your conventions, components, what to leave alone |
 | `functions` | server functions; see [Server functions](server-functions.md) |
 | `capabilities` | your backend endpoints that server functions can call; see [What the AI can see and use](agent-context.md) |
 | `connectors`, `dataAccess` | data connectors; see [Data connectors](data-connectors.md) |
 | `email` | `outbox` (default), `resend`, `smtp` or `webhook`; see [Server functions](server-functions.md#email) |
 | `alerts` | `{ "webhook": "env:SLACK_WEBHOOK_URL", "events": [...] }`: owner alerts to Slack, Teams or any endpoint. See [Owner tools](owner-tools.md#alerts) |
-| `repair` | `auto` repairs when an app update breaks a change, `maxAttempts` per breakage, `maxPerChangePerDay` |
+| `repair` | `auto` repairs when an app update breaks a change, `maxAttempts` per breakage, `maxPerChangePerDay`, `applyGlobal`: `review` (default; a repaired change for everyone waits for an owner unless an owner asked for the repair) or `auto` |
 | `promote` | `enabled`, `branchPrefix`, `push` and `pullRequest` (with `source.repository`) |
 | `retention` | days to keep `runsDays` (180), `healthDays` (14), `logsDays` (30), `outboxDays` (30), `notificationsDays` (90), `requestsDays` (365), `promotionsDays` (180), `jobsDays` (7), `snapshotsDays` (30: page snapshots kept to repair broken changes); 0 keeps forever. Kept changes are never deleted |
 | `privacy` | `redact`: what to blank out of everything the AI sees from the page and from data, before it is stored or sent: `emails`, `phones`, `cards`, `ssns`, `ibans`, `ips`, `tokens` (the default), `all`, or `{ "pattern": "ACCT-\\d+", "replace": "[account]" }`. See [Security](security.md) |
 | `metrics` | `token` (a scrape token), `public` (no token), `port` (a port of its own); see [Deploying](deploying.md#metrics) |
-| `limits` | requests per minute: `sessionsPerMinutePerIp` (1200: generous, since an office behind one NAT address shares it), `sessionsPerMinutePerUser` (60), `writesPerMinutePerUser` (240), `functionCallsPerMinutePerUser` (120), `healthReportsPerMinutePerUser` (120); `maxConcurrentFunctions` (16) per server |
-| `trustProxy` | trust `X-Forwarded-For/-Proto/-Host` from the proxy in front (default `true`) |
+| `limits` | requests per minute: `sessionsPerMinutePerIp` (1200: generous, since an office behind one NAT address shares it), `sessionsPerMinutePerUser` (60), `writesPerMinutePerUser` (240), `functionCallsPerMinutePerUser` (120), `healthReportsPerMinutePerUser` (120); `maxConcurrentFunctions` (16) and `maxConcurrentScheduled` (8) per server |
+| `trustProxy` | how many proxies are in front: `true` or `1` (default), `2` for a CDN plus a load balancer, `false` when browsers connect directly. The client's address is the entry that many hops from the right of `X-Forwarded-For` (entries further left are written by the client) |
 | `cors.credentials` | let Liquid's requests carry cookies, for apps behind a sign-in proxy (pair with `data-credentials="include"`) |
 | `proxy` | `{ "target": "http://localhost:3000", "port": 4401 }` to always run the proxy with `liquid dev` |
 | `envFiles` | extra `.env` files to read (default `.env`, `.env.local`) |
@@ -75,7 +77,14 @@ the dashboard override both.
 | `LIQUID_PROVIDER`, `LIQUID_MODEL`, `LIQUID_EFFORT`, `LIQUID_MAX_CONCURRENT`, `LIQUID_MAX_CONCURRENT_TOTAL`, `LIQUID_BUDGET_PER_USER`, `LIQUID_BUDGET_PER_PROJECT` | AI defaults and limits |
 | `LIQUID_SETTINGS_LOCKED` | `1`: AI settings come from configuration only |
 | `LIQUID_ALERT_WEBHOOK` | owner alerts |
-| `LIQUID_TRUST_PROXY`, `LIQUID_CORS_CREDENTIALS` | see the table above |
+| `LIQUID_TRUST_PROXY` (`1`, `2`, `false`), `LIQUID_CORS_CREDENTIALS` | see the table above |
+| `LIQUID_BACKEND_SECRET` | `backendSecret` (a comma-separated list on your backend's side while rotating) |
+| `LIQUID_ID_CLAIM`, `LIQUID_OWNER_RULES` (JSON), `LIQUID_REQUIRED_CLAIMS` (JSON), `LIQUID_ANONYMOUS`, `LIQUID_IDENTITY_HEADER`, `LIQUID_TENANT_OPTIONAL` | identity options for deployments configured by environment alone; `LIQUID_JWKS_URL` takes a comma-separated list |
+| `LIQUID_CONFIG_JSON` | the whole configuration as JSON, when there is no file (a ConfigMap or a platform setting) |
+| `LIQUID_DB_QUERY_TIMEOUT_MS` (60000), `LIQUID_DB_STATEMENT_TIMEOUT_MS` | PostgreSQL: requests fail instead of hanging when the database stops answering; an optional server-side statement timeout (some poolers refuse it) |
+| `LIQUID_RUN_DRAIN_MS` | how long AI requests in progress may finish when a server shuts down (20000 with PostgreSQL, 0 with SQLite) |
+| `LIQUID_SETTINGS_REKEY` | `1`: re-encrypt saved API keys with the first of `LIQUID_SETTINGS_KEYS` (once every server runs the new keys) |
+| `LIQUID_SQLITE_NETWORK_OK` | `1` silences the warning about a SQLite file on network storage |
 | `LIQUID_LOG_FORMAT` (`json`), `LIQUID_LOG_LEVEL` (`error`, `warn`, `info`, `debug`), `LIQUID_ACCESS_LOG` (`1`: one line per request) | logging |
 | `LIQUID_METRICS_TOKEN`, `LIQUID_METRICS_PUBLIC`, `LIQUID_METRICS_PORT` | Prometheus metrics at `/metrics` |
 | `LIQUID_REDACT` | comma-separated `privacy.redact` rules |

@@ -4,6 +4,23 @@
 #     --from-literal=secret="$(openssl rand -hex 32)" --from-literal=settings-key="$(openssl rand -hex 32)" \
 #     --from-literal=admin-token="$(openssl rand -hex 24)"
 #   kubectl apply -f kubernetes.yaml
+# Options without an environment variable go in the ConfigMap below (liquid.config.json); see docs/configuration.md.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: liquid-config
+data:
+  liquid.config.json: |
+    {
+      "identity": {
+        "jwksUrl": "https://login.example.com/.well-known/jwks.json",
+        "issuer": "https://login.example.com/",
+        "audience": "my-app",
+        "claims": { "id": "sub", "tenant": "org_id" },
+        "ownerRules": [{ "claim": "roles", "includes": "admin" }]
+      }
+    }
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -15,11 +32,14 @@ spec:
   template:
     metadata: { labels: { app: liquid } }
     spec:
-      terminationGracePeriodSeconds: 30
+      # shutdown delay (5 s) + requests in flight + AI requests finishing (LIQUID_RUN_DRAIN_MS, 20 s) must fit in here
+      terminationGracePeriodSeconds: 45
+      # (on OpenShift, drop runAsUser/fsGroup: the image also runs as the random user it assigns, in group 0)
       securityContext: { runAsNonRoot: true, runAsUser: 1000, fsGroup: 1000 }
       containers:
         - name: liquid
-          image: ghcr.io/suhaanm/liquid:latest
+          # pin a version (or a digest) so every replica runs the same Liquid; :slim leaves out the cloud AI SDKs
+          image: ghcr.io/suhaanm/liquid:0.4.0
           ports: [{ containerPort: 4400, name: http }, { containerPort: 9464, name: metrics }]
           env:
             - { name: LIQUID_DATABASE_URL, valueFrom: { secretKeyRef: { name: liquid, key: database-url } } }
@@ -37,16 +57,31 @@ spec:
             - { name: LIQUID_METRICS_PORT, value: "9464" }
             # with several replicas: a cap on AI requests across all of them
             - { name: LIQUID_MAX_CONCURRENT_TOTAL, value: "12" }
+            # one load balancer hop in front (the Ingress): the client's address is the entry it appends
+            - { name: LIQUID_TRUST_PROXY, value: "1" }
+            - { name: LIQUID_CONFIG, value: "/config/liquid.config.json" }
+          # the first start may set up tables (and, with source.repository, clone the code in the background)
+          startupProbe: { httpGet: { path: /liquid/health, port: http }, periodSeconds: 2, failureThreshold: 60 }
           readinessProbe: { httpGet: { path: /liquid/ready, port: http }, periodSeconds: 5, failureThreshold: 2 }
           livenessProbe: { httpGet: { path: /liquid/health, port: http }, periodSeconds: 20, failureThreshold: 3 }
           resources:
             requests: { cpu: 100m, memory: 256Mi }
             limits: { memory: 1Gi }
           securityContext: { readOnlyRootFilesystem: true, allowPrivilegeEscalation: false }
-          volumeMounts: [{ name: tmp, mountPath: /tmp }, { name: data, mountPath: /data }]
+          volumeMounts: [{ name: tmp, mountPath: /tmp }, { name: data, mountPath: /data }, { name: config, mountPath: /config, readOnly: true }]
       volumes:
+        - { name: config, configMap: { name: liquid-config } }
         - { name: tmp, emptyDir: {} }
         - { name: data, emptyDir: {} }   # PostgreSQL holds the data; this is only scratch space
+---
+# Voluntary disruptions (node drains, cluster upgrades) keep at least one replica serving.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: liquid
+spec:
+  minAvailable: 1
+  selector: { matchLabels: { app: liquid } }
 ---
 apiVersion: v1
 kind: Service

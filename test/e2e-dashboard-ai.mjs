@@ -1,7 +1,7 @@
 // The dashboard's AI provider card in a real browser: pick a provider, load its models, test the
 // connection, save, and see the next request use it. Uses an in-process Liquid server and a fake
 // OpenAI-compatible endpoint, so it needs no keys or network.
-import { chromium } from 'playwright';
+import { launchBrowser } from './helpers.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -27,7 +27,7 @@ const FAKE = `http://127.0.0.1:${fake.address().port}/v1`;
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'liquid-dash-ai-'));
 const app = await createLiquidServer(resolveConfig({ project: 'shop', ai: { provider: 'mock', mock: async () => 'mock' } }, { cwd: dir, env: {} }), { log: { log() {}, warn() {}, error() {} } });
 const base = await app.listen(0, '127.0.0.1');
-const browser = await chromium.launch();
+const browser = await launchBrowser();
 let failed = 0;
 const step = async (name, fn) => { try { await fn(); console.log(`  ✓ ${name}`); } catch (e) { failed++; console.log(`  ✕ ${name}\n      ${String(e.message).split('\n')[0]}`); } };
 try {

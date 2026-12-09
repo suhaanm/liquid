@@ -1,13 +1,19 @@
 # Tests and demo apps
 
-How Liquid is tested, and how to run the suites and demo apps yourself. You need a clone of the repository with
+How Liquid is tested, and how to run the suites and demo apps yourself. The browser suites run in Chromium by default;
+`BROWSER=firefox`, `BROWSER=webkit` (Safari's engine; `npx playwright install firefox webkit`), `BROWSER=chrome` or
+`BROWSER=msedge` (the installed browsers) runs any of them there, and CI runs them in Firefox and WebKit too. You need a clone of the repository with
 `npm install`, `npm run build` and, for the browser suites, `npx playwright install chromium` (see
 [CONTRIBUTING.md](../CONTRIBUTING.md)). CI runs `npm test`, the runtime suite and the package test on Linux and macOS.
 
 ## Tests
 
 ```bash
-npm test                       # unit, sandbox, providers, API edge cases, data connectors, liquid init, AI providers and settings
+npm test                       # unit, sandbox, providers, API edge cases, data connectors, liquid init, AI providers and
+                               # settings, identity, deployment, code tools, operations, security (and several servers on
+                               # PostgreSQL when one is at PG_TEST_URL or localhost:5433)
+node test/e2e-frameworks.mjs   # morphing frameworks, Turbo's cache and sign-in swaps, Prototype.js, monitoring tools, CSRF,
+                               # shadow DOM, Angular's zone, blocked storage, keyboards, tabs on HTTP/1.1, wide tables, themes
 MYSQL_TEST=1 node test/data.test.mjs   # also runs the MySQL driver against a throwaway MySQL server
 node test/runtime.test.mjs     # the change runtime's primitives in a real browser, plus snapshot privacy
 node test/perf.mjs 5000        # 5,000 live-updating rows watched by a change: must hold 55+ fps, no long tasks

@@ -82,10 +82,14 @@ export function cors(req, res, allowed, { credentials = false } = {}) {
   const ok = allowed === '*' || (Array.isArray(allowed) && allowed.some((a) => originMatches(origin, String(a))));
   if (!ok) return false;
   res.setHeader('Access-Control-Allow-Origin', origin);
-  res.setHeader('Vary', 'Origin');
   if (credentials) res.setHeader('Access-Control-Allow-Credentials', 'true');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Accept, Last-Event-ID');
+  // Monitoring tools (Datadog RUM, Sentry, New Relic, OpenTelemetry) wrap fetch and add tracing headers
+  // (traceparent, x-datadog-*, sentry-trace, baggage): whatever the browser asks for is allowed, minus the ones
+  // only the browser may set.
+  const asked = String(req.headers['access-control-request-headers'] || '').split(',').map((h) => h.trim().toLowerCase()).filter((h) => /^[a-z0-9][a-z0-9-]{0,63}$/.test(h) && !/^(cookie|host|origin|content-length|connection|proxy-|sec-)/.test(h)).slice(0, 30);
+  res.setHeader('Access-Control-Allow-Headers', Array.from(new Set(['authorization', 'content-type', 'accept', 'last-event-id', ...asked])).join(', '));
+  res.setHeader('Vary', 'Origin, Access-Control-Request-Headers');
   res.setHeader('Access-Control-Max-Age', '600');
   res.setHeader('Access-Control-Allow-Private-Network', 'true');
   return true;

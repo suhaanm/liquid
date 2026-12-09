@@ -52,7 +52,19 @@ Settings. `liquid doctor` shows which Claude Code binary Liquid uses.
 tools reliably; try a larger one, or another provider.
 
 **"You have reached today's limit for changes".** Each person has a daily budget (`ai.budgetPerUserPerDayUsd`, default $10), adjustable in
-Settings → AI provider → Advanced and limits.
+Settings → AI provider → Advanced and limits. **"Guests have reached today's limit"**: signed-out visitors share one
+budget (`ai.budgetGuestsPerDayUsd`, default $5). **"This request reached its cost limit"**: one request stopped at
+`ai.maxCostPerRequestUsd` ($10).
+
+**"Rejected before testing: … is another site; a change may link to it but not load anything from it".** Changes may
+not load images, styles or frames from other origins (it would send people's data there). Use a file from your app, or
+list a CDN you trust in `runtime.allowHosts`.
+
+**The agent can't read our code for regular users.** By design: `source.agentAccess` is `owners` by default. Set it to
+`everyone` if your source holds nothing your users shouldn't see.
+
+**A change for everyone shows "Needs attention" after an app release.** Liquid repaired it, and the repaired version waits
+for an owner: open it in the dashboard, look at the newest version and use it (or set `repair.applyGlobal: "auto"`).
 
 ## The server
 
@@ -64,6 +76,11 @@ carries the admin token after `#token=`), or run `liquid token`. On a server the
 
 **Changes from before are gone.** Liquid keeps everything in the project's `.liquid/` folder (or `LIQUID_DATA_DIR`). On a server,
 make sure that folder is on a persistent disk.
+
+**Sign-ins fail with "User token rejected".** The server logs the reason once a minute (`sign-in rejected: token issuer …
+is not accepted`, `audience`, `no key with id …`): compare it with `identity.issuer`/`audience`/`jwksUrl`, and run
+`liquid doctor`, which also flags misspelled options (`audiance`). In a multi-tenant app a token without the tenant claim
+is refused (`identity.tenantOptional` allows it).
 
 **Liquid and the app's dialogs.** While a modal `<dialog>` or fullscreen element is open, Liquid moves inside it (into the
 top layer, where the browser supports popovers), and it follows focus traps (Radix/shadcn, MUI, Headless UI, Bootstrap,
@@ -104,6 +121,17 @@ waits up to a minute for a database that is still starting.
 **"This page enforces Trusted Types and does not allow Liquid's policy".** Add `liquid` to the page's `trusted-types`
 directive (or set `data-trusted-types` to a policy name it allows). For a strict Content-Security-Policy, allow the Liquid
 server in `script-src` and `connect-src`; nothing else needs loosening.
+
+**A change's writes to our API fail with 403 or 422 (CSRF).** Liquid sends the token from `<meta name="csrf-token">`,
+the `csrftoken` or `XSRF-TOKEN` cookie, or the `__RequestVerificationToken` field. If your app keeps it elsewhere, pass
+it with `apiHeaders`.
+
+**The page looks unchanged for a moment on every load.** The tag is `async` on a slow network: put it in `<head>` without
+`async` (see [Getting started](getting-started.md)).
+
+**The app's own requests stall when many tabs are open (plain HTTP).** Browsers allow six connections per site over
+HTTP/1.1; Liquid's tabs share one live-update connection, so make sure nothing set `sharedStream: false`, or serve the
+site over HTTP/2.
 
 **Bedrock, Vertex AI or Foundry: "needs the … package".** Their clients are separate packages: the Docker image includes
 them; elsewhere `npm install` the one named in the message next to Liquid (or reinstall with `USELIQUID_CLOUD=bedrock`).

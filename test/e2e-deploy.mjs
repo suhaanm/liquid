@@ -7,13 +7,13 @@
 //
 // The "model" is a small OpenAI-compatible server that speaks the real wire format (tools, tool_calls, tool
 // results, usage) and plays a scripted agent. Usage: node test/e2e-deploy.mjs
-import { chromium } from 'playwright';
+import { launchBrowser } from './helpers.mjs';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { signJwt } from '../src/server/auth.js';
 import { W, ready, ask, waitResult, keep } from './helpers.mjs';
@@ -91,7 +91,7 @@ const admin = async (p, opts = {}) => {
   const data = await r.json(); if (!r.ok) throw new Error(`${p} → ${r.status} ${JSON.stringify(data)}`); return data;
 };
 
-const browser = await chromium.launch({ headless: !process.env.HEADED });
+const browser = await launchBrowser({ headless: !process.env.HEADED });
 async function person(id, name) {
   const ctx = await browser.newContext({ viewport: { width: 1200, height: 800 } });
   const token = signJwt({ sub: id, name }, SECRET, { expiresIn: 3600 });
@@ -228,7 +228,9 @@ try {
   });
 
   await step('liquid doctor on the server reports the dashboard setting', async () => {
-    const out = execFileSync(process.execPath, [CLI, 'doctor'], { cwd: dir, env, encoding: 'utf8' });
+    const r = spawnSync(process.execPath, [CLI, 'doctor'], { cwd: dir, env, encoding: 'utf8' });
+    const out = r.stdout + r.stderr;
+    assert.equal(r.status, 0, `doctor reported a problem:\n${out}`);
     assert.match(out, /AI: Any OpenAI-compatible API · house-b \(set in the dashboard for every project\)/);
     assert.match(out, /API key present/);
   });

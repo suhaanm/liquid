@@ -1,6 +1,6 @@
 {
   "name": "useliquid",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Let each person reshape your web app by asking. A script tag adds an AI command bar; changes apply live, are tested in the browser, and stay personal until the owner ships them.",
   "keywords": [
     "ai",
@@ -31,17 +31,47 @@
   },
   "main": "./src/server/index.js",
   "exports": {
-    ".": "./src/server/index.js",
-    "./server": "./src/server/index.js",
-    "./client": "./dist/liquid.mjs",
-    "./browser": "./dist/liquid.js",
-    "./react": "./src/adapters/react.js",
-    "./vue": "./src/adapters/vue.js",
-    "./svelte": "./src/adapters/svelte.js",
-    "./next": "./src/adapters/next.js",
-    "./node": "./src/adapters/node.js",
+    ".": {
+      "types": "./types/server.d.ts",
+      "default": "./src/server/index.js"
+    },
+    "./server": {
+      "types": "./types/server.d.ts",
+      "default": "./src/server/index.js"
+    },
+    "./client": {
+      "types": "./types/client.d.ts",
+      "default": "./dist/liquid.mjs"
+    },
+    "./browser": {
+      "types": "./types/client.d.ts",
+      "default": "./dist/liquid.js"
+    },
+    "./react": {
+      "types": "./types/react.d.ts",
+      "default": "./src/adapters/react.js"
+    },
+    "./vue": {
+      "types": "./types/vue.d.ts",
+      "default": "./src/adapters/vue.js"
+    },
+    "./svelte": {
+      "types": "./types/svelte.d.ts",
+      "default": "./src/adapters/svelte.js"
+    },
+    "./next": {
+      "types": "./types/next.d.ts",
+      "default": "./src/adapters/next.js"
+    },
+    "./node": {
+      "types": "./types/node.d.ts",
+      "default": "./src/adapters/node.js"
+    },
     "./package.json": "./package.json",
-    "./connectors": "./src/server/data/helpers.js"
+    "./connectors": {
+      "types": "./types/connectors.d.ts",
+      "default": "./src/server/data/helpers.js"
+    }
   },
   "files": [
     "src",
@@ -52,7 +82,8 @@
     "dashboard",
     "python",
     "examples",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "types"
   ],
   "engines": {
     "node": ">=22.13"
@@ -88,9 +119,9 @@
     "playwright": "^1.65.2"
   },
   "peerDependencies": {
-    "next": ">=14",
+    "next": ">=12",
     "playwright": ">=1.40",
-    "react": ">=18",
+    "react": ">=16.8",
     "vue": ">=3"
   },
   "peerDependenciesMeta": {
@@ -109,5 +140,6 @@
   },
   "allowScripts": {
     "esbuild": true
-  }
+  },
+  "types": "./types/server.d.ts"
 }

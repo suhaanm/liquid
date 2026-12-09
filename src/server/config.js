@@ -18,16 +18,19 @@ export const DEFAULTS = {
   origins: ['http://localhost:*', 'http://127.0.0.1:*', 'http://[::1]:*'],
   allowAnyProject: true,
   identity: { mode: 'open', secret: null, owners: [], sessionHours: 12 },
-  ai: { provider: 'auto', model: 'claude-opus-5-5', effort: 'medium', maxTurns: 40, maxConcurrent: 3, budgetPerUserPerDayUsd: 10, budgetPerProjectPerDayUsd: null, verifyTimeoutMs: 60000, replyTimeoutMs: 15 * 60000 },
-  source: { root: null },
-  functions: { enabled: true, allowHosts: [], secrets: {}, limits: {}, defaultTimezone: 'UTC', maxEmailsPerDay: 20 },
+  ai: { provider: 'auto', model: 'claude-opus-5-5', effort: 'medium', maxTurns: 40, maxConcurrent: 3, budgetPerUserPerDayUsd: 10, budgetPerProjectPerDayUsd: null, budgetGuestsPerDayUsd: 5, maxCostPerRequestUsd: 10, maxQueued: 200, verifyTimeoutMs: 60000, replyTimeoutMs: 15 * 60000 },
+  // agentAccess: who may have the agent read the app's source: "owners" (default), "everyone" or "none".
+  source: { root: null, agentAccess: 'owners' },
+  // Hosts (besides the app's own origin) that changes may load images, fonts and styles from, e.g. a CDN.
+  runtime: { allowHosts: [] },
+  functions: { enabled: true, allowHosts: [], secrets: {}, limits: {}, defaultTimezone: 'UTC', maxEmailsPerDay: 20, scheduleJitterMs: 15000 },
   capabilities: [],
   email: { provider: 'outbox', from: 'Liquid <liquid@localhost>', resendApiKey: null, webhook: null },
-  repair: { auto: true, maxAttempts: 2, maxPerChangePerDay: 6 },
+  repair: { auto: true, maxAttempts: 2, maxPerChangePerDay: 6, applyGlobal: 'review' },
   // Old records are deleted after this many days (0 keeps them forever). Kept changes are never deleted.
   retention: { runsDays: 180, healthDays: 14, logsDays: 30, outboxDays: 30, notificationsDays: 90, requestsDays: 365, promotionsDays: 180, jobsDays: 7, snapshotsDays: 30 },
   // Per-server safety limits on the public API (requests per minute).
-  limits: { sessionsPerMinutePerIp: 1200, sessionsPerMinutePerUser: 60, writesPerMinutePerUser: 240, functionCallsPerMinutePerUser: 120, maxConcurrentFunctions: 16, healthReportsPerMinutePerUser: 120 },
+  limits: { sessionsPerMinutePerIp: 1200, sessionsPerMinutePerUser: 60, writesPerMinutePerUser: 240, functionCallsPerMinutePerUser: 120, maxConcurrentFunctions: 16, maxConcurrentScheduled: 8, healthReportsPerMinutePerUser: 120 },
   promote: { enabled: true, branchPrefix: 'liquid/', maxTurns: 60 },
   proxy: null,
   // Owner alerts to a Slack/Teams/any webhook: { webhook: "env:SLACK_WEBHOOK_URL", events: [...] }
@@ -67,6 +70,10 @@ export function loadEnvFiles(cwd = process.cwd(), env = process.env, files = ['.
 }
 
 export async function loadConfigFile(cwd = process.cwd(), explicit = process.env.LIQUID_CONFIG || null) {
+  // The whole configuration as JSON in one variable (a Kubernetes ConfigMap or a PaaS setting), when there is no file.
+  if (process.env.LIQUID_CONFIG_JSON && !explicit) {
+    try { return { file: 'LIQUID_CONFIG_JSON', config: JSON.parse(process.env.LIQUID_CONFIG_JSON) }; } catch (e) { throw new Error(`LIQUID_CONFIG_JSON is not valid JSON: ${e.message}`); }
+  }
   const candidates = explicit ? [path.resolve(cwd, explicit)] : ['liquid.config.json', 'liquid.config.mjs', 'liquid.config.js'].map((f) => path.join(cwd, f));
   for (const file of candidates) {
     if (!fs.existsSync(file)) continue;
@@ -126,7 +133,7 @@ export function resolveConfig(raw = {}, { cwd = process.cwd(), env = process.env
   if (env.LIQUID_PROJECT) cfg.project = env.LIQUID_PROJECT;
   if (env.LIQUID_ORIGINS) cfg.origins = list(env.LIQUID_ORIGINS);
   if (env.LIQUID_IDENTITY) cfg.identity = { ...cfg.identity, mode: String(env.LIQUID_IDENTITY).trim().toLowerCase() };
-  if (env.LIQUID_JWKS_URL) cfg.identity = { ...cfg.identity, jwksUrl: env.LIQUID_JWKS_URL };
+  if (env.LIQUID_JWKS_URL) cfg.identity = { ...cfg.identity, jwksUrl: list(env.LIQUID_JWKS_URL).length > 1 ? list(env.LIQUID_JWKS_URL) : env.LIQUID_JWKS_URL };
   if (env.LIQUID_PUBLIC_KEY) cfg.identity = { ...cfg.identity, publicKey: env.LIQUID_PUBLIC_KEY };
   if (env.LIQUID_ISSUER) cfg.identity = { ...cfg.identity, issuer: list(env.LIQUID_ISSUER) };
   if (env.LIQUID_AUDIENCE) cfg.identity = { ...cfg.identity, audience: list(env.LIQUID_AUDIENCE) };
@@ -140,6 +147,14 @@ export function resolveConfig(raw = {}, { cwd = process.cwd(), env = process.env
   if (port) cfg.port = num('LIQUID_PORT', port);
   if (env.LIQUID_HOST) cfg.host = env.LIQUID_HOST;
   if (env.LIQUID_SECRET) cfg.identity = { ...cfg.identity, secret: env.LIQUID_SECRET };
+  if (env.LIQUID_BACKEND_SECRET) cfg.backendSecret = env.LIQUID_BACKEND_SECRET;
+  // Identity options that otherwise need a config file, for deployments configured by environment alone.
+  if (env.LIQUID_ID_CLAIM) cfg.identity = { ...cfg.identity, claims: { ...(cfg.identity.claims || {}), id: env.LIQUID_ID_CLAIM } };
+  if (env.LIQUID_OWNER_RULES) { try { cfg.identity = { ...cfg.identity, ownerRules: JSON.parse(env.LIQUID_OWNER_RULES) }; } catch (e) { throw new Error(`LIQUID_OWNER_RULES must be JSON, e.g. [{"claim":"roles","includes":"admin"}] (${e.message})`); } }
+  if (env.LIQUID_REQUIRED_CLAIMS) { try { cfg.identity = { ...cfg.identity, requiredClaims: JSON.parse(env.LIQUID_REQUIRED_CLAIMS) }; } catch (e) { throw new Error(`LIQUID_REQUIRED_CLAIMS must be JSON (${e.message})`); } }
+  if (env.LIQUID_ANONYMOUS) cfg.identity = { ...cfg.identity, anonymous: !/^(0|false|no|off)$/i.test(env.LIQUID_ANONYMOUS) };
+  if (env.LIQUID_IDENTITY_HEADER) cfg.identity = { ...cfg.identity, header: env.LIQUID_IDENTITY_HEADER };
+  if (env.LIQUID_TENANT_OPTIONAL) cfg.identity = { ...cfg.identity, tenantOptional: !/^(0|false|no|off)$/i.test(env.LIQUID_TENANT_OPTIONAL) };
   if (env.LIQUID_MODEL) cfg.ai = { ...cfg.ai, model: env.LIQUID_MODEL };
   if (env.LIQUID_PROVIDER) cfg.ai = { ...cfg.ai, provider: env.LIQUID_PROVIDER };
   if (env.LIQUID_EFFORT) cfg.ai = { ...cfg.ai, effort: env.LIQUID_EFFORT };
@@ -148,7 +163,7 @@ export function resolveConfig(raw = {}, { cwd = process.cwd(), env = process.env
   if (env.LIQUID_ALERT_WEBHOOK) cfg.alerts = { ...(cfg.alerts || {}), webhook: env.LIQUID_ALERT_WEBHOOK };
   if (env.LIQUID_REDACT) cfg.privacy = { ...(cfg.privacy || {}), redact: env.LIQUID_REDACT.split(',').map((x) => x.trim()).filter(Boolean) };
   if (env.LIQUID_METRICS_PUBLIC) cfg.metrics = { ...(cfg.metrics || {}), public: /^(1|true|yes|on)$/i.test(env.LIQUID_METRICS_PUBLIC) };
-  if (env.LIQUID_TRUST_PROXY) cfg.trustProxy = !/^(0|false|no|off)$/i.test(env.LIQUID_TRUST_PROXY);
+  if (env.LIQUID_TRUST_PROXY) cfg.trustProxy = /^\d+$/.test(String(env.LIQUID_TRUST_PROXY).trim()) ? Number(env.LIQUID_TRUST_PROXY) : !/^(false|no|off)$/i.test(env.LIQUID_TRUST_PROXY);
   if (env.LIQUID_CORS_CREDENTIALS) cfg.cors = { ...cfg.cors, credentials: /^(1|true|yes|on)$/i.test(env.LIQUID_CORS_CREDENTIALS) };
   if (env.LIQUID_BUDGET_PER_USER) cfg.ai = { ...cfg.ai, budgetPerUserPerDayUsd: num('LIQUID_BUDGET_PER_USER', env.LIQUID_BUDGET_PER_USER) };
   if (env.LIQUID_BUDGET_PER_PROJECT) cfg.ai = { ...cfg.ai, budgetPerProjectPerDayUsd: num('LIQUID_BUDGET_PER_PROJECT', env.LIQUID_BUDGET_PER_PROJECT) };

@@ -4,13 +4,14 @@
 // Built for hostile networks: sessions renew themselves before they expire (and on a 401), a stream that goes quiet
 // for 45 seconds is replaced, and when a proxy buffers or blocks event streams altogether, streams fall back to
 // polling. Hidden tabs let their stream go after a minute and catch up when they come back.
+import { stringify } from './json.js';
 const nativeFetch = typeof window !== 'undefined' && window.fetch ? window.fetch.bind(window) : null;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // One session per tab and person: each page of a multi-page app (every navigation a fresh load) reuses it while it is
 // valid instead of signing in again, which matters when thousands of people share one address behind a NAT. The
 // identity is kept only as a hash; a different person or token gets a new session.
 function fingerprint(parts) {
-  const s = JSON.stringify(parts);
+  const s = stringify(parts);
   let a = 0x811c9dc5; let b = 0x9747b28c ^ s.length;
   for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); a = Math.imul(a ^ c, 16777619); b = Math.imul(b ^ c, 0x5bd1e995); b ^= b >>> 13; }
   return (a >>> 0).toString(36) + (b >>> 0).toString(36);
@@ -18,6 +19,12 @@ function fingerprint(parts) {
 const store = () => { try { return window.sessionStorage; } catch (_) { return null; } };
 
 export class LiquidApi {
+  // A small request that outlives the page (sent while it unloads), with the session.
+  beacon(path, body) {
+    if (!nativeFetch || !this.token) return;
+    nativeFetch(this.server + path, { method: 'POST', keepalive: true, mode: 'cors', credentials: this.credentials, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.token}` }, body: stringify(body) }).catch(() => {});
+  }
+
   constructor({ server, project, credentials = 'omit' }) {
     this.server = String(server).replace(/\/$/, '');
     this.project = project;
@@ -54,7 +61,7 @@ export class LiquidApi {
     this.token = res.session;
     this.session = res;
     this.identity = identity;
-    try { if (store()) store().setItem(this.sessionKey, JSON.stringify({ fp: fingerprint([this.server, this.project, identity || null]), at, res })); } catch (_) {}
+    try { if (store()) store().setItem(this.sessionKey, stringify({ fp: fingerprint([this.server, this.project, identity || null]), at, res })); } catch (_) {}
     clearTimeout(this.renewTimer);
     // Renew at 80% of the session's life, so a tab left open all day keeps working.
     if (res.expiresIn) { const due = res.expiresIn * 800 - (Date.now() - at); this.renewTimer = setTimeout(() => { this.renew().catch(() => {}); }, Math.max(60000, due)); if (this.renewTimer.unref) this.renewTimer.unref(); }
@@ -93,7 +100,7 @@ export class LiquidApi {
         const headers = { Accept: 'application/json' };
         if (body !== undefined) headers['Content-Type'] = 'application/json';
         if (auth && this.token) headers.Authorization = `Bearer ${this.token}`;
-        const res = await nativeFetch(this.server + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: ctrl.signal, credentials: this.credentials, mode: 'cors' });
+        const res = await nativeFetch(this.server + path, { method, headers, body: body === undefined ? undefined : stringify(body), signal: ctrl.signal, credentials: this.credentials, mode: 'cors' });
         this.setOnline(true);
         const text = await res.text();
         let data = null;

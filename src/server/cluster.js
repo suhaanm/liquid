@@ -31,8 +31,19 @@ export async function createCluster(db, { log = console, pollMs = Number(process
     timers.push(t);
   };
 
-  await db.run('INSERT INTO instances (id, host, pid, version, started_at, seen_at) VALUES (?, ?, ?, ?, ?, ?)', id, os.hostname(), process.pid, VERSION, now(), now());
-  every(heartbeatMs, () => db.run('UPDATE instances SET seen_at = ? WHERE id = ?', now(), id), 'heartbeat');
+  // Heartbeats and the checks against them use the database's clock, so servers whose clocks drift apart never
+  // mistake each other for dead.
+  const NOW = db.dialect === 'postgres' ? '(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint' : "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
+  await db.run(`INSERT INTO instances (id, host, pid, version, started_at, seen_at) VALUES (?, ?, ?, ?, ${NOW}, ${NOW})`, id, os.hostname(), process.pid, VERSION);
+  // After the database was unreachable, every server's heartbeat is stale for a moment: no server treats the others
+  // as dead until they have all had time to check in again.
+  let beatFailedAt = 0; let recoveredAt = 0;
+  const beat = async () => {
+    try { await db.run(`UPDATE instances SET seen_at = ${NOW} WHERE id = ?`, id); if (beatFailedAt) { recoveredAt = Date.now(); beatFailedAt = 0; } }
+    catch (e) { beatFailedAt ||= Date.now(); throw e; }
+  };
+  every(heartbeatMs, beat, 'heartbeat');
+  const settled = () => !beatFailedAt && Date.now() - recoveredAt > ALIVE_MS + heartbeatMs;
 
   // ---------- bus ----------
   const deliver = (channel, data, meta) => {
@@ -107,20 +118,24 @@ export async function createCluster(db, { log = console, pollMs = Number(process
   async function isPresent(project, userId) {
     if (local.get(`${project}::${userId}`)) return true;
     if (!shared) return false;
-    return !!(await db.get('SELECT 1 AS ok FROM presence p JOIN instances i ON i.id = p.instance_id WHERE p.project = ? AND p.user_id = ? AND p.n > 0 AND i.seen_at > ?', project, userId, now() - ALIVE_MS));
+    return !!(await db.get(`SELECT 1 AS ok FROM presence p JOIN instances i ON i.id = p.instance_id WHERE p.project = ? AND p.user_id = ? AND p.n > 0 AND i.seen_at > ${NOW} - ?`, project, userId, ALIVE_MS));
   }
 
   // ---------- cleanup of what stopped servers left behind ----------
   async function reap({ startup = false } = {}) {
-    const cutoff = now() - ALIVE_MS;
-    // With SQLite no other server can be running, so on startup everything not ours is over.
-    const dead = shared || !startup ? '(instance_id IS NULL OR instance_id NOT IN (SELECT id FROM instances WHERE seen_at > ?))' : '(instance_id IS NULL OR instance_id <> ?)';
-    const arg = shared || !startup ? cutoff : id;
-    await db.run(`UPDATE runs SET status = 'error', error = 'Interrupted: the Liquid server running it stopped', finished_at = ? WHERE status IN ('queued','running','waiting') AND ${dead}`, now(), arg);
-    await db.run(`UPDATE jobs SET status = 'error', error = 'Interrupted: the Liquid server running it stopped', finished_at = ? WHERE status = 'running' AND ${dead}`, now(), arg);
+    if (shared && !startup) {
+      if (!settled()) return; // just back from a database outage: give every server time to check in first
+      await beat();
+    }
+    // With SQLite no other server can be running, so on startup everything not ours is over. A server never reaps
+    // its own work.
+    const dead = shared || !startup ? `(instance_id IS NULL OR (instance_id <> ? AND instance_id NOT IN (SELECT id FROM instances WHERE seen_at > ${NOW} - ?)))` : '(instance_id IS NULL OR instance_id <> ?)';
+    const args = shared || !startup ? [id, ALIVE_MS] : [id];
+    await db.run(`UPDATE runs SET status = 'error', error = 'Interrupted: the Liquid server running it stopped', finished_at = ? WHERE status IN ('queued','running','waiting') AND ${dead}`, now(), ...args);
+    await db.run(`UPDATE jobs SET status = 'error', error = 'Interrupted: the Liquid server running it stopped', finished_at = ? WHERE status = 'running' AND ${dead}`, now(), ...args);
     await db.run("UPDATE changes SET status = 'broken' WHERE status = 'repairing' AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.change_id = changes.id AND r.kind = 'repair' AND r.status IN ('queued','running','waiting'))");
     if (shared) {
-      await db.run('DELETE FROM presence WHERE instance_id NOT IN (SELECT id FROM instances WHERE seen_at > ?)', cutoff);
+      await db.run(`DELETE FROM presence WHERE instance_id <> ? AND instance_id NOT IN (SELECT id FROM instances WHERE seen_at > ${NOW} - ?)`, id, ALIVE_MS);
       await db.run('DELETE FROM bus WHERE at < ?', now() - 10 * 60000);
     } else await db.run('DELETE FROM presence');
     await db.run('DELETE FROM instances WHERE seen_at < ? AND id <> ?', now() - 86400000, id);
@@ -138,7 +153,7 @@ export async function createCluster(db, { log = console, pollMs = Number(process
     every,
     poll,
     get listening() { return listening; },
-    async servers() { return db.all('SELECT id, host, pid, version, started_at, seen_at FROM instances WHERE seen_at > ? ORDER BY started_at', now() - ALIVE_MS); },
+    async servers() { return db.all(`SELECT id, host, pid, version, started_at, seen_at FROM instances WHERE seen_at > ${NOW} - ? ORDER BY started_at`, ALIVE_MS); },
     async close() {
       closed = true;
       for (const t of timers) clearInterval(t);

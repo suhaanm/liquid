@@ -214,6 +214,19 @@ export function checkRawSql(dialect, text, lookup, { schema } = {}) {
   }
   if (!real.size) throw new DataError('the query does not read any table Liquid knows');
   const tables = Array.from(real.values());
+  // Names that stand for a whole row (a table or its alias): to_jsonb(u), row_to_json(users) or u::text would read
+  // every column, hidden ones included.
+  const rowNames = new Map();
+  const collectFrom = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(collectFrom); return; }
+    if (typeof node.table === 'string' && node.table && !node.type) {
+      const t = real.get(node.table.toLowerCase());
+      if (t) { rowNames.set(node.table.toLowerCase(), t); if (node.as) rowNames.set(String(node.as).toLowerCase(), t); }
+    }
+    for (const v of Object.values(node)) if (v && typeof v === 'object') collectFrom(v);
+  };
+  collectFrom(ast);
   for (const entry of columnList) {
     const [, tbl, col] = entry.split('::');
     if (!col) continue;
@@ -226,6 +239,10 @@ export function checkRawSql(dialect, text, lookup, { schema } = {}) {
     }
     const lc = col.toLowerCase();
     if (target) { if (!target.allowedSet.has(lc)) throw new DataError(`column ${target.name}.${col} is not available`); continue; }
+    if ((!tbl || tbl === 'null') && rowNames.has(lc) && !tables.some((t) => t.info.columns.some((c) => c.name.toLowerCase() === lc))) {
+      const t = rowNames.get(lc);
+      if (t.restricted) throw new DataError(`whole-row references to ${t.name} (such as to_jsonb(${col}) or ${col}::text) are not allowed; it has columns this change cannot read, so name the columns you need`);
+    }
     // Unqualified (or from a CTE/subquery): refuse if any table read here hides a column with that name.
     for (const t of tables) if (t.info.columns.some((c) => c.name.toLowerCase() === lc) && !t.allowedSet.has(lc)) throw new DataError(`column ${col} is not available (${t.name})`);
   }

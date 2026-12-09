@@ -38,13 +38,41 @@ Set `identity.mode: "signed"` and give Liquid a way to check tokens. The page pa
 
 RS256/384/512, PS256/384/512, ES256/384/512 and EdDSA are accepted; keys are cached and refetched when the provider
 rotates them. `issuer` and `audience` (a string or a list) are checked when set, and tokens must carry an expiry.
+`jwksUrl` may be a list (moving between providers, or workforce and customer sign-in side by side). Rejected sign-ins
+are logged on the server with the reason (wrong issuer, audience, key), at most once a minute per reason.
+
+Provider details that need more than the table:
+
+- **Amazon Cognito access tokens** carry no `aud` (the app client is in `client_id`): leave `audience` out and require
+  the claims instead, `"requiredClaims": [{ "claim": "token_use", "equals": "access" }, { "claim": "client_id", "in": ["YOUR_APP_CLIENT_ID"] }]`.
+  `cognito:groups` works in owner rules as it is.
+- **Microsoft Entra ID, multi-tenant apps**: `"issuer": "https://login.microsoftonline.com/{tenantid}/v2.0"` matches
+  each token's own `tid`; to accept only some organisations, add `{ "claim": "tid", "in": ["…", "…"] }` to
+  `requiredClaims`. Entra tokens carry no `email_verified`, so `ownerEmails`/`ownerDomains` don't make Entra users
+  owners: use owner rules on `roles`, `groups` or `oid`.
+- **Auth0 namespaced claims** and **Keycloak client roles**: claim paths may run through keys that contain dots or
+  slashes, e.g. `"https://acme.com/app_metadata.org"` or `"resource_access.web.app.example.com.roles"`.
+- **Sign-in proxies** (Cloudflare Access, Google IAP, oauth2-proxy): the proxy's token reaches Liquid in a header the
+  page can't read. Name it, with the proxy's keys: `"header": "Cf-Access-Jwt-Assertion"`, `"jwksUrl":
+  "https://TEAM.cloudflareaccess.com/cdn-cgi/access/certs"` (Google IAP: `x-goog-iap-jwt-assertion` and
+  `https://www.gstatic.com/iap/verify/public_key-jwk`).
+- **`requiredClaims`**: rules every token must meet, with the same operators as owner rules (`equals`, `includes`,
+  `in`, `endsWith`, `matches`, `truthy`, `exists`).
+- **`emailVerified: "required"`** counts emails for owners only when the token says `email_verified: true` (by default
+  an email counts unless it is marked unverified, except for Microsoft, above).
 
 **A public key** of your own: `"publicKey": "file:/run/secrets/liquid.pub"` (or the PEM text, or `env:NAME`).
 
 **A shared secret** (HS256), signed by your backend: `LIQUID_SECRET` or `identity.secret`. Helpers: `signUserToken`
 (`useliquid/node`), `signLiquidToken` (`useliquid/next`), `sign_token` (Python); any JWT library works, with `sub`,
 `name`, `email`. To rotate, list both: `"secrets": ["new", "old"]` (or `LIQUID_SECRETS=new,old`), switch your backend
-to the new one, then drop the old.
+to the new one, then drop the old. Issuer and audience checks apply to your sign-in provider's tokens; tokens your own
+backend signs with the shared secret are trusted by that secret (`"checkIssuerForSecretTokens": true` checks them too,
+for a provider that signs HS256 tokens with a secret it shares with you).
+
+**Liquid's calls to your backend** (server capabilities) are signed too. Give them their own secret,
+`LIQUID_BACKEND_SECRET` (or `backendSecret`): a service that only verifies Liquid's calls then holds nothing that could
+sign people in. Without it, `LIQUID_SECRET` signs them, as before. The helpers accept a list while you rotate.
 
 A token checked one way is never checked another: a shared-secret (HS) token is only compared with secrets, never with a
 public key.
@@ -62,7 +90,8 @@ public key.
 ```
 
 - **`claims`** maps Liquid's fields to your token's claim names (exact names first, so namespaced claims like
-  `https://acme.com/roles` work, then dotted paths like `app_metadata.org`). Other simple claims (strings, numbers,
+  `https://acme.com/roles` work, then paths like `app_metadata.org`, where keys may themselves contain dots). The id
+  claim is permanent: changing `claims.id` later gives everyone a new id, and their changes stay with the old one. Other simple claims (strings, numbers,
   lists of strings such as `roles` and `groups`) are kept so data connectors can scope rows by them.
 - **Owners** get Apply for everyone, Promote to code, and the dashboard from the widget. A person is an owner when their
   id is in `owners`, the token says `liquid_role: "owner"`, a rule matches (`equals`, `includes`, `in`, `endsWith`,
@@ -71,7 +100,9 @@ public key.
 - **Tenants** (multi-tenant SaaS): with `claims.tenant` set (or `LIQUID_TENANT_CLAIM`), each person belongs to a tenant.
   An owner's "Apply for everyone" reaches everyone **in their tenant**, never another customer; an owner's dashboard
   shows only their tenant's people, changes, requests and runs; they can't change the AI provider (that is the
-  operator's call). The admin token sees every tenant and can apply a change to one tenant or to all.
+  operator's call). The admin token sees every tenant and can apply a change to one tenant or to all. A token without
+  the tenant claim is refused (it would otherwise make an owner who sees every tenant); `"tenantOptional": true`
+  allows people without a tenant on purpose, such as your own support staff.
 
 ## Signed-out visitors
 

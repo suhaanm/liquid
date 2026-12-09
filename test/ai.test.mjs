@@ -85,7 +85,7 @@ await t('engine: rate limits and server errors are retried; auth errors and miss
   assert.match((await createProvider({ provider: 'openai', apiKey: 'k' }).run({ system: 's', prompt: 'p', tools: [], model: '' })).error, /Choose a model for OpenAI/);
   assert.match((await createProvider({ provider: 'openai', model: 'x' }).run({ system: 's', prompt: 'p', tools: [], model: 'x' })).error, /needs an API key/);
   assert.match((await createProvider({ provider: 'custom', baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'k' }).run({ system: 's', prompt: 'p', tools: [], model: 'm' })).error, /Could not reach/);
-  const persistent = await (async () => { failNext = [{ status: 503 }, { status: 503 }, { status: 503 }]; return createProvider({ provider: 'custom', baseUrl: FAKE, apiKey: 'sk-good' }).run({ system: 's', prompt: 'p', tools: [], model: 'm' }); })();
+  const persistent = await (async () => { failNext = Array.from({ length: 5 }, () => ({ status: 503, headers: { 'retry-after': '0' } })); return createProvider({ provider: 'custom', baseUrl: FAKE, apiKey: 'sk-good' }).run({ system: 's', prompt: 'p', tools: [], model: 'm' }); })();
   assert.match(persistent.error, /503/); assert.equal(persistent.transient, true, 'a persistent 503 is marked transient so the run can retry');
 });
 

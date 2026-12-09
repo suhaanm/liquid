@@ -1,6 +1,7 @@
 // The change runtime: applies each person's changes with reversible primitives, isolates errors,
 // re-applies across re-renders and route changes, checks health, and previews/verifies proposals.
-import { queryAll, query, watch, waitFor, byText, OWN_ATTR, isVisible, stableSelector, isOwn, addStyles, setHTML, frameworkOwned, visibleText } from './dom.js';
+import { stringify } from './json.js';
+import { queryAll, query, watch, waitFor, byText, OWN_ATTR, isVisible, stableSelector, isOwn, addStyles, setHTML, frameworkOwned, visibleText, registerNode, registerEffect } from './dom.js';
 import { matchRoute } from '../shared/routes.js';
 import { compile, currentStrategy } from './exec.js';
 
@@ -49,6 +50,8 @@ function stepMatches(step, e) {
   const code = (e.code || '').toLowerCase();
   const keyOk = k === step.key || code === `key${step.key}` || code === `digit${step.key}` || CODE_CHAR[code] === step.key;
   if (!keyOk) return false;
+  // Alt + a letter that types a character on this layout ("@", "ł") is typing when it lands in a field.
+  if (e.altKey && k !== step.key && [...(e.key || '')].length === 1 && /[\p{L}\p{N}@€£$¥|\\~[\]{}#]/u.test(e.key) && isTyping(e)) return false;
   const wantCtrl = step.ctrl || (step.mod && !isMac);
   const wantMeta = step.meta || (step.mod && isMac);
   if (!!e.ctrlKey !== !!wantCtrl || !!e.metaKey !== !!wantMeta || !!e.altKey !== !!step.alt) return false;
@@ -100,7 +103,7 @@ class Instance {
 
   track(dispose) { if (typeof dispose === 'function') { if (this.disposed) { try { dispose(); } catch (_) {} } else this.disposers.push(dispose); } return dispose; }
 
-  mark(node) { if (node && node.nodeType === 1) node.setAttribute(OWN_ATTR, this.id); return node; }
+  mark(node) { if (node && node.nodeType === 1) { node.setAttribute(OWN_ATTR, this.id); registerNode(node); } return node; }
 
   css(text, opts = {}) {
     if (opts.in) {
@@ -131,10 +134,14 @@ class Instance {
 
     const hideEl = (el) => {
       if (!el || el.nodeType !== 1) return () => {};
-      const prev = el.style.getPropertyValue('display');
-      const prio = el.style.getPropertyPriority('display');
+      // A copy of the page made while Liquid's hide was on (Turbo's page cache, a morph that kept the attribute) must
+      // not be taken for the page's own value, or undoing would leave the element hidden.
+      const already = el.hasAttribute('data-liquid-hidden');
+      const prev = already ? '' : el.style.getPropertyValue('display');
+      const prio = already ? '' : el.style.getPropertyPriority('display');
       el.style.setProperty('display', 'none', 'important');
       el.setAttribute('data-liquid-hidden', id);
+      registerEffect(el, () => el.hasAttribute('data-liquid-hidden') && el.style.getPropertyValue('display') === 'none');
       return () => {
         if (el.getAttribute('data-liquid-hidden') !== id) return;
         if (prev) el.style.setProperty('display', prev, prio); else el.style.removeProperty('display');
@@ -190,6 +197,13 @@ class Instance {
       for (const c of [].concat(cls.add || [])) { if (!el.classList.contains(c)) { el.classList.add(c); undo.push(() => el.classList.remove(c)); } }
       for (const c of [].concat(cls.remove || [])) { if (el.classList.contains(c)) { el.classList.remove(c); undo.push(() => el.classList.add(c)); } }
       if ('hidden' in spec && spec.hidden) undo.push(hideEl(el));
+      // A morph that rewrites the element drops Liquid's marker along with its classes and attributes; the app (or the
+      // person) toggling one of them later leaves the marker, and is never fought.
+      if ([].concat(cls.add || []).length || [].concat(cls.remove || []).length || Object.keys(spec.attrs || {}).length || Object.keys(spec.style || {}).length) {
+        const hadMark = el.getAttribute('data-liquid-patched');
+        if (!hadMark) { el.setAttribute('data-liquid-patched', id); undo.push(() => { if (el.getAttribute('data-liquid-patched') === id) el.removeAttribute('data-liquid-patched'); }); }
+        registerEffect(el, () => el.hasAttribute('data-liquid-patched'));
+      }
       const restore = () => { while (undo.length) { try { undo.pop()(); } catch (_) {} } };
       inst.track(restore);
       return restore;
@@ -251,11 +265,14 @@ class Instance {
       const h = inst.guard(handler, `on:${type}`);
       if (typeof target === 'string' && target !== 'window' && target !== 'document') {
         const sel = target;
+        // "host >>> inner" selectors cross shadow roots: match the last part, then confirm against the full selector.
+        const parts = sel.split('>>>').map((x) => x.trim()).filter(Boolean);
+        const last = parts[parts.length - 1] || sel;
         const listener = (e) => {
           const path = e.composedPath ? e.composedPath() : [e.target];
           for (const n of path) {
             if (n && n.nodeType === 1 && n.matches && !isOwnWidget(n)) {
-              try { if (n.matches(sel)) { h(e, n); return; } } catch (_) { return; }
+              try { if (n.matches(last) && (parts.length < 2 || queryAll(sel).includes(n))) { h(e, n); return; } } catch (_) { return; }
             }
             if (n === document) break;
           }
@@ -531,7 +548,7 @@ function evalCheckOnce(check, ctx) {
         throw e;
       }
       const r = f(ctx, (s) => query(s), (s) => queryAll(s));
-      return { pass: !!r, detail: `returned ${JSON.stringify(r)?.slice(0, 60)}` };
+      return { pass: !!r, detail: `returned ${stringify(r)?.slice(0, 60)}` };
     }
     default: return { pass: false, detail: `unknown check type "${check.type}"` };
   }
@@ -679,7 +696,16 @@ export class Runtime {
     return Promise.resolve();
   }
 
-  setPaused(p) { this.paused = !!p; return this.sync(); }
+  // Pausing takes changes off the page at once (synchronously), so a copy taken right after (Turbo's page cache)
+  // holds none of them.
+  // Take every change (previews too) off the page right now; whatever should run comes back on the next sync.
+  stripNow() { for (const e of this.entries.values()) if (e.inst) this.stop(e); }
+
+  setPaused(p) {
+    this.paused = !!p;
+    if (this.paused) for (const e of this.entries.values()) if (e.inst && !this.shouldRun(e)) this.stop(e);
+    return this.sync();
+  }
 
   setEnabled(id, enabled) {
     const e = this.entries.get(id); if (!e) return;
@@ -703,7 +729,7 @@ export class Runtime {
     const report = { ok: false, route: location.pathname, applyMs: 0, anchors: [], checks: [], errors: [] };
     if (!matchRoute(proposal.version.routes, location)) {
       report.offPage = true;
-      report.errors.push({ message: `The person is on ${location.pathname}, which this change does not run on (${JSON.stringify(proposal.version.routes)}), so it could not be tested here.`, where: 'routes' });
+      report.errors.push({ message: `The person is on ${location.pathname}, which this change does not run on (${stringify(proposal.version.routes)}), so it could not be tested here.`, where: 'routes' });
       this.emit('changed', this.list());
       return report;
     }

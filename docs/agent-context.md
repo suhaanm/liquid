@@ -7,8 +7,12 @@ The agent works from four sources, all automatic except the last two which you o
    matches your look (it reuses your classes, including Vue/Angular/Svelte scoped-style attributes).
 2. **Your API traffic**: the endpoints the page called, with response shapes and short redacted samples, so
    changes can call your real API (`ctx.api.get('/api/orders')`, same origin, the person's own session).
-3. **Your source code** (`source.root`): read-only file listing, reading and search. Secret files (`.env*`,
-   keys, credentials, databases) are never readable. Large monorepos are fine: files are listed from git (honouring
+3. **Your source code** (`source.root`): read-only file listing, reading and search, for requests from owners
+   (`source.agentAccess`: `owners` by default, `everyone`, or `none`): the people using your app can't have the agent
+   read your code to them. Secret files (`.env*`, keys and keystores, cloud and CI credentials, `.git`, `.ssh`,
+   framework secret configs such as `database.yml`, `appsettings.*.json`, `wp-config.php`, Terraform state, databases)
+   are never readable, what it reads passes through redaction (API keys and tokens at least), and a search pattern that
+   would take too long is stopped without slowing the server. Large monorepos are fine: files are listed from git (honouring
    `.gitignore`) up to 200,000 of them, search uses ripgrep when it is installed (it is in the Docker image), and
    neither ever blocks the server. This is what lets it understand routes, data models and
    business logic, and it powers Promote to code. On a server without the code checked out, let Liquid keep its own

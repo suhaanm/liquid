@@ -21,7 +21,7 @@ undoing a change never redeploys your app. You deploy Liquid once, next to your 
 |---|---|---|
 | Set up | nothing: one file in `LIQUID_DATA_DIR` | `LIQUID_DATABASE_URL=postgres://…` |
 | Servers | one | as many as you like, behind any load balancer |
-| Disk | must survive restarts and deploys | none needed |
+| Disk | must survive restarts and deploys, on a local disk (not NFS, EFS or Azure Files: SQLite's locking doesn't work there, and Liquid warns at start) | none needed |
 | Fits | a VM, a container with a volume | Kubernetes, autoscaling, platforms that wipe the disk on deploy (DigitalOcean App Platform, Heroku, Cloud Run, App Service without storage) |
 
 Any PostgreSQL 12+ works: Amazon RDS and Aurora, Azure Database for PostgreSQL, Google Cloud SQL, DigitalOcean Managed
@@ -38,8 +38,16 @@ LIQUID_DATABASE_URL='postgres://liquid:PASSWORD@db.example.com:5432/app?sslmode=
 - `LIQUID_DATABASE_POOL` (10) connections per server.
 - A database that is still starting gets a minute before Liquid gives up (common with docker compose and Kubernetes).
 - Through PgBouncer or Supabase's transaction pooler (port 6543), use the default `public` schema or a database of its
-  own (poolers drop per-connection settings), and expect servers to talk by polling rather than instantly (LISTEN needs a
-  direct connection). Both work.
+  own (poolers drop per-connection settings). Servers notice that notifications don't arrive through the pooler and talk
+  by polling instead (`LIQUID_DATABASE_LISTEN=0` skips the check); schema setup uses transaction-scoped locks, so it is
+  safe there too.
+- **Failovers and maintenance** (RDS Multi-AZ, Cloud SQL, Patroni): dropped connections are replaced and never crash a
+  server, a database that stops answering fails requests after `LIQUID_DB_QUERY_TIMEOUT_MS` (60 s) instead of hanging,
+  and after an outage servers wait for each other to check in again before cleaning up anything (heartbeats use the
+  database's clock, so servers whose clocks drift apart agree too).
+- **Upgrades**: a start only changes the schema when something is missing (new tables or columns, under a lock timeout
+  and retried; new indexes built `CONCURRENTLY`), so servers never queue behind a long report or `pg_dump`, and old and
+  new versions run side by side during a rolling deploy.
 
 ## Several servers
 
@@ -176,9 +184,19 @@ Cloudflare, nothing extra is needed. The dashboard is served by Liquid itself an
 - `GET /health`: the process is up (liveness). It says nothing about your configuration.
 - `GET /ready`: the database answers and the server is not shutting down (readiness; the Docker image's health check).
 - On SIGTERM, Liquid reports not-ready, waits `LIQUID_SHUTDOWN_DELAY_MS` (0; set it to a few seconds behind a load
-  balancer so it stops sending traffic first), lets requests in flight finish (up to `LIQUID_SHUTDOWN_TIMEOUT_MS`,
-  10 s), ends its runs with a clear "the server restarted" message (people can press Try again), and closes. A second
-  signal stops it at once.
+  balancer so it stops sending traffic first), turns new AI requests away with a 503 (the browser retries, reaching
+  another server), lets requests in flight finish (up to `LIQUID_SHUTDOWN_TIMEOUT_MS`, 10 s) and AI requests in progress
+  finish (up to `LIQUID_RUN_DRAIN_MS`: 20 s with PostgreSQL, where browsers follow them from another server), ends what
+  is still running with a clear "the server restarted" message, and closes. A second signal stops it at once. Give the
+  platform enough grace for all of it (Kubernetes `terminationGracePeriodSeconds: 45` with the example's settings).
+- A `source.repository` is cloned in the background, so a big repository never delays the server listening (and a
+  liveness probe never restarts it mid-clone); use a `startupProbe` for the first start of a large deployment anyway.
+- Load balancers that keep idle connections open longer than Node does cause occasional 502s: Liquid keeps them 65 s
+  (AWS ALB idles at 60 s); for Google Cloud load balancers (600 s) set `LIQUID_KEEPALIVE_MS=620000`.
+- **OpenShift** and other platforms that run containers as a random user in group 0: the image works as is (its data
+  and home folders are group-writable); drop `runAsUser`/`fsGroup` from the Kubernetes example.
+- **Backups**: with PostgreSQL, your database's backups cover Liquid. With SQLite, `liquid db backup` takes a consistent
+  copy while the server runs (the WAL file included); restore by stopping Liquid and putting the copy in place.
 
 ## Logs, retention and limits
 
@@ -214,9 +232,15 @@ scrape_configs:
 
 ## Keys, settings as code, and privacy
 
-- **Rotating the settings key**: list the new key first and the old one after, `LIQUID_SETTINGS_KEYS=new,old`. Saved API
-  keys are re-encrypted with the new key when Liquid starts; then drop the old one. Setting a key for the first time works
-  the same way (keys saved before are moved to it).
+- **Rotating the settings key**: deploy `LIQUID_SETTINGS_KEYS=new,old` (the new key first; both decrypt, new keys are
+  saved with the new one). Once every server runs it, start one with `LIQUID_SETTINGS_REKEY=1` to re-encrypt the saved
+  keys, then drop the old key. (Re-encrypting on every start would leave servers still on the old configuration, or a
+  rollback, unable to read them.) Setting a key for the first time works the same way.
+- **Configuration without a file**: every common option has an environment variable, and `LIQUID_CONFIG_JSON` takes the
+  whole configuration as JSON (or mount a file and point `LIQUID_CONFIG` at it; the Kubernetes example uses a ConfigMap).
+- **Staging → production**: `liquid project export --to changes.json` on staging and `liquid project import
+  changes.json` on production (admin token, `--server`) move the changes for everyone; importing again updates what
+  changed and duplicates nothing. Imported code goes through the same checks as the agent's.
 - **AI settings managed as code**: `LIQUID_SETTINGS_LOCKED=1` (or `ai.locked: true`) makes the configuration the only
   source. The dashboard shows the provider and can test it, and nobody can change it there.
 - **Redaction**: `privacy.redact` (or `LIQUID_REDACT=emails,phones,cards`) replaces matching values in what the AI sees from
@@ -235,6 +259,9 @@ scrape_configs:
   under the app's domain and set `cors.credentials: true` with `data-credentials="include"`, so its requests carry the
   proxy's cookie.
 - **IPv6-only clusters**: `LIQUID_HOST=::`.
+- **Client addresses**: `LIQUID_TRUST_PROXY` is the number of proxies in front (1 by default; 2 for a CDN plus a load
+  balancer; `false` when browsers connect directly). Liquid takes the client's address that many entries from the right
+  of `X-Forwarded-For`, so a client can't dodge per-address limits by writing its own.
 
 ## Moving from SQLite to PostgreSQL
 

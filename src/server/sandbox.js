@@ -69,17 +69,28 @@ export async function runFunction({ code, name = 'handler', input = null, user =
   runtime.setMemoryLimit(L.memoryMB * 1024 * 1024);
   runtime.setMaxStackSize(512 * 1024);
   const started = Date.now();
-  let cpuDeadline = started + L.cpuMs;
-  // CPU time only counts while guest code runs; waiting on host calls (fetch) extends the deadline.
-  let hostWaitStarted = 0;
-  const interrupt = () => (hostWaitStarted ? false : Date.now() > cpuDeadline);
+  // CPU time counts only while guest code runs on this thread (each evalCode / executePendingJobs slice); waiting on
+  // host calls (fetch, sleep) is free. Guest code that keeps running while a host call is pending is still guest code,
+  // and nothing runs past the wall-clock timeout: the interrupt handler is the only thing that can stop a guest loop
+  // (timers cannot fire while it holds the event loop).
+  let cpuUsed = 0; let sliceStart = 0;
+  const interrupt = () => {
+    const t = Date.now();
+    if (t - started > L.timeoutMs) return true;
+    return cpuUsed + (sliceStart ? t - sliceStart : 0) > L.cpuMs;
+  };
   runtime.setInterruptHandler(interrupt);
+  const guest = (fn) => {
+    if (sliceStart) return fn(); // nested (a host function called back into the guest)
+    sliceStart = Date.now();
+    try { return fn(); } finally { cpuUsed += Date.now() - sliceStart; sliceStart = 0; }
+  };
+  const pump = () => { if (!disposed) { try { guest(() => runtime.executePendingJobs()); } catch (_) {} } };
   const vm = runtime.newContext();
   const logs = [];
   let disposed = false;
   let fetches = 0;
   let queries = 0;
-  let pendingHost = 0;
   const deferreds = new Set();
 
   const log = vm.newFunction('__log', (lvl, msg) => {
@@ -115,21 +126,17 @@ export async function runFunction({ code, name = 'handler', input = null, user =
     try { args = JSON.parse(vm.getString(argsH)); } catch (_) { args = null; }
     const deferred = vm.newPromise();
     deferreds.add(deferred);
-    pendingHost++;
-    if (pendingHost === 1) hostWaitStarted = Date.now();
     const handler = hostOps[op];
     Promise.resolve()
       .then(() => { if (!handler) throw new SandboxError(`unknown operation ${op}`); return handler(args || {}); })
       .then((value) => JSON.stringify({ value: value === undefined ? null : value }), (e) => JSON.stringify({ error: String((e && e.message) || e) }))
       .then((json) => {
-        pendingHost--;
-        if (pendingHost === 0 && hostWaitStarted) { cpuDeadline += Date.now() - hostWaitStarted; hostWaitStarted = 0; }
         if (disposed) return;
         const s = vm.newString(json);
         deferred.resolve(s);
         s.dispose();
       });
-    deferred.settled.then(() => { deferreds.delete(deferred); deferred.dispose(); if (!disposed) { try { runtime.executePendingJobs(); } catch (_) {} } });
+    deferred.settled.then(() => { deferreds.delete(deferred); if (!disposed) deferred.dispose(); pump(); });
     return deferred.handle;
   });
   vm.setProp(vm.global, '__host', hostFn); hostFn.dispose();
@@ -143,8 +150,8 @@ export async function runFunction({ code, name = 'handler', input = null, user =
   };
 
   try {
-    const pre = vm.evalCode(PRELUDE, 'liquid-prelude.js');
-    if (pre.error) { const err = vm.dump(pre.error); pre.error.dispose(); throw new SandboxError(`prelude failed: ${JSON.stringify(err)}`); }
+    const pre = guest(() => vm.evalCode(PRELUDE, 'liquid-prelude.js'));
+    if (pre.error) { const err = guest(() => vm.dump(pre.error)); pre.error.dispose(); throw new SandboxError(`prelude failed: ${JSON.stringify(err)}`); }
     pre.value.dispose();
     const src = `(async () => {
   const __fn = async function ${/^[A-Za-z_$][\w$]*$/.test(name) ? name : 'handler'}(input, ctx) {
@@ -153,24 +160,26 @@ ${code}
   const __out = await __fn(${JSON.stringify(input ?? null)}, __ctx(${JSON.stringify(user)}, ${JSON.stringify(change)}));
   return JSON.stringify(__out === undefined ? null : __out);
 })()`;
-    const result = vm.evalCode(src, `liquid-fn-${name}.js`);
+    const result = guest(() => vm.evalCode(src, `liquid-fn-${name}.js`));
     if (result.error) {
-      const err = vm.dump(result.error); result.error.dispose();
+      // dumping a value runs guest code (toJSON, getters): it counts as guest time too
+      const err = guest(() => vm.dump(result.error)); result.error.dispose();
       throw new SandboxError(formatGuestError(err));
     }
     const promiseHandle = result.value;
-    const timeout = new Promise((_, reject) => setTimeout(() => reject(new SandboxError(`timed out after ${L.timeoutMs} ms`)), L.timeoutMs));
-    const settled = vm.resolvePromise(promiseHandle);
-    try { runtime.executePendingJobs(); } catch (_) {}
+    let timer;
+    const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new SandboxError(`timed out after ${L.timeoutMs} ms`)), Math.max(0, L.timeoutMs - (Date.now() - started))); });
+    const settled = guest(() => vm.resolvePromise(promiseHandle));
+    pump();
     let out;
-    try { out = await Promise.race([settled, timeout]); } finally { promiseHandle.dispose(); }
-    if (out.error) { const err = vm.dump(out.error); out.error.dispose(); throw new SandboxError(formatGuestError(err)); }
-    const json = vm.getString(out.value); out.value.dispose();
+    try { out = await Promise.race([settled, timeout]); } finally { clearTimeout(timer); promiseHandle.dispose(); }
+    if (out.error) { const err = guest(() => vm.dump(out.error)); out.error.dispose(); throw new SandboxError(formatGuestError(err)); }
+    const json = guest(() => vm.getString(out.value)); out.value.dispose();
     if (json.length > L.maxResultBytes) throw new SandboxError(`result is ${json.length} bytes; the limit is ${L.maxResultBytes}`);
     return { ok: true, result: JSON.parse(json), logs, ms: Date.now() - started };
   } catch (e) {
     let message = e && e.message ? e.message : String(e);
-    if (/interrupted/i.test(message)) message = `used more than ${L.cpuMs} ms of CPU time (infinite loop?)`;
+    if (/interrupted/i.test(message) || cpuUsed > L.cpuMs || Date.now() - started > L.timeoutMs) message = Date.now() - started > L.timeoutMs ? `timed out after ${L.timeoutMs} ms` : cpuUsed > L.cpuMs || /interrupted/i.test(message) ? `used more than ${L.cpuMs} ms of CPU time (infinite loop?)` : message;
     if (/out of memory/i.test(message)) message = `ran out of memory (limit ${L.memoryMB} MB)`;
     return { ok: false, error: message, logs, ms: Date.now() - started };
   } finally {

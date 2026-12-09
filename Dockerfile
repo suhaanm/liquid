@@ -41,7 +41,10 @@ COPY src ./src
 COPY dashboard ./dashboard
 COPY examples ./examples
 COPY --from=build /app/dist ./dist
-RUN mkdir -p /data && chown node:node /data
+# OpenShift (and other restricted platforms) run the container as a random user in group 0: the data folder and the
+# home folder (git needs one for source.repository) are writable by that group as well as by the node user.
+RUN mkdir -p /data && chown node:0 /data /home/node && chmod g=u /data /home/node
+ENV HOME=/home/node
 USER node
 VOLUME /data
 EXPOSE 4400

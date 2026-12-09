@@ -2,6 +2,8 @@
 // transaction (READ ONLY for reads, rolled back for dry runs), introspect() and close(). sqlConnector()
 // turns a driver into a full connector (the same interface plugins implement).
 import path from 'node:path';
+import { fork } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { sslOption, DataError } from './policy.js';
 import { compileSelect, compileInsert, compileUpdate, compileDelete, convertPlaceholders, quoteIdent } from './sql.js';
 
@@ -18,13 +20,17 @@ export async function postgresDriver(conn) {
   const pg = await optional('pg', 'npm i pg');
   const Pool = pg.Pool || (pg.default && pg.default.Pool);
   const ssl = sslOption(conn.options.ssl);
-  const pool = new Pool({ connectionString: conn.url, max: Number(conn.options.poolSize) || 4, idleTimeoutMillis: 30000, connectionTimeoutMillis: Number(conn.options.connectTimeoutMs) || 5000, application_name: 'liquid', keepAlive: true, ...(ssl !== undefined ? { ssl } : {}) });
+  const pool = new Pool({ connectionString: conn.url, max: Number(conn.options.poolSize) || 4, idleTimeoutMillis: 30000, connectionTimeoutMillis: Number(conn.options.connectTimeoutMs) || 5000, application_name: 'liquid', keepAlive: true, keepAliveInitialDelayMillis: 10000, query_timeout: Math.max(Number(conn.timeoutMs) || 10000, 15000) + 10000, ...(ssl !== undefined ? { ssl } : {}) });
   pool.on('error', () => {});
   const schema = conn.schema || 'public';
   return {
     dialect: 'postgres', schema,
     async exec(text, params = [], { readOnly = true, timeoutMs = conn.timeoutMs, dryRun = false, maxChanged = Infinity } = {}) {
       const client = await pool.connect();
+      // A connection that drops while checked out (failover, restart, pg_terminate_backend) emits 'error' on the
+      // client; without a listener that would crash the server. It is thrown away instead of going back to the pool.
+      let broken = null; const onErr = (e) => { broken = e; };
+      client.on('error', onErr);
       try {
         await client.query(readOnly ? 'BEGIN READ ONLY' : 'BEGIN');
         await client.query(`SET LOCAL statement_timeout = ${Math.round(timeoutMs)}`);
@@ -36,8 +42,9 @@ export async function postgresDriver(conn) {
       } catch (e) {
         try { await client.query('ROLLBACK'); } catch (_) {}
         if (e instanceof DataError) throw e;
+        if (!e.code || /^(08|57P0)/.test(String(e.code))) broken ||= e; // connection-level failure
         throw new DataError(cleanDbError(e), e.code === '57014' ? 408 : 400);
-      } finally { client.release(); }
+      } finally { client.off('error', onErr); client.release(broken || undefined); }
     },
     async introspect() {
       const q = (t, p) => this.exec(t, p, { timeoutMs: 15000 });
@@ -96,47 +103,50 @@ export async function mysqlDriver(conn) {
 }
 
 export async function sqliteDriver(conn, { root } = {}) {
-  const { DatabaseSync } = await import('node:sqlite');
+  await import('node:sqlite'); // fail early, with Node's own message, where node:sqlite is missing
   let file = conn.file || String(conn.url || '').replace(/^sqlite:(\/\/)?/i, '');
   if (!file) throw new DataError('the SQLite connector needs a file');
   if (file !== ':memory:' && !path.isAbsolute(file)) file = path.resolve(root || process.cwd(), file);
-  let ro = null; let rw = null;
-  const open = (readOnly) => {
-    if (readOnly) return (ro ||= new DatabaseSync(file, { readOnly: true }));
-    return (rw ||= new DatabaseSync(file));
+  // Queries run in a child process that is killed (and replaced) when one runs past its time limit.
+  let worker = null; let seq = 0; const pending = new Map();
+  // Only the queries a process was running fail with it (a killed process exits after its replacement started).
+  const failAll = (err, w = null) => {
+    for (const [id, p] of pending) if (!w || p.w === w) { clearTimeout(p.timer); p.reject(err); pending.delete(id); }
+    if (w && w.channel && ![...pending.values()].some((p) => p.w === w)) w.channel.unref();
   };
+  const start = () => {
+    const w = fork(fileURLToPath(new URL('./sqlite-worker.js', import.meta.url)), [], { env: { ...process.env, LIQUID_SQLITE_FILE: file }, execArgv: ['--no-warnings'], stdio: ['ignore', 'ignore', 'inherit', 'ipc'], serialization: 'advanced' });
+    w.on('message', (m) => { const p = pending.get(m.id); if (!p) return; pending.delete(m.id); clearTimeout(p.timer); if (w.channel && ![...pending.values()].some((x) => x.w === w)) w.channel.unref(); if (m.ok) p.resolve(m.result); else p.reject(new DataError(cleanDbError({ message: m.error }))); });
+    w.on('error', (e) => { if (worker === w) worker = null; failAll(new DataError(cleanDbError(e)), w); });
+    w.on('exit', () => { if (worker === w) worker = null; failAll(new DataError('the SQLite query was stopped'), w); });
+    w.unref(); if (w.channel) w.channel.unref();
+    w.terminate = () => { try { w.kill('SIGKILL'); } catch (_) {} return Promise.resolve(); };
+    return w;
+  };
+  const call = (msg, timeoutMs) => new Promise((resolve, reject) => {
+    if (!worker) worker = start();
+    const id = ++seq; const w = worker;
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new DataError(`the query took longer than ${Math.round(timeoutMs)} ms and was stopped`, 408));
+      if (worker === w) worker = null;
+      if (w.channel) w.channel.unref();
+      w.terminate().catch(() => {});
+    }, Math.max(100, Number(timeoutMs) || 10000));
+    pending.set(id, { resolve, reject, timer, w });
+    if (w.channel) w.channel.ref(); // keep the answer coming while a query runs
+    w.send({ id, ...msg });
+  });
   return {
     dialect: 'sqlite', schema: null,
-    async exec(text, params = [], { readOnly = true, dryRun = false, maxChanged = Infinity, returning = false } = {}) {
-      const db = open(readOnly);
-      try {
-        if (readOnly) { const rows = db.prepare(text).all(...params).map((r) => ({ ...r })); return { rows, rowCount: rows.length }; }
-        db.exec('BEGIN');
-        try {
-          const st = db.prepare(text);
-          let rows = []; let changed = 0; let insertId;
-          if (returning) { rows = st.all(...params).map((r) => ({ ...r })); changed = rows.length; } else { const r = st.run(...params); changed = Number(r.changes); insertId = Number(r.lastInsertRowid); }
-          if (changed > maxChanged) throw new TooManyRows(`that would change ${changed} rows; the limit is ${maxChanged}`);
-          db.exec(dryRun ? 'ROLLBACK' : 'COMMIT');
-          return { rows, rowCount: changed, insertId };
-        } catch (e) { try { db.exec('ROLLBACK'); } catch (_) {} throw e; }
-      } catch (e) {
-        if (e instanceof DataError) throw e;
-        throw new DataError(cleanDbError(e));
-      }
+    async exec(text, params = [], { readOnly = true, dryRun = false, maxChanged = Infinity, returning = false, timeoutMs = conn.timeoutMs } = {}) {
+      return call({ op: 'exec', text, params, readOnly, dryRun, maxChanged: Number.isFinite(maxChanged) ? maxChanged : null, returning }, timeoutMs);
     },
     async introspect() {
-      const db = open(true);
-      const tables = db.prepare("SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'").all();
-      const cols = []; const fks = []; const est = {};
-      for (const t of tables) {
-        for (const c of db.prepare(`PRAGMA table_info(${quoteIdent('sqlite', t.name)})`).all()) cols.push({ table: t.name, name: c.name, type: String(c.type || '').toLowerCase() || 'any', nullable: !c.notnull });
-        for (const f of db.prepare(`PRAGMA foreign_key_list(${quoteIdent('sqlite', t.name)})`).all()) fks.push({ table: t.name, column: f.from, refTable: f.table, refColumn: f.to || 'rowid' });
-        try { est[t.name] = Number(db.prepare(`SELECT COUNT(*) AS n FROM ${quoteIdent('sqlite', t.name)}`).get().n); } catch (_) { est[t.name] = 0; }
-      }
-      return assemble(tables.map((t) => ({ name: t.name, view: t.type === 'view' })), cols, fks, est);
+      const r = await call({ op: 'introspect' }, 30000);
+      return assemble(r.tables, r.cols, r.fks, r.est);
     },
-    async close() { try { ro && ro.close(); } catch (_) {} try { rw && rw.close(); } catch (_) {} },
+    async close() { const w = worker; worker = null; failAll(new DataError('the connector was closed')); if (w) await w.terminate().catch(() => {}); },
   };
 }
 
@@ -167,8 +177,11 @@ export function sqlConnector(driver) {
     },
     async sql(text, params, { maxRows, timeoutMs } = {}) {
       const { text: t, params: p } = convertPlaceholders(d, text, params);
-      const wrapped = d === 'mysql' ? (/\blimit\s+\d+/i.test(t.slice(-40)) ? t : `${t} LIMIT ${maxRows + 1}`) : `SELECT * FROM (${t}) AS liquid_q LIMIT ${maxRows + 1}`;
-      const r = await driver.exec(wrapped, p, { readOnly: true, timeoutMs });
+      // Always wrapped, so a query's own LIMIT can't fetch more rows than maxRows into memory.
+      const wrapped = `SELECT * FROM (${t}) AS liquid_q LIMIT ${maxRows + 1}`;
+      let r;
+      try { r = await driver.exec(wrapped, p, { readOnly: true, timeoutMs }); }
+      catch (e) { if (d === 'mysql' && /duplicate column/i.test(e.message)) throw new DataError('two result columns have the same name; give them different names with AS'); throw e; }
       const truncated = r.rows.length > maxRows;
       return { rows: truncated ? r.rows.slice(0, maxRows) : r.rows, truncated };
     },

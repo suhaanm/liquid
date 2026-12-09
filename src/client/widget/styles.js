@@ -93,7 +93,7 @@ kbd { font: 500 11px/18px var(--mono); padding: 0 5px; border-radius: 5px; color
 
 /* ---------- dock: sheet + bar ---------- */
 .dock {
-  position: fixed; left: 50%; bottom: 20px; width: min(640px, calc(100vw - 24px)); transform: translate(-50%, 16px) scale(.98);
+  position: fixed; left: 50%; bottom: calc(20px + env(safe-area-inset-bottom, 0px) + var(--kb, 0px)); width: min(640px, calc(100vw - 24px)); transform: translate(-50%, 16px) scale(.98);
   opacity: 0; pointer-events: none; transition: opacity .2s var(--ease), transform .35s var(--spring);
   display: flex; flex-direction: column; gap: 8px;
 }
@@ -231,9 +231,16 @@ pre .k { color: #c792ea; } pre .s { color: #bdee63; } pre .c { color: var(--fain
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
 @media (max-width: 560px) {
-  .dock { bottom: 8px; width: calc(100vw - 16px); }
+  .dock { bottom: calc(8px + env(safe-area-inset-bottom, 0px) + var(--kb, 0px)); width: calc(100vw - 16px); }
   .bar { border-radius: 16px; }
   .btn .label { display: none; }
+}
+/* Touch screens: 16px text so iOS Safari doesn't zoom the page when the field takes focus; the dock and its sheet
+   stay above the on-screen keyboard (--kb, from visualViewport) and the home indicator. */
+@media (pointer: coarse) {
+  textarea, input { font-size: 16px !important; }
+  .dock { bottom: calc(12px + env(safe-area-inset-bottom, 0px) + var(--kb, 0px)); }
+  .sheet { max-height: min(52svh, 460px, calc(var(--vvh, 100svh) - 140px)); }
 }
 @media (prefers-reduced-motion: reduce) { * { animation-duration: .01ms !important; transition-duration: .01ms !important; } .status .txt { animation: none; color: var(--text); background: none; } }
 `;

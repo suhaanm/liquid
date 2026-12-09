@@ -1,7 +1,7 @@
 // End-to-end test of the whole loop with the scripted agent: widget → server → agent → in-browser
 // preview + checks → keep/undo → persistence → store → server functions → isolation → safe mode.
 // Usage: node test/e2e-mock.mjs [appUrl] [liquidServer]
-import { chromium } from 'playwright';
+import { launchBrowser } from './helpers.mjs';
 import assert from 'node:assert/strict';
 import { W, ready, openBar, ask, waitResult, waitQuestion, waitCannot, keep, undo, tested, openChanges, closeBar, routeBundle } from './helpers.mjs';
 
@@ -14,7 +14,7 @@ async function step(name, fn) {
   try { await fn(); passed++; console.log(`  ✓ ${name} (${Date.now() - t0}ms)`); }
   catch (e) { failed++; console.log(`  ✕ ${name}\n      ${String(e.message).split('\n').slice(0, 6).join('\n      ')}`); }
 }
-const browser = await chromium.launch({ headless: !process.env.HEADED });
+const browser = await launchBrowser({ headless: !process.env.HEADED });
 async function newUser(id, name, extra = {}) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
   await ctx.addInitScript(({ server, id, name, extra }) => { window.liquidSettings = { server, user: { id, name, email: `${id}@example.test` }, ...extra }; }, { server: SERVER, id, name, extra });
@@ -22,7 +22,8 @@ async function newUser(id, name, extra = {}) {
   const page = await ctx.newPage();
   page.errors = [];
   page.on('pageerror', (e) => page.errors.push(e.message));
-  page.on('console', (m) => { if (m.type() === 'error' && !/favicon|ERR_CONNECTION_REFUSED|4400\/liquid|Failed to load resource/.test(m.text())) page.errors.push(m.text()); });
+  // (the offline step aborts Liquid's requests on purpose: each browser reports a network failure in its own words)
+  page.on('console', (m) => { if (m.type() === 'error' && !/favicon|ERR_CONNECTION_REFUSED|4400\/liquid|Failed to load resource|CORS request did not succeed|Fetch API cannot load|Load failed/.test(m.text())) page.errors.push(m.text()); });
   return { ctx, page };
 }
 const admin = (path, opts = {}) => fetch(`${SERVER}${path}${path.includes('?') ? '&' : '?'}project=vanilla`, { ...opts, headers: { Authorization: `Bearer ${ADMIN}`, 'Content-Type': 'application/json', ...(opts.headers || {}) } }).then((r) => r.json());

@@ -1,4 +1,15 @@
 // Shared helpers for driving the Liquid widget in Playwright tests (uses the widget's data-el hooks).
+import { chromium, firefox, webkit } from 'playwright';
+
+// BROWSER=firefox | webkit (Safari's engine; npx playwright install firefox webkit) | chrome | msedge (installed
+// Google Chrome / Microsoft Edge) runs a suite in that browser; Chromium by default.
+export const BROWSER = process.env.BROWSER || 'chromium';
+export function launchBrowser(opts = {}) {
+  if (BROWSER === 'chrome' || BROWSER === 'msedge') return chromium.launch({ ...opts, channel: BROWSER });
+  const type = { chromium, firefox, webkit }[BROWSER];
+  if (!type) throw new Error(`Unknown BROWSER "${BROWSER}" (chromium, firefox, webkit, chrome or msedge)`);
+  return type.launch(opts);
+}
 export const W = (page, sel) => page.locator(`liquid-widget ${sel}`);
 
 export const ready = (page, timeout = 20000) => page.waitForFunction(() => window.Liquid && window.Liquid.core && window.Liquid.core.state.session && window.Liquid.core.state.session.session, null, { timeout });

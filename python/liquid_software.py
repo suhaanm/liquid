@@ -7,7 +7,7 @@
 
 Capability endpoints called by Liquid server functions (ctx.app.get/call):
 
-    who = verify_request(request.headers, request.get_data(as_text=True), secret)
+    who = verify_request(request.headers, request.get_data(as_text=True), method=request.method, path=request_path(request))
     if not who: abort(401)
     user_id = who["user_id"]
 """
@@ -19,7 +19,7 @@ import json
 import os
 import time
 
-__all__ = ["sign_token", "verify_token", "verify_request", "script_tag"]
+__all__ = ["sign_token", "verify_token", "verify_request", "request_path", "script_tag"]
 
 
 def _b64u(data: bytes) -> str:
@@ -30,13 +30,20 @@ def _from_b64u(s: str) -> bytes:
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
 
-def sign_token(user_id, name=None, email=None, owner=False, secret=None, expires_in=12 * 3600):
-    """Return an HS256 JWT identifying the signed-in user to Liquid (pass it as data-token)."""
+def sign_token(user_id, name=None, email=None, owner=False, secret=None, expires_in=12 * 3600, tenant=None, claims=None):
+    """Return an HS256 JWT identifying the signed-in user to Liquid (pass it as data-token).
+
+    tenant goes in the "tenant" claim (set identity.claims.tenant = "tenant" on the Liquid server); claims adds any
+    others (customer_id, roles...) that owner rules and data connectors can use.
+    """
     secret = secret or os.environ.get("LIQUID_SECRET")
     if not secret:
         raise ValueError("sign_token needs the shared secret (LIQUID_SECRET)")
     now = int(time.time())
-    payload = {"sub": str(user_id), "name": name or str(user_id), "iat": now, "exp": now + int(expires_in)}
+    payload = dict(claims or {})
+    payload.update({"sub": str(user_id), "name": name or str(user_id), "iat": now, "exp": now + int(expires_in)})
+    if tenant:
+        payload["tenant"] = str(tenant)
     if email:
         payload["email"] = email
     if owner:
@@ -65,13 +72,49 @@ def verify_token(token, secret=None, clock_skew=60):
     return claims
 
 
+def _backend_secrets(secret):
+    if secret:
+        return [secret] if isinstance(secret, str) else [s for s in secret if s]
+    if os.environ.get("LIQUID_BACKEND_SECRET"):  # a comma-separated list while rotating
+        return [s.strip() for s in os.environ["LIQUID_BACKEND_SECRET"].split(",") if s.strip()]
+    return [os.environ["LIQUID_SECRET"]] if os.environ.get("LIQUID_SECRET") else []
+
+
+def request_path(environ_or_request):
+    """The path plus query string exactly as Liquid signed it ("/x" or "/x?a=1"), for verify_request(path=...).
+
+    Accepts a Flask/Werkzeug request, a Django HttpRequest, a Starlette/FastAPI Request or a WSGI environ. (Flask's
+    request.full_path always ends in "?", even without a query string, so it can't be used as is.)
+    """
+    r = environ_or_request
+    if isinstance(r, dict):  # WSGI environ
+        q = r.get("QUERY_STRING", "")
+        return r.get("PATH_INFO", "/") + (f"?{q}" if q else "")
+    if hasattr(r, "get_full_path"):  # Django
+        return r.get_full_path()
+    url = getattr(r, "url", None)
+    if url is not None and hasattr(url, "path"):  # Starlette
+        return url.path + (f"?{url.query}" if url.query else "")
+    q = getattr(r, "query_string", b"") or b""
+    q = q.decode() if isinstance(q, bytes) else q
+    return getattr(r, "path", "/") + (f"?{q}" if q else "")
+
+
 def verify_request(headers, body="", secret=None, max_age_ms=5 * 60 * 1000, method=None, path=None):
     """Return {"user_id", "email", "tenant"} when the request really came from your Liquid server, else None.
 
-    Pass method and path (with the query string, e.g. request.full_path) to check the stronger v2 signature,
-    which also covers them and the person's email and tenant.
+    Pass method and path (with the query string; request_path(request) builds it) to check the stronger v2 signature,
+    which also covers them and the person's email and tenant. secret defaults to LIQUID_BACKEND_SECRET, then
+    LIQUID_SECRET; a list (or a comma-separated value) accepts several while you rotate.
     """
-    secret = secret or os.environ.get("LIQUID_SECRET")
+    for s in _backend_secrets(secret):
+        who = _verify_one(headers, body, s, max_age_ms, method, path)
+        if who:
+            return who
+    return None
+
+
+def _verify_one(headers, body, secret, max_age_ms, method, path):
     get = lambda k: headers.get(k) or headers.get(k.lower())
     user, ts, sig = get("X-Liquid-User"), get("X-Liquid-Timestamp"), get("X-Liquid-Signature")
     if not (user and ts and sig and secret):

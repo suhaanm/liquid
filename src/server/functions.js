@@ -202,13 +202,16 @@ export function createFunctions({ db, changes, cfgFor, pushUser, data = null, pe
   async function callCapability(cfg, name, payload, user, kind) {
     const cap = (cfg.capabilities || []).find((c) => c.name === name);
     if (!cap) throw new Error(`the app has no server capability "${name}". Available: ${(cfg.capabilities || []).map((c) => c.name).join(', ') || 'none'}`);
-    if (!cfg.identity.secret) throw new Error('server capabilities need identity.secret (LIQUID_SECRET) so the app can verify Liquid\'s requests');
+    // Signed with backendSecret (LIQUID_BACKEND_SECRET) when set: a secret your backend only uses to verify Liquid,
+    // which can't mint user tokens. identity.secret (LIQUID_SECRET) otherwise, as before.
+    const secret = resolveRef(cfg.backendSecret) || cfg.identity.secret;
+    if (!secret) throw new Error('server capabilities need a shared secret so the app can verify Liquid\'s requests: set LIQUID_BACKEND_SECRET (backendSecret), or LIQUID_SECRET');
     const method = String(cap.method || (kind === 'call' ? 'POST' : 'GET')).toUpperCase();
     const url = new URL(cap.url);
     let body = '';
     if (method === 'GET') { for (const [k, v] of Object.entries(payload || {})) url.searchParams.set(k, typeof v === 'string' ? v : JSON.stringify(v)); }
     else body = JSON.stringify(payload || {});
-    const headers = { ...signRequest(cfg.identity.secret, { userId: user.id, body, method, path: url.pathname + url.search, email: user.email, tenant: user.tenant, name: user.name }), Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) };
+    const headers = { ...signRequest(secret, { userId: user.id, body, method, path: url.pathname + url.search, email: user.email, tenant: user.tenant, name: user.name }), Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) };
     const res = await fetch(url, { method, headers, body: body || undefined, signal: AbortSignal.timeout(Math.min(Number(cap.timeoutMs) || 8000, 60000)) });
     const text = await res.text();
     if (!res.ok) throw new Error(`${name} failed with ${res.status}: ${text.slice(0, 200)}`);
@@ -258,10 +261,24 @@ export function createFunctions({ db, changes, cfgFor, pushUser, data = null, pe
     for (const [key, j2] of jobs) if (key.startsWith(`${changeId}:`)) { j2.job.stop(); jobs.delete(key); }
   }
 
+  // Scheduled functions share a few slots per server (limits.maxConcurrentScheduled), and each firing waits a random
+  // moment within its minute (functions.scheduleJitterMs), so "every weekday at 9:00" for thousands of people is a
+  // steady trickle rather than one burst of sandboxes (each holds WebAssembly memory that is never given back).
+  let schedActive = 0; const schedWaiting = [];
+  const schedAcquire = (limit) => new Promise((resolve) => { if (schedActive < limit) { schedActive++; resolve(); } else schedWaiting.push(resolve); });
+  const schedRelease = () => { const next = schedWaiting.shift(); if (next) next(); else schedActive--; };
   async function fire(c, fn) {
     // one firing per minute slot across every server sharing this database
     const slot = Math.floor(Date.now() / MIN_INTERVAL_MS);
+    const cfg0 = cfgFor(c.project) || {};
+    const jv = cfg0.functions && cfg0.functions.scheduleJitterMs;
+    const jitter = jv == null ? 15000 : Math.max(0, Number(jv) || 0);
+    if (jitter) await new Promise((r) => { const tm = setTimeout(r, Math.floor(Math.random() * Math.min(jitter, 50000))); tm.unref?.(); });
     if (!(await db.claim(`fire:${c.id}:${fn.name}:${slot}`, cluster ? cluster.id : null))) return;
+    await schedAcquire(Math.max(1, Number(cfg0.limits && cfg0.limits.maxConcurrentScheduled) || 8));
+    try { await fireNow(c, fn); } finally { schedRelease(); }
+  }
+  async function fireNow(c, fn) {
     // the change may have been switched off or edited on another server since this job was set up
     const cur = await db.get(`${SCHEDULED_ROWS} AND c.id = ?`, c.id);
     const still = cur && (pj(cur.server, []) || []).find((f) => f.name === fn.name && f.schedule === fn.schedule);
@@ -317,7 +334,7 @@ export function createFunctions({ db, changes, cfgFor, pushUser, data = null, pe
   if (cluster) cluster.on('schedule', (m, meta) => { if (!meta.local) return m.stop ? stopJobs(m.changeId) : scheduleLocal(m.changeId); });
 
   async function scheduleAll() {
-    const rows = await db.all(`${SCHEDULED_ROWS} AND v.server LIKE '%"schedule"%'`);
+    const rows = await db.all(`${SCHEDULED_ROWS} AND c.has_schedule = 1`);
     const seen = new Set();
     for (const r of rows) { seen.add(r.id); await addJobs(r); }
     for (const [key, j2] of jobs) if (!seen.has(j2.changeId)) { j2.job.stop(); jobs.delete(key); }

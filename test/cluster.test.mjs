@@ -204,5 +204,39 @@ await t('liquid db copy moves a SQLite install into PostgreSQL, and a server on 
   await moved.close();
 });
 
+await t('a database connection killed mid-transaction (failover, restart) never crashes the server; requests carry on', async () => {
+  const pg = (await import('pg')).default;
+  const admin = new pg.Client({ connectionString: DB }); await admin.connect();
+  let crashed = null; const onCrash = (e) => { crashed = e; };
+  process.on('uncaughtException', onCrash);
+  try {
+    const s = (await call(A, 'POST', '/v1/session', { project: 'cl', user: { id: 'kim', name: 'Kim' } })).data.session;
+    // hold a transaction open on one of A's pooled connections, then kill every Liquid connection
+    const tx = A.app.db.tx(async (q) => { await q.get('SELECT 1 AS x'); await new Promise((r) => setTimeout(r, 400)); await q.get('SELECT 1 AS x'); }).catch((e) => e);
+    await new Promise((r) => setTimeout(r, 100));
+    await admin.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'liquid_cluster_test' AND pid <> pg_backend_pid() AND application_name = 'liquid'");
+    assert.ok((await tx) instanceof Error, 'the interrupted transaction fails');
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(crashed, null, `the server crashed: ${crashed && crashed.message}`);
+    const r = await until(async () => { const x = await call(A, 'GET', '/v1/changes', undefined, s); return x.status === 200 && x; }, 8000, 'requests to work again');
+    assert.ok(Array.isArray(r.data.changes));
+    assert.equal((await call(A, 'GET', '/ready')).status, 200);
+  } finally { process.off('uncaughtException', onCrash); await admin.end(); }
+});
+
+await t('a server starting while a long report holds a table still starts at once, and sign-ins keep working', async () => {
+  const pg = (await import('pg')).default;
+  const reader = new pg.Client({ connectionString: DB }); await reader.connect();
+  await reader.query('BEGIN'); await reader.query('SELECT * FROM users LIMIT 1'); // like pg_dump or a slow report
+  try {
+    const started = Date.now();
+    const C = await mk();
+    assert.ok(Date.now() - started < 5000, `start took ${Date.now() - started}ms`);
+    const r = await call(C, 'POST', '/v1/session', { project: 'cl', user: { id: 'lee', name: 'Lee' } });
+    assert.equal(r.status, 200);
+    await C.app.close();
+  } finally { await reader.query('ROLLBACK'); await reader.end(); }
+});
+
 await A.app.close(); await B.app.close();
 console.log(`cluster: ${n} groups passed${process.exitCode ? ' (with failures)' : ''}`);

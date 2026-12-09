@@ -2,7 +2,7 @@
 // traps that pull focus back the way Radix, MUI, Bootstrap and the focus-trap library do, layers that close on an
 // outside click or Escape, inert siblings, scroll locks on the body, fullscreen, the app's single-key shortcuts,
 // and right-to-left. Each scenario uses real clicks and key presses, then makes a change to the open dialog.
-import { chromium, firefox, webkit } from 'playwright';
+import { launchBrowser } from './helpers.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -76,8 +76,7 @@ const app = http.createServer((req, res) => {
 });
 const APP = await new Promise((r) => app.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${app.address().port}`)));
 
-// BROWSER=firefox or webkit (Safari's engine) runs the same checks there (npx playwright install firefox webkit).
-const browser = await ({ chromium, firefox, webkit }[process.env.BROWSER || 'chromium']).launch();
+const browser = await launchBrowser();
 const ctx = await browser.newContext();
 let n = 0;
 const t = async (name, fn) => { process.stdout.write(`… ${name}\n`); try { await fn(); n++; } catch (e) { console.log('FAIL', name, '\n ', e.stack || e.message); process.exitCode = 1; } };

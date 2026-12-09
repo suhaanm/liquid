@@ -112,6 +112,19 @@ t('monorepos: workspaces and pnpm-workspace.yaml find every app', () => {
   assert.deepEqual(detectApps(pn).apps.map((a) => a.stack), ['sveltekit']);
 });
 
+t('Nx and Angular CLI workspaces: apps come from project.json / angular.json; shared libraries are not apps', () => {
+  const nx = mk('nxws', { 'nx.json': {}, 'package.json': { private: true, dependencies: { next: '16', '@angular/core': '21', react: '19' } },
+    'apps/web/project.json': { name: 'web', projectType: 'application', targets: { build: { executor: '@nx/next:build' } } }, 'apps/web/app/layout.tsx': '<html><body></body></html>',
+    'apps/admin/project.json': { name: 'admin', projectType: 'application', targets: { build: { executor: '@angular/build:application' } } }, 'apps/admin/src/index.html': '<html><head></head></html>', 'apps/admin/src/main.ts': '',
+    'apps/web-e2e/project.json': { name: 'web-e2e', projectType: 'application' }, 'libs/ui/project.json': { name: 'ui', projectType: 'library' } });
+  assert.deepEqual(detectApps(nx).apps.map((a) => `${a.name}:${a.stack}`).sort(), ['admin:angular', 'web:next']);
+  const ng = mk('ngws', { 'package.json': { dependencies: { '@angular/core': '21' } }, 'angular.json': { projects: { shop: { projectType: 'application', root: 'projects/shop' }, kit: { projectType: 'library', root: 'projects/kit' } } }, 'projects/shop/src/index.html': '<html><head></head></html>', 'projects/shop/src/main.ts': '' });
+  assert.deepEqual(detectApps(ng).apps.map((a) => a.stack), ['angular']);
+  const turbo = mk('turbows', { 'package.json': { private: true, workspaces: ['apps/*', 'packages/*'] }, 'apps/web/package.json': { name: 'web', scripts: { dev: 'next dev' }, dependencies: { next: '16' } }, 'apps/web/app/layout.tsx': '<html><body></body></html>',
+    'packages/ui/package.json': { name: '@t/ui', main: 'index.js', dependencies: { react: '19' } }, 'packages/config/package.json': { name: '@t/config', dependencies: { react: '19' } } });
+  assert.deepEqual(detectApps(turbo).apps.map((a) => a.name), ['web']);
+});
+
 t('databases: DATABASE_URL-style variables and SQLite files are found; values are never read into config', () => {
   const a = mk('dbenv', { '.env': 'SECRET=x\nexport DATABASE_URL="postgres://u:p@h:5432/db"\n' });
   assert.deepEqual(detectDatabase([a]), { dir: a, envFile: path.join(a, '.env'), variable: 'DATABASE_URL', type: 'postgres' });

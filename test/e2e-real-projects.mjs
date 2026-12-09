@@ -4,7 +4,7 @@
 // People sign in through each app's own login; Liquid learns who they are from the app (data-identity
 // or template attributes), exactly as in production. Data features go through the projects' connectors.
 // Usage: node test/e2e-real-projects.mjs [scenario ids…]   (OUT=dir for screenshots)
-import { chromium } from 'playwright';
+import { launchBrowser } from './helpers.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -171,7 +171,7 @@ if (!process.env.KEEP_CHANGES) {
   }
 }
 
-const browser = await chromium.launch();
+const browser = await launchBrowser();
 const results = [];
 for (const s of scenarios) {
   if (only.length && !only.includes(s.id)) continue;

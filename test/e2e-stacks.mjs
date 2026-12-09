@@ -1,7 +1,7 @@
 // Runs a probe change (watch + inject + store + shadow-piercing table column + shortcut) on every
 // demo stack through the real widget, then keeps it and checks it re-applies after a reload and
 // after client-side navigation. Usage: node test/e2e-stacks.mjs [server]
-import { chromium } from 'playwright';
+import { launchBrowser } from './helpers.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { W, ready, ask, waitResult, keep, tested, routeBundle } from './helpers.mjs';
@@ -11,7 +11,7 @@ const RUN = process.env.RUN_ID || Date.now().toString(36);
 const stacks = [
   ['vanilla', 5101], ['react', 5102], ['next', 5103], ['vue', 5104], ['svelte', 5105], ['flask', 5106], ['lit', 5107], ['angular', 5108], ['csp', 5109],
 ];
-const browser = await chromium.launch();
+const browser = await launchBrowser();
 let failed = 0;
 for (const [name, port] of stacks) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });

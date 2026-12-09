@@ -112,18 +112,31 @@ function serialize(root, opt) {
     if (!isVis && hiddenDepth >= opt.hiddenDepth) { if (kids.length) out += `${pad} <!-- ${kids.length} hidden children -->\n`; }
     else if (depth >= opt.maxDepth) { if (kids.length) out += `${pad} <!-- ${kids.length} children (depth limit) -->\n`; }
     else {
-      // collapse long runs of similar siblings (table rows, list items, cards)
+      // Collapse long runs of similar siblings (table rows, list items, cards), but never the cells of a row or the
+      // items of a navigation, menu or tab list: those are each different (columns, pages), and the agent needs to
+      // see every one. What a collapsed run holds is still listed by its text.
+      const role = el.getAttribute('role') || '';
+      const distinct = el.tagName === 'TR' || /^(row|tablist|menu|menubar|navigation|toolbar|radiogroup)$/.test(role) || el.tagName === 'NAV' || el.tagName === 'DL'
+        || ((el.tagName === 'UL' || el.tagName === 'OL') && !!el.closest('nav, [role="navigation"], [role="menu"], [role="menubar"], header, aside'));
+      const collapseAt = distinct ? 60 : opt.collapseAt; const keepInRun = distinct ? 40 : opt.keepInRun;
       let i = 0;
       while (i < kids.length) {
         const sig = signature(kids[i]);
         let j = i + 1;
         while (j < kids.length && signature(kids[j]) === sig) j++;
         const run = j - i;
-        const keep = run > opt.collapseAt ? opt.keepInRun : run;
+        const keep = run > collapseAt ? keepInRun : run;
         for (let k = i; k < i + keep; k++) walk(kids[k], depth + 1, isVis ? hiddenDepth : hiddenDepth + 1, masked);
         if (run > keep) {
           if (picked && kids.slice(i + keep, j).includes(picked)) walk(picked, depth + 1, hiddenDepth, masked);
-          out += `${pad} <!-- …${run - keep} more <${kids[i].tagName.toLowerCase()}> like the above -->\n`;
+          // (the same privacy rules as the walk: ignored content is left out, masked text is dotted)
+          const textOf = (k2) => {
+            if (matches(k2, IGNORE_SEL) || (k2.querySelector && k2.querySelector(IGNORE_SEL))) return '';
+            const tx = clip((k2.textContent || '').replace(/\s+/g, ' ').trim(), 40);
+            return matches(k2, MASK_SEL) || (k2.querySelector && k2.querySelector(MASK_SEL)) ? maskText(tx) : tx;
+          };
+          const texts = masked ? [] : kids.slice(i + keep, Math.min(j, i + keep + 15)).map(textOf).filter(Boolean);
+          out += `${pad} <!-- …${run - keep} more <${kids[i].tagName.toLowerCase()}> like the above${texts.length ? `: ${esc(texts.join(' | ')).replace(/--/g, '—').replace(/>/g, '&gt;')}${run - keep > texts.length ? ' | …' : ''}` : ''} -->\n`;
         }
         i = j;
       }
@@ -136,7 +149,8 @@ function serialize(root, opt) {
 
 export function domSnapshot({ maxChars = 160000, picked = null } = {}) {
   const levels = [
-    { maxChars, maxText: 120, maxClasses: 8, collapseAt: 6, keepInRun: 3, maxDepth: 40, hiddenDepth: 3 },
+    { maxChars, maxText: 120, maxClasses: 8, collapseAt: 20, keepInRun: 8, maxDepth: 40, hiddenDepth: 3 },
+    { maxChars, maxText: 100, maxClasses: 6, collapseAt: 6, keepInRun: 3, maxDepth: 34, hiddenDepth: 2 },
     { maxChars, maxText: 80, maxClasses: 6, collapseAt: 4, keepInRun: 2, maxDepth: 30, hiddenDepth: 1 },
     { maxChars, maxText: 50, maxClasses: 4, collapseAt: 3, keepInRun: 1, maxDepth: 22, hiddenDepth: 0 },
   ];

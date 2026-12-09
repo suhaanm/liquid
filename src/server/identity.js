@@ -20,6 +20,8 @@ const ASYM = {
 };
 const STANDARD = new Set(['sub', 'name', 'email', 'iat', 'exp', 'nbf', 'iss', 'aud', 'jti', 'liquid_role', 'azp', 'auth_time', 'nonce', 'at_hash', 'sid', 'scope', 'scp']);
 
+const asList = (v) => (v == null || v === '' ? [] : Array.isArray(v) ? v : [v]);
+
 // "env:NAME" and "file:/path" references, used for secrets and keys that must stay out of config files.
 export function resolveRef(v, env = process.env) {
   if (typeof v !== 'string') return v;
@@ -28,23 +30,57 @@ export function resolveRef(v, env = process.env) {
   return v;
 }
 
-// A claim by exact name first (namespaced claims such as "https://acme.com/roles" contain dots), then a dotted path.
+// A claim by path. Keys may themselves contain dots (namespaced claims such as "https://acme.com/app_metadata",
+// Keycloak clients such as "web.app.example.com"), so at each level the longest key that matches wins:
+// "https://acme.com/app_metadata.org" and "resource_access.web.app.example.com.roles" both resolve.
 export function claimAt(claims, name) {
   if (!name || !claims) return undefined;
   if (Object.prototype.hasOwnProperty.call(claims, name)) return claims[name];
-  let cur = claims;
-  for (const part of String(name).split('.')) { if (cur == null || typeof cur !== 'object') return undefined; cur = cur[part]; }
-  return cur;
+  const walk = (cur, parts) => {
+    if (!parts.length) return cur;
+    if (cur == null || typeof cur !== 'object') return undefined;
+    for (let n = parts.length; n >= 1; n--) {
+      const key = parts.slice(0, n).join('.');
+      if (Object.prototype.hasOwnProperty.call(cur, key)) { const v = walk(cur[key], parts.slice(n)); if (v !== undefined) return v; }
+    }
+    return undefined;
+  };
+  return walk(claims, String(name).split('.'));
 }
 
-const asList = (v) => (v == null || v === '' ? [] : Array.isArray(v) ? v : [v]);
+// One claim rule: { claim, equals | includes | in | endsWith | matches | truthy | exists }.
+export function ruleMatches(rule, claims) {
+  if (!rule || !rule.claim) return false;
+  const v = claimAt(claims, rule.claim);
+  const vals = asList(v).map(String);
+  if ('exists' in rule) return rule.exists ? v !== undefined && v !== null : v === undefined || v === null;
+  if ('equals' in rule && vals.length === 1 && vals[0] === String(rule.equals)) return true;
+  if ('includes' in rule && vals.includes(String(rule.includes))) return true;
+  if ('in' in rule && vals.some((x) => asList(rule.in).map(String).includes(x))) return true;
+  if ('endsWith' in rule && vals.some((x) => x.endsWith(String(rule.endsWith)))) return true;
+  if ('matches' in rule) { try { const re = new RegExp(String(rule.matches)); if (vals.some((x) => re.test(x))) return true; } catch (_) {} }
+  if (rule.truthy && v) return true;
+  return false;
+}
+// Issuers may contain {tenantid} (Microsoft Entra multi-tenant apps): it stands for the token's own tid claim.
+function issuerAccepted(list, payload) {
+  return list.some((x) => {
+    if (!/\{(tenantid|tid)\}/i.test(x)) return x === payload.iss;
+    if (!payload.tid || !/^[A-Za-z0-9-]{1,64}$/.test(String(payload.tid))) return false;
+    return x.replace(/\{(tenantid|tid)\}/gi, String(payload.tid)) === payload.iss;
+  });
+}
 
 export function identityProblems(id = {}) {
   const out = [];
   if (id.mode && !['open', 'signed'].includes(id.mode)) out.push(`identity.mode must be "open" or "signed" (got "${id.mode}")`);
   if (id.mode === 'signed' && !asList(id.secret).length && !asList(id.secrets).length && !id.publicKey && !id.jwksUrl) out.push('identity.mode is "signed" but nothing can verify tokens: set LIQUID_SECRET (identity.secret), identity.publicKey or identity.jwksUrl');
-  if (id.jwksUrl) { try { const u = new URL(resolveRef(id.jwksUrl)); if (!/^https?:$/.test(u.protocol)) throw new Error(); } catch (_) { out.push('identity.jwksUrl must be an http(s) URL'); } }
+  for (const j of asList(id.jwksUrl)) { try { const u = new URL(resolveRef(j)); if (!/^https?:$/.test(u.protocol)) throw new Error(); } catch (_) { out.push(`identity.jwksUrl must be an http(s) URL (got "${j}")`); } }
   for (const a of asList(id.algorithms)) if (!HMAC[a] && !ASYM[a]) out.push(`identity.algorithms: unknown algorithm "${a}"`);
+  for (const r of [...asList(id.ownerRules), ...asList(id.requiredClaims)]) if (!r || typeof r !== 'object' || !r.claim) out.push('identity.ownerRules and identity.requiredClaims entries need a "claim"');
+  const KNOWN = new Set(['mode', 'secret', 'secrets', 'publicKey', 'jwksUrl', 'jwksMinRefetchMs', 'algorithms', 'issuer', 'audience', 'claims', 'tenantClaim', 'tenantOptional', 'owners', 'ownerEmails', 'ownerDomains', 'ownerRules', 'requiredClaims', 'emailVerified', 'anonymous', 'sessionHours', 'clockSkewSec', 'requireExp', 'header', 'checkIssuerForSecretTokens']);
+  for (const k of Object.keys(id)) if (!KNOWN.has(k)) out.push(`identity.${k} is not a known option (a typo?${/aud/i.test(k) ? ' did you mean "audience"?' : /tenant/i.test(k) ? ' did you mean "claims.tenant"?' : /owner/i.test(k) ? ' did you mean "ownerRules" or "owners"?' : ''})`);
+  for (const k of Object.keys(id.claims || {})) if (!/^[A-Za-z_][\w]*$/.test(k)) out.push(`identity.claims.${k}: claim mappings are named like id, name, email, tenant`);
   return out;
 }
 
@@ -101,7 +137,9 @@ export function createIdentity({ log = console, fetchImpl = (...a) => fetch(...a
     const alg = header.alg;
     const secrets = [...asList(id.secret), ...asList(id.secrets)].map((s) => resolveRef(s, env)).filter(Boolean);
     const publicKey = id.publicKey ? resolveRef(id.publicKey, env) : null;
-    const jwksUrl = id.jwksUrl ? resolveRef(id.jwksUrl, env) : null;
+    // Several JWKS URLs: moving between sign-in providers, or workforce and customer sign-in side by side.
+    const jwksUrls = asList(id.jwksUrl).map((u) => resolveRef(u, env)).filter(Boolean);
+    const jwksUrl = jwksUrls[0] || null;
     const allowed = asList(id.algorithms).length ? asList(id.algorithms) : [...(secrets.length ? ['HS256', 'HS384', 'HS512'] : []), ...(publicKey || jwksUrl ? Object.keys(ASYM) : [])];
     if (!alg || alg === 'none' || !allowed.includes(alg)) throw new Error(`token algorithm ${alg || 'none'} is not accepted (accepted: ${allowed.join(', ') || 'none configured'})`);
     const data = `${parts[0]}.${parts[1]}`; const sig = fromB64u(parts[2]);
@@ -113,12 +151,17 @@ export function createIdentity({ log = console, fetchImpl = (...a) => fetch(...a
     } else {
       const candidates = [];
       if (publicKey) candidates.push({ key: pemKey(publicKey), alg: null });
-      if (jwksUrl) {
-        let set = await loadJwks(jwksUrl);
-        let pick = header.kid ? set.keys.get(header.kid) : null;
-        if (header.kid && !pick) { set = await loadJwks(jwksUrl, true, Number(id.jwksMinRefetchMs ?? 10000)); pick = set.keys.get(header.kid); }
-        if (pick) candidates.push(pick); else if (!header.kid) candidates.push(...set.all);
-        else if (!publicKey) throw new Error(`no key with id ${header.kid} at ${jwksUrl}`);
+      if (jwksUrls.length) {
+        const sets = await Promise.all(jwksUrls.map((u) => loadJwks(u).catch((e) => (jwksUrls.length > 1 ? null : Promise.reject(e)))));
+        let pick = null;
+        if (header.kid) for (const set of sets) if (set && set.keys.get(header.kid)) { pick = set.keys.get(header.kid); break; }
+        if (header.kid && !pick) {
+          const again = await Promise.all(jwksUrls.map((u) => loadJwks(u, true, Number(id.jwksMinRefetchMs ?? 10000)).catch(() => null)));
+          for (const set of again) if (set && set.keys.get(header.kid)) { pick = set.keys.get(header.kid); break; }
+        }
+        if (pick) candidates.push(pick);
+        else if (!header.kid) { for (const set of sets) if (set) candidates.push(...set.all); }
+        else if (!publicKey) throw new Error(`no key with id ${header.kid} at ${jwksUrls.join(', ')}`);
       }
       if (!candidates.length) throw new Error(`${alg} tokens need identity.publicKey or identity.jwksUrl`);
       for (const c of candidates) { if (c.alg && c.alg !== alg) continue; try { if (verifySig(alg, data, sig, c.key)) { ok = true; break; } } catch (_) {} }
@@ -129,10 +172,16 @@ export function createIdentity({ log = console, fetchImpl = (...a) => fetch(...a
     if (payload.exp == null && requireExp) throw new Error('token has no expiry (exp)');
     if (payload.exp != null && now > Number(payload.exp) + skew) throw new Error('token expired');
     if (payload.nbf != null && now + skew < Number(payload.nbf)) throw new Error('token not yet valid');
+    // Issuer and audience describe the sign-in provider's tokens; HS tokens your own backend signs with the shared
+    // secret (signUserToken) are trusted by that secret, so they skip these unless identity.issuer is meant for them.
+    const providerToken = !HMAC[alg] || id.checkIssuerForSecretTokens;
     const iss = asList(id.issuer).map((x) => resolveRef(x, env)).filter(Boolean);
-    if (iss.length && !iss.includes(payload.iss)) throw new Error(`token issuer ${payload.iss || '(none)'} is not accepted`);
+    if (providerToken && iss.length && !issuerAccepted(iss, payload)) throw new Error(`token issuer ${payload.iss || '(none)'} is not accepted`);
     const aud = asList(id.audience).map((x) => resolveRef(x, env)).filter(Boolean);
-    if (aud.length && !asList(payload.aud).some((a) => aud.includes(a))) throw new Error('token audience is not accepted');
+    if (providerToken && aud.length && !asList(payload.aud).some((a) => aud.includes(a))) throw new Error(`token audience ${JSON.stringify(payload.aud ?? null)} is not accepted`);
+    // Required claims: e.g. Cognito access tokens (no aud) with { claim: "client_id", in: [...] } and
+    // { claim: "token_use", equals: "access" }, or { claim: "tid", in: [...] } for chosen Entra tenants.
+    for (const rule of asList(id.requiredClaims)) if (!ruleMatches(rule, payload)) throw new Error(`token claim ${rule && rule.claim} does not meet identity.requiredClaims`);
     return payload;
   }
 
@@ -149,6 +198,9 @@ export function personFromClaims(claims, id = {}) {
   const nameClaim = claimAt(claims, map.name);
   const name = nameClaim ?? [claims.given_name, claims.family_name].filter(Boolean).join(' ') ?? null;
   const tenant = map.tenant ? claimAt(claims, map.tenant) : null;
+  // A configured tenant claim that is missing must not make an unscoped person (an owner without a tenant sees
+  // every tenant). identity.tenantOptional allows people without one, on purpose.
+  if (map.tenant && (tenant == null || tenant === '' || (Array.isArray(tenant) && !tenant.length)) && !id.tenantOptional) throw new Error(`token has no "${map.tenant}" claim (identity.claims.tenant); set identity.tenantOptional to allow people without a tenant`);
   const person = {
     id: String(rawId).slice(0, 128),
     name: String(name || claims.preferred_username || claims.nickname || email || rawId).slice(0, 100),
@@ -176,20 +228,15 @@ export function isOwner(person, claims, id = {}, verified = false) {
   if (!verified) return false;
   if (claims && claims.liquid_role === 'owner') return true;
   const email = (person.email || '').toLowerCase();
-  if (email && claims && claims.email_verified !== false) {
+  // Emails count for owners only when the provider vouches for them: email_verified true, or (emailVerified
+  // "unless-false", the default) not marked false. Microsoft Entra tokens carry no email_verified and their email can
+  // be set by users in some setups, so they need email_verified (or owner rules on roles, groups or oid).
+  const microsoft = /login\.microsoftonline\.com|sts\.windows\.net|ciamlogin\.com/.test(String(claims && claims.iss));
+  const emailTrusted = claims && (claims.email_verified === true || claims.email_verified === 'true' || (id.emailVerified !== 'required' && !microsoft && claims.email_verified !== false && claims.email_verified !== 'false'));
+  if (email && emailTrusted) {
     if (asList(id.ownerEmails).map((e) => String(e).toLowerCase()).includes(email)) return true;
     if (asList(id.ownerDomains).some((d) => email.endsWith(`@${String(d).toLowerCase().replace(/^@/, '')}`))) return true;
   }
-  for (const rule of asList(id.ownerRules)) {
-    if (!rule || !rule.claim) continue;
-    const v = claimAt(claims, rule.claim);
-    const vals = asList(v).map(String);
-    if ('equals' in rule && vals.length === 1 && vals[0] === String(rule.equals)) return true;
-    if ('includes' in rule && vals.includes(String(rule.includes))) return true;
-    if ('in' in rule && vals.some((x) => asList(rule.in).map(String).includes(x))) return true;
-    if ('endsWith' in rule && vals.some((x) => x.endsWith(String(rule.endsWith)))) return true;
-    if ('matches' in rule) { try { const re = new RegExp(String(rule.matches)); if (vals.some((x) => re.test(x))) return true; } catch (_) {} }
-    if (rule.truthy && v) return true;
-  }
+  for (const rule of asList(id.ownerRules)) if (ruleMatches(rule, claims)) return true;
   return false;
 }

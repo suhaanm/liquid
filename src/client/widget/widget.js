@@ -107,7 +107,20 @@ export function mountWidget(core) {
   }
 
   const mq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
-  const light = () => settings.theme === 'light' || (settings.theme === 'auto' && mq && !mq.matches);
+  // theme "auto" follows the app's own light/dark switch when it has one (Tailwind's html.dark, data-theme,
+  // Bootstrap's data-bs-theme, color-scheme), else the system setting.
+  const appScheme = () => {
+    const els = [document.documentElement, document.body].filter(Boolean);
+    for (const el of els) {
+      const v = (el.getAttribute('data-theme') || el.getAttribute('data-bs-theme') || el.getAttribute('data-color-scheme') || el.getAttribute('data-mode') || '').toLowerCase();
+      if (/dark/.test(v)) return 'dark'; if (/light/.test(v)) return 'light';
+      if (el.classList.contains('dark') || el.classList.contains('theme-dark') || el.classList.contains('dark-mode')) return 'dark';
+      if (el.classList.contains('light') || el.classList.contains('theme-light') || el.classList.contains('light-mode')) return 'light';
+    }
+    const cs = document.documentElement && document.documentElement.style.colorScheme;
+    return /^dark$/.test(cs || '') ? 'dark' : /^light$/.test(cs || '') ? 'light' : null;
+  };
+  const light = () => settings.theme === 'light' || (settings.theme === 'auto' && (appScheme() ? appScheme() === 'light' : mq && !mq.matches));
   const shell = h('div', { class: `lq${light() ? ' light' : ''}` });
   // Right-to-left: data-dir="rtl", or automatically on an RTL page that gave Liquid its own labels.
   const dir = settings.dir || (Object.keys(labels).length && /^rtl$/i.test((document.documentElement && document.documentElement.dir) || '') ? 'rtl' : '');
@@ -120,7 +133,27 @@ export function mountWidget(core) {
     if (hex) { const v = hex[1].length === 3 ? hex[1].split('').map((c) => c + c).join('') : hex[1]; const [r, g, b] = [0, 2, 4].map((i) => parseInt(v.slice(i, i + 2), 16)); shell.style.setProperty('--accent-soft', `rgba(${r}, ${g}, ${b}, .14)`); shell.style.setProperty('--accent-ink', (r * 299 + g * 587 + b * 114) / 1000 > 150 ? '#11130c' : '#ffffff'); }
   }
   root.appendChild(shell);
-  if (mq && mq.addEventListener) listen(mq, 'change', () => shell.classList.toggle('light', light()));
+  const applyTheme = () => shell.classList.toggle('light', light());
+  if (mq && mq.addEventListener) listen(mq, 'change', applyTheme);
+  if (settings.theme === 'auto' && typeof MutationObserver === 'function') {
+    const themeObs = new MutationObserver(applyTheme);
+    for (const el of [document.documentElement, document.body].filter(Boolean)) themeObs.observe(el, { attributes: true, attributeFilter: ['class', 'data-theme', 'data-bs-theme', 'data-color-scheme', 'data-mode', 'style'] });
+    offs.push(() => themeObs.disconnect());
+  }
+  // The on-screen keyboard: keep the dock above it (visualViewport shrinks while it is open).
+  if (window.visualViewport) {
+    const vv = window.visualViewport;
+    const onVv = () => { const kb = Math.max(0, window.innerHeight - vv.height - vv.offsetTop); shell.style.setProperty('--kb', `${Math.round(kb)}px`); shell.style.setProperty('--vvh', `${Math.round(vv.height)}px`); };
+    listen(vv, 'resize', onVv); listen(vv, 'scroll', onVv);
+  }
+  // Liquid.configure({ theme, accent }) at runtime (an app's own theme switch).
+  const applyAccent = (accent) => {
+    for (const k of ['--accent', '--accent-2', '--accent-soft', '--accent-ink']) shell.style.removeProperty(k);
+    if (!accent) return;
+    shell.style.setProperty('--accent', accent); shell.style.setProperty('--accent-2', accent);
+    const hx = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(accent);
+    if (hx) { const v = hx[1].length === 3 ? hx[1].split('').map((c) => c + c).join('') : hx[1]; const [r, g, b] = [0, 2, 4].map((i) => parseInt(v.slice(i, i + 2), 16)); shell.style.setProperty('--accent-soft', `rgba(${r}, ${g}, ${b}, .14)`); shell.style.setProperty('--accent-ink', (r * 299 + g * 587 + b * 114) / 1000 > 150 ? '#11130c' : '#ffffff'); }
+  };
 
   const ui = { open: false, mode: 'input', sheet: null, menu: false, picked: null, refine: null, run: null, steps: [], card: null, startedAt: 0, prompt: '', lastPrompt: '', expanded: null, editing: null, confirm: null, sel: -1, suggestions: [] };
 
@@ -256,8 +289,10 @@ export function mountWidget(core) {
   }
 
   // ---------- open / close ----------
+  // Events for the app's analytics: Liquid.on('open' | 'close' | 'request' | 'kept' | 'undone', fn).
+  const tell = (type, data) => { try { core.ev.emit(type, data); } catch (_) {} };
   function open(prompt) {
-    if (!ui.open) focusBefore = document.activeElement && document.activeElement !== host ? document.activeElement : null;
+    if (!ui.open) { focusBefore = document.activeElement && document.activeElement !== host ? document.activeElement : null; tell('open', {}); }
     ui.open = true; shell.classList.add('open'); orb.setAttribute('aria-expanded', 'true'); tip.classList.remove('on');
     if (typeof prompt === 'string' && prompt) { input.value = prompt; grow(); }
     place();
@@ -266,6 +301,7 @@ export function mountWidget(core) {
   }
   let focusBefore = null;
   function close() {
+    if (ui.open) tell('close', {});
     // hand keyboard focus back to the page so its own shortcuts work again
     if (root.activeElement && root.activeElement.blur) root.activeElement.blur();
     if (focusBefore && focusBefore.isConnected && focusBefore !== document.body) { try { focusBefore.focus({ preventScroll: true }); } catch (_) {} }
@@ -282,12 +318,17 @@ export function mountWidget(core) {
   }
   const toggle = () => (ui.open ? close() : open());
 
+  const typesCharacter = (e, k) => typeof e.key === 'string' && [...e.key].length === 1 && e.key.toLowerCase() !== k && /[\p{L}\p{N}@€£$¥|\\~[\]{}#]/u.test(e.key);
+  const editableTarget = (e) => { const t = e.composedPath ? e.composedPath()[0] : e.target; return !!(t && t.nodeType === 1 && (t.isContentEditable || /^(input|textarea|select)$/i.test(t.tagName))); };
   const combo = String(settings.shortcut || 'alt+l').toLowerCase().split('+');
   const key = combo.pop();
   listen(document, 'keydown', (e) => {
     // "mod" is ⌘ on a Mac and Ctrl everywhere else.
     const want = { alt: combo.includes('alt'), shift: combo.includes('shift'), ctrl: combo.includes('ctrl') || (combo.includes('mod') && !isMac), meta: combo.includes('meta') || combo.includes('cmd') || (combo.includes('mod') && isMac) };
     const keyOk = (e.code || '').toLowerCase() === `key${key}` || (e.key || '').toLowerCase() === key;
+    // On many layouts Option/Alt + a letter types a character ("@" on German Macs, "ł" on Polish ones): in a field
+    // that is the person typing, so it goes through.
+    if (keyOk && e.altKey && typesCharacter(e, key) && editableTarget(e)) return;
     if (keyOk && e.altKey === want.alt && e.shiftKey === want.shift && e.ctrlKey === want.ctrl && e.metaKey === want.meta) { e.preventDefault(); e.stopPropagation(); toggle(); return; }
     if (!ui.open || picking) return;
     const inside = e.composedPath().includes(host);
@@ -575,6 +616,7 @@ export function mountWidget(core) {
     if (ui.mode === 'question') { reply(text); return; }
     if (!core.state.session) { toast('Liquid is offline right now.', 'warn'); return; }
     if (ui.card && ui.card.type === 'proposal' && ui.run && !ui.refine) { try { await ui.run.discard(); } catch (_) {} }
+    tell('request', { refine: !!ui.refine });
     ui.mode = 'working'; ui.sheet = null; ui.card = null; ui.prompt = text; ui.lastPrompt = text; ui.startedAt = Date.now();
     ui.steps = [{ key: 'ctx', label: 'Reading the page', state: 'now' }];
     input.value = ''; grow();
@@ -634,10 +676,10 @@ export function mountWidget(core) {
     const run = ui.run; const c = ui.card && ui.card.change;
     if (!run || !c) return;
     if (btn) btn.disabled = true;
-    try { await run.keep(); toast('Kept · only you see it', 'ok'); ui.refine = null; reset(); }
+    try { await run.keep(); tell('kept', { id: c.id, title: c.title }); toast('Kept · only you see it', 'ok'); ui.refine = null; reset(); }
     catch (err) { toast(L('Couldn’t keep it: {error}', { error: err.message }), 'bad'); if (btn) btn.disabled = false; }
   }
-  async function undo() { const run = ui.run; if (run) await run.discard(); reset(); toast('Undone.'); }
+  async function undo() { const run = ui.run; const c = ui.card && ui.card.change; if (run) await run.discard(); tell('undone', c ? { id: c.id, title: c.title } : {}); reset(); toast('Undone.'); }
   async function reply(text) {
     if (!String(text).trim() || !ui.run) return;
     input.value = ''; grow();
@@ -693,6 +735,8 @@ export function mountWidget(core) {
   core.on('session', () => { renderBar(); renderSheet(); });
   core.on('toast', (t) => toast(t.message, t.tone || 'info', t.duration || 3800));
   core.on('resume', (runs) => { if (!ui.run && runs.length) attach(runs[runs.length - 1], true); });
+  // The widget is built when the browser is idle: a request that resumed before then is picked up here.
+  if (core.state.runs && core.state.runs.size && !ui.run) { const live = Array.from(core.state.runs.values()); attach(live[live.length - 1], true); }
   core.on('route', () => { if (ui.open && (ui.sheet === 'changes' || ui.sheet === 'suggest')) renderSheet(); });
 
   // No orb (data-orb="false"): the shortcut and Liquid.open() still work, for apps with their own button.
@@ -753,6 +797,10 @@ export function mountWidget(core) {
   renderBar(); renderSheet();
   return {
     open, close, toast, host,
+    configure(opts = {}) {
+      if ('theme' in opts) { settings.theme = opts.theme; applyTheme(); }
+      if ('accent' in opts) { settings.accent = opts.accent; applyAccent(opts.accent); }
+    },
     destroy() { destroyed = true; clearInterval(mountTimer); clearInterval(avoidTimer); clearInterval(tick); window.removeEventListener('resize', avoid); for (const off of offs.splice(0)) off(); host.remove(); },
   };
 }

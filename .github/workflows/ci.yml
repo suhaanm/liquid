@@ -34,12 +34,14 @@ jobs:
       - run: npm run build
       - name: Install Chromium for the browser suites
         run: npx playwright install --with-deps chromium
-      - name: Fast tests (unit, sandbox, providers, API edge cases, data, liquid init, AI settings, identity, deployment, code tools, operations)
+      - name: Fast tests (unit, sandbox, providers, API edge cases, data, liquid init, AI settings, identity, deployment, code tools, operations, security)
         run: npm test
       - name: Browser hardening (strict CSP and Trusted Types, base path, blocked streams, privacy, sessions)
         run: node test/e2e-hardening.mjs
       - name: The widget over modal dialogs, focus traps and fullscreen (Chromium)
         run: node test/e2e-overlays.mjs
+      - name: Real front-end stacks (morphing, Turbo, legacy pages, monitoring tools, CSRF, shadow DOM, tabs)
+        run: node test/e2e-frameworks.mjs
       - name: Change runtime in a real browser
         run: node test/runtime.test.mjs
       - name: Dashboard AI settings in a real browser
@@ -48,6 +50,32 @@ jobs:
         run: node test/e2e-deploy.mjs
       - name: The npm package, installed with install.sh
         run: node test/package.test.mjs
+
+  # The browser suites in Firefox and Safari's engine (WebKit).
+  browsers:
+    name: Browser suites · ${{ matrix.browser }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [firefox, webkit]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Overlays, hardening, front-end stacks and the runtime
+        env:
+          BROWSER: ${{ matrix.browser }}
+        run: |
+          node test/e2e-overlays.mjs
+          node test/e2e-hardening.mjs
+          node test/e2e-frameworks.mjs
+          node test/runtime.test.mjs
 
   postgres:
     name: Postgres · storage, several servers, data connectors

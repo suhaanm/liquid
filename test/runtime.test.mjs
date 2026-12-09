@@ -1,5 +1,5 @@
 // Browser tests for the change runtime's primitives (no server or model needed).
-import { chromium } from 'playwright';
+import { launchBrowser } from './helpers.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const bundle = fs.readFileSync(path.join(root, 'dist/liquid.js'), 'utf8');
-const browser = await chromium.launch();
+const browser = await launchBrowser();
 const page = await (await browser.newContext()).newPage();
 await page.setContent(`<!doctype html><html><head></head><body>
   <h1>Runtime</h1>

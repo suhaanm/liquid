@@ -50,9 +50,25 @@ function expandGlob(dir, glob) {
 }
 
 // ---------- stack detection ----------
-export function detectApp(dir) {
+export function detectApp(dir, inherited = null) {
   const pkg = json(path.join(dir, 'package.json'));
-  const deps = pkg ? { ...pkg.dependencies, ...pkg.devDependencies } : {};
+  // Nx and Angular CLI workspaces keep dependencies in the root package.json, not in each app's folder.
+  const deps = { ...(inherited || {}), ...(pkg ? { ...pkg.dependencies, ...pkg.devDependencies } : {}) };
+  if (inherited && !pkg) {
+    // Root dependencies list every framework in the workspace: this folder's own files say which one it is.
+    const h = (f) => exists(path.join(dir, f));
+    const looksNext = ['next.config.js', 'next.config.mjs', 'next.config.ts'].some(h) || ((h('app') || h('pages') || h('src/app') || h('src/pages')) && !h('src/index.html') && !h('index.html'));
+    if (!looksNext) delete deps.next;
+    if (!(h('src/main.ts') || h('angular.json') || h('src/app/app.module.ts') || h('src/app/app.config.ts'))) delete deps['@angular/core'];
+  }
+  const nxProject = json(path.join(dir, 'project.json'));
+  if (nxProject && nxProject.projectType === 'application') {
+    const executors = JSON.stringify(nxProject.targets || {});
+    if (/@nx\/next|@nrwl\/next/.test(executors)) deps.next ||= '*';
+    else if (/@nx\/angular|@angular-devkit\/build-angular|@angular\/build/.test(executors)) deps['@angular/core'] ||= '*';
+    else if (/@nx\/remix/.test(executors)) deps['@remix-run/react'] ||= '*';
+    else if (/@nx\/vite|@nx\/webpack|@nx\/rspack/.test(executors)) deps.vite ||= '*';
+  }
   const has = (f) => exists(path.join(dir, f));
   const pyText = ['requirements.txt', 'requirements/base.txt', 'requirements/production.txt', 'pyproject.toml', 'Pipfile'].map((f) => read(path.join(dir, f)) || '').join('\n').toLowerCase();
   const name = (pkg && pkg.name ? String(pkg.name).split('/').pop() : path.basename(dir)).toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '') || 'app';
@@ -88,11 +104,49 @@ export function detectApp(dir) {
   return { ...base, stack: 'unknown', label: 'Unknown' };
 }
 
+// A package that is a library (a design system, shared components) rather than an app someone opens in a browser:
+// it publishes entry points and has no way to run itself.
+function isLibrary(dir) {
+  const pkg = json(path.join(dir, 'package.json'));
+  const nx = json(path.join(dir, 'project.json'));
+  if (nx && nx.projectType === 'library') return true;
+  if (nx && nx.projectType === 'application') return false;
+  if (!pkg) return false;
+  const scripts = pkg.scripts || {};
+  const runs = /\b(next|vite|nuxt|astro|remix|react-scripts|ng|webpack(-dev-server)?|parcel|rsbuild|svelte-kit|gatsby|docusaurus|react-router)\b[^&|;]*\b(dev|start|serve|develop)\b|\b(dev|start|serve)\b.*\b(server|serve)\b/.test(`${scripts.dev || ''} ${scripts.start || ''} ${scripts.serve || ''}`);
+  const entry = pkg.main || pkg.module || pkg.exports || pkg.types || pkg.typings;
+  const page = ['index.html', 'src/index.html', 'public/index.html', 'app', 'src/app', 'pages', 'src/pages', 'src/app.html', 'app.vue', 'src/routes', 'routes'].some((f) => exists(path.join(dir, f)))
+    || /^(next|nuxt|astro|svelte|vite|remix|gatsby|docusaurus|angular|react-router)\.config\.|^angular\.json$/.test((() => { try { return fs.readdirSync(dir).join('\n'); } catch (_) { return ''; } })().split('\n').find((f) => /^(next|nuxt|astro|svelte|vite|remix|gatsby|docusaurus|react-router)\.config\.|^angular\.json$/.test(f)) || '');
+  if (!scripts.dev && !scripts.start && !scripts.serve && !page) return true; // nothing to run and no page: shared code
+  return !!entry && !runs && !(page && (scripts.dev || scripts.start));
+}
+
+// Nx integrated repos (apps/*/project.json) and Angular CLI workspaces (angular.json "projects") list their apps
+// themselves; the dependencies live in the root package.json.
+function workspaceProjects(root) {
+  const rootPkg = json(path.join(root, 'package.json')) || {};
+  const rootDeps = { ...rootPkg.dependencies, ...rootPkg.devDependencies };
+  const dirs = new Set();
+  if (exists(path.join(root, 'nx.json'))) {
+    for (const base of ['apps', 'packages', 'projects', '.']) {
+      for (const d of expandGlob(root, base === '.' ? '*' : `${base}/*`)) { const pj = json(path.join(d, 'project.json')); if (pj && pj.projectType === 'application' && !/-e2e$/.test(path.basename(d))) dirs.add(d); }
+    }
+  }
+  const ng = json(path.join(root, 'angular.json'));
+  if (ng && ng.projects) for (const p of Object.values(ng.projects)) if (p && p.projectType === 'application') dirs.add(path.join(root, p.root || ''));
+  return { dirs: Array.from(dirs), rootDeps };
+}
+
 export function detectApps(root) {
+  const ws = workspaceProjects(root);
+  if (ws.dirs.length > 1 || (ws.dirs.length === 1 && path.resolve(ws.dirs[0]) !== path.resolve(root))) {
+    const apps = ws.dirs.map((d) => detectApp(d, ws.rootDeps)).filter((a) => a.stack !== 'unknown');
+    if (apps.length) return { monorepo: true, apps };
+  }
   const globs = workspaceGlobs(root);
   if (globs.length) {
-    const dirs = Array.from(new Set(globs.flatMap((g) => expandGlob(root, g))));
-    const apps = dirs.map(detectApp).filter((a) => !['unknown', 'node'].includes(a.stack) || exists(path.join(a.dir, 'index.html')));
+    const dirs = Array.from(new Set(globs.flatMap((g) => expandGlob(root, g)))).filter((d) => !isLibrary(d));
+    const apps = dirs.map((d) => detectApp(d)).filter((a) => !['unknown', 'node'].includes(a.stack) || exists(path.join(a.dir, 'index.html')));
     if (apps.length) return { monorepo: true, apps };
   }
   return { monorepo: false, apps: [detectApp(root)] };

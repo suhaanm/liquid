@@ -2,7 +2,7 @@
 // layer, aria-hidden siblings, pointer-events: none on the body, react-remove-scroll) and MUI's Modal-based Popover
 // in Material Kit (TrapFocus). Liquid runs here on :4400 with a mock agent; the apps must be up
 // (demos/real-world/shadcn-admin/start.sh on :5201, demos/real-world/material-kit/start.sh on :5203).
-import { chromium } from 'playwright';
+import { launchBrowser } from './helpers.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -19,7 +19,7 @@ const cfg = resolveConfig({ project: 'shadcn-admin', origins: ['http://localhost
 const liquid = await createLiquidServer(cfg, { log: quiet });
 await liquid.listen(4400, '127.0.0.1');
 
-const browser = await chromium.launch();
+const browser = await launchBrowser();
 let n = 0;
 const t = async (name, fn) => { process.stdout.write(`… ${name}\n`); try { await fn(); n++; } catch (e) { console.log('FAIL', name, '\n ', e.stack || e.message); process.exitCode = 1; } };
 const W = (p, sel) => p.locator(`liquid-widget ${sel}`);

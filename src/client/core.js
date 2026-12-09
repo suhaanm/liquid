@@ -1,4 +1,6 @@
 // Boots Liquid in a page: identity, cached + server changes, routing, health, runs and the event stream.
+import { stringify } from './json.js';
+import { outsideZone } from './zone.js';
 import { LiquidApi } from './api.js';
 import { Runtime, checkAnchors, runChecks } from './runtime.js';
 import { createStores } from './store.js';
@@ -36,12 +38,16 @@ export function normalizeIdentity(j) {
   return { user: { id: String(id).slice(0, 128), name: String(name).slice(0, 100), email: typeof u.email === 'string' ? u.email : undefined } };
 }
 
+// A device id for signed-out visitors. Where storage is blocked (Safari "block all cookies", sandboxed frames,
+// partitioned third-party storage) each page load gets its own random id: never one shared by every such visitor.
+let memoryDevice = null;
+const randomId = () => 'dev_' + (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now().toString(36) + Math.random().toString(36).slice(2));
 function deviceId() {
   try {
     let id = localStorage.getItem('liquid:device');
-    if (!id) { id = 'dev_' + (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now().toString(36)); localStorage.setItem('liquid:device', id); }
+    if (!id) { id = randomId(); localStorage.setItem('liquid:device', id); }
     return id;
-  } catch (_) { return 'dev_ephemeral'; }
+  } catch (_) { return (memoryDevice ||= randomId()); }
 }
 
 function hydrationReady() {
@@ -117,13 +123,40 @@ export function createCore(settings) {
       if (reported.has(key)) return;
       if (reported.size > 500) reported.clear();
       reported.add(key);
-      const body = { version: data.version, status, url: location.href, missing: data.missing, errors: data.errors || (data.error ? [data.error] : []) };
+      // A change seen healthy here recently needs no "ok" report on every page view.
+      const okKey = `liquid:ok:${data.id}:${data.version}`;
+      const known = state.changes.find((c) => c.id === data.id);
+      const markedBroken = known && ['broken', 'needs-attention'].includes(known.status); // its "ok" puts it right on the server
+      if (status === 'ok' && !markedBroken) { try { if (Date.now() - Number(localStorage.getItem(okKey) || 0) < 10 * 60000) return; localStorage.setItem(okKey, String(Date.now())); } catch (_) {} }
+      const body = { id: data.id, version: data.version, status, url: location.href, missing: data.missing, errors: data.errors || (data.error ? [data.error] : []) };
       if (status !== 'ok') { if (settings.repairSnapshots !== false) Object.assign(body, sendable(buildPageContext({ light: true }))); else body.url = location.origin + location.pathname; ev.emit('toast', { message: status === 'crashed' ? `“${data.title || 'A change'}” hit an error and was switched off. Liquid will try to fix it.` : 'One of your changes no longer fits this page. Liquid is repairing it.', tone: 'warn' }); }
-      api.post(`/v1/changes/${encodeURIComponent(data.id)}/health`, body).catch(() => {});
+      queueHealth(body);
     }
   }
+  // Health reports from one page view go out together, in one request (a page with thirty changes for everyone
+  // would otherwise send thirty).
+  let healthQueue = []; let healthTimer = null;
+  // leaving the page (multi-page apps navigate often) sends what is queued, with keepalive
+  window.addEventListener('pagehide', () => {
+    if (!healthQueue.length) return;
+    clearTimeout(healthTimer); healthTimer = null;
+    const batch = healthQueue.splice(0, 50);
+    try { api.beacon('/v1/health', { reports: batch }); } catch (_) {}
+  });
+  function queueHealth(body) {
+    healthQueue.push(body);
+    if (healthTimer) return;
+    healthTimer = setTimeout(() => {
+      const batch = healthQueue.splice(0, 50); healthTimer = null;
+      if (healthQueue.length) queueHealth(healthQueue.shift());
+      api.post('/v1/health', { reports: batch }).catch((e) => {
+        // an older server without the batch endpoint: one request each, as before
+        if (e && e.status === 404) for (const b of batch) api.post(`/v1/changes/${encodeURIComponent(b.id)}/health`, b).catch(() => {});
+      });
+    }, 1500);
+  }
 
-  function safeJson(v) { try { return JSON.stringify(v); } catch (_) { return String(v); } }
+  function safeJson(v) { try { return stringify(v); } catch (_) { return String(v); } }
 
   // settings.beforeSend(context) sees (and may edit or redact) every page context before it leaves the browser.
   function sendable(ctx) {
@@ -132,13 +165,13 @@ export function createCore(settings) {
   }
 
   // ---------- routes where Liquid stays out of the way (data-exclude="/checkout/**,/admin/billing") ----------
-  let userPaused = false; let routePaused = false;
+  let userPaused = false; let routePaused = false; let cachePaused = false;
   const excludedHere = () => Array.isArray(settings.exclude) && settings.exclude.length > 0 && matchRoute(settings.exclude, location);
   async function applyExclusion() {
     const ex = excludedHere();
     if (ex === routePaused) return;
     routePaused = ex;
-    await runtime.setPaused(userPaused || routePaused);
+    await runtime.setPaused(userPaused || routePaused || cachePaused);
     ev.emit('excluded', ex);
   }
 
@@ -151,7 +184,30 @@ export function createCore(settings) {
   let syncTimer = null;
   function onNavigate() {
     clearTimeout(syncTimer);
-    syncTimer = setTimeout(async () => { await applyExclusion(); runtime.sync(); ev.emit('route', location.pathname); recheckIdentity(); }, 30);
+    // history.pushState runs inside the app's router (Angular's zone): the timer starts outside it.
+    syncTimer = outsideZone(() => setTimeout(async () => { await applyExclusion(); runtime.sync(); ev.emit('route', location.pathname); recheckIdentity(); syncTagIdentity(); }, 30));
+  }
+
+  // ---------- identity written into the script tag (data-token / data-user-*) ----------
+  // Turbo, htmx, Livewire and pjax swap the body on navigation, signing in and out included: the new page's Liquid
+  // tag carries the new person (or none), so it is read again after each such navigation.
+  // (settings.identityFromTag: set by Liquid.init when the identity came from the tag, or there is none yet)
+  const subOf = (t) => { try { return JSON.parse(atob(String(t).split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).sub || null; } catch (_) { return null; } };
+  function readTag() {
+    const tags = Array.from(document.querySelectorAll('script[data-project], script[data-liquid]')).filter((x) => /liquid/i.test(x.src || '') || x.hasAttribute('data-liquid'));
+    const tag = tags[tags.length - 1];
+    if (!tag) return null;
+    const d = tag.dataset;
+    return { token: d.token || null, user: d.userId ? { id: d.userId, name: d.userName || d.userId, email: d.userEmail || undefined, tenant: d.userTenant || undefined } : null };
+  }
+  async function syncTagIdentity(fromTag = null) {
+    if (!settings.identityFromTag || settings.identity || settings.session) return;
+    const t = fromTag || readTag();
+    if (!t) return;
+    const curId = settings.token ? subOf(settings.token) || settings.token : settings.user && settings.user.id;
+    const nextId = t.token ? subOf(t.token) || t.token : t.user && t.user.id;
+    if (curId === nextId) { if (t.token && t.token !== settings.token) settings.token = t.token; return; } // a fresh token for the same person
+    await core.reidentify(t.user, t.token);
   }
 
   // ---------- identity from the app (data-identity="/api/me") ----------
@@ -186,7 +242,11 @@ export function createCore(settings) {
   window.addEventListener('popstate', onNavigate);
   window.addEventListener('hashchange', onNavigate);
   if (window.navigation && window.navigation.addEventListener) window.navigation.addEventListener('navigatesuccess', onNavigate);
-  for (const evName of ['turbo:load', 'htmx:afterSettle', 'htmx:historyRestore', 'astro:page-load', 'phx:page-loading-stop']) document.addEventListener(evName, onNavigate);
+  for (const evName of ['turbo:load', 'htmx:afterSettle', 'htmx:historyRestore', 'astro:page-load', 'phx:page-loading-stop', 'livewire:navigated', 'pjax:end']) document.addEventListener(evName, onNavigate);
+  // Turbo keeps a copy of each page for Back: Liquid takes its changes off before the copy is made, so a restored page
+  // never holds stale copies of them (duplicated buttons, hides that can't be undone); they come back on the next page.
+  document.addEventListener('turbo:before-cache', () => { cachePaused = true; runtime.stripNow(); runtime.setPaused(true); });
+  for (const evName of ['turbo:render', 'turbo:load']) document.addEventListener(evName, () => { if (cachePaused) { cachePaused = false; runtime.setPaused(userPaused || routePaused); } });
   window.addEventListener('pageshow', (e) => { if (e.persisted) onNavigate(); });
 
   function navigate(path) {
@@ -217,7 +277,7 @@ export function createCore(settings) {
       endpoints: observedEndpoints().slice(0, light ? 15 : 60),
       picked: picked ? { selector: stableSelector(picked), description: describeEl(picked) } : null,
       execStrategy: currentStrategy(),
-      language: document.documentElement.lang || navigator.language,
+      language: settings.lang || document.documentElement.lang || navigator.language,
     };
   }
 
@@ -232,9 +292,9 @@ export function createCore(settings) {
   }
 
   function loadCache() {
-    try { return JSON.parse(localStorage.getItem(`${cacheKey}:changes`) || 'null'); } catch (_) { return null; }
+    try { const v = JSON.parse(localStorage.getItem(`${cacheKey}:changes`) || 'null'); return Array.isArray(v) ? v : null; } catch (_) { return null; }
   }
-  function saveCache(list) { try { localStorage.setItem(`${cacheKey}:changes`, JSON.stringify(list)); } catch (_) {} }
+  function saveCache(list) { try { localStorage.setItem(`${cacheKey}:changes`, stringify(list)); localStorage.setItem(`liquid:${project}:last-cache`, cacheKey); } catch (_) {} }
 
   async function refresh() {
     const res = await api.get('/v1/changes');
@@ -252,6 +312,17 @@ export function createCore(settings) {
     await applyExclusion();
     if (settings.session) return connectWithSession();
     if (settings.identity && !settings.token && !(settings.user && settings.user.id) && !settings.anonymousFromIdentity) {
+      // While the app says who is signed in, the last person's cached changes already apply (it is almost always the
+      // same person), so the page doesn't flash without them; a different person replaces them a moment later.
+      // Only their styles apply (never their code, which could show that person's stored data), and nothing (the
+      // store, the cache) is bound to them.
+      if (!state.changes.length && !safeMode) {
+        try {
+          const last = localStorage.getItem(`liquid:${project}:last-cache`);
+          const early = last ? JSON.parse(localStorage.getItem(`${last}:changes`) || 'null') : null;
+          if (Array.isArray(early)) runtime.setChanges(early.filter((c) => c.status !== 'draft' && c.version && c.version.css).map((c) => ({ ...c, version: { ...c.version, version: `${c.version.version}:early`, js: '', server: [], anchors: [], checks: [] } })));
+        } catch (_) {}
+      }
       identityCheckedAt = Date.now();
       const got = await fetchIdentity();
       if (got && got.token) settings.token = got.token;
@@ -262,6 +333,7 @@ export function createCore(settings) {
     let lastTokenUser = null;
     try { lastTokenUser = localStorage.getItem(`liquid:${project}:token-user`); } catch (_) {}
     const userKey = ident.token ? (lastTokenUser || 'token') : ident.user.id;
+    if (cacheKey !== `liquid:${project}:${userKey}`) stores = null;
     cacheKey = `liquid:${project}:${userKey}`;
     const cached = loadCache();
     if (cached && !safeMode) { state.changes = cached; runtime.setChanges(cached.filter((c) => c.status !== 'draft')); }
@@ -318,8 +390,9 @@ export function createCore(settings) {
     if (stopStream) stopStream();
     let opened = 0;
     const catchUp = () => { refresh().catch(() => {}); loadNotifications(); };
-    stopStream = api.stream('/v1/stream', (type, data) => {
-      if (type === 'changes') refresh().catch(() => {});
+    const handle = (type, data) => {
+      // A change for everyone reaches every open browser at once: they refetch spread over a moment, not all at once.
+      if (type === 'changes') { const spread = data && data.scope === 'global' ? Math.random() * 3000 : 0; setTimeout(() => refresh().catch(() => {}), spread); }
       else if (type === 'store') stores && stores.applyRemote(data.changeId, data.key, data.value);
       else if (type === 'notification') {
         state.notifications.unshift(data); ev.emit('notifications', state.notifications);
@@ -328,15 +401,59 @@ export function createCore(settings) {
       }
       else if (type === 'verify') verifyRequest(data);
       else if (type === 'toast') ev.emit('toast', data);
-    }, {
-      // a reconnect may have missed pushes: catch up
-      onOpen: () => { if (opened++) catchUp(); },
+      else if (type === 'resync') catchUp();
+    };
+    const open = (onEvent, { onLeaderOpen, onCatchUp } = {}) => api.stream('/v1/stream', onEvent, {
+      // a reconnect may have missed pushes: catch up (and so do the other tabs this one serves)
+      onOpen: () => { if (opened++) { catchUp(); if (onCatchUp) onCatchUp(); } if (onLeaderOpen) onLeaderOpen(); },
       pauseWhenHidden: true,
-      onResume: catchUp,
+      onResume: () => { catchUp(); if (onCatchUp) onCatchUp(); },
       // where event streams can't get through, check for changes now and then instead
-      poll: async () => { catchUp(); return { events: [] }; },
+      poll: async () => { catchUp(); if (onCatchUp) onCatchUp(); return { events: [] }; },
       pollMs: 20000,
     });
+    stopStream = sharedStream(handle, open) || open(handle);
+  }
+
+  // One event stream per browser, not per tab: browsers allow only six connections per site over HTTP/1.1, which
+  // a few tabs of an app serving Liquid from its own domain would use up (stalling the app's own requests). The tab
+  // holding the stream (a Web Lock decides) passes events to the others over a BroadcastChannel; when it closes or
+  // goes to the background, another tab takes over. settings.sharedStream = false keeps one stream per tab.
+  function sharedStream(handle, open) {
+    if (settings.sharedStream === false || typeof BroadcastChannel !== 'function' || !(navigator.locks && navigator.locks.request)) return null;
+    const who = state.user && state.user.id;
+    if (!who) return null;
+    const name = `liquid-stream:1:${settings.server}:${project}:${who}`;
+    let bc; try { bc = new BroadcastChannel(name); } catch (_) { return null; }
+    let stopOwn = null; let release = null; let stopped = false; let hiddenTimer = null;
+    bc.onmessage = (m) => { const msg = m.data || {}; if (!stopOwn && msg.type) handle(msg.type, msg.data); };
+    const lead = () => { const asked = Date.now(); return navigator.locks.request(name, () => new Promise((resolve) => {
+      if (stopped) { resolve(); return; }
+      release = resolve;
+      const tookOver = Date.now() - asked > 150; // waited for another tab: it may have missed what came in between
+      let first = true;
+      const resync = () => { try { bc.postMessage({ type: 'resync' }); } catch (_) {} };
+      stopOwn = open((type, data) => { handle(type, data); try { bc.postMessage({ type, data }); } catch (_) {} }, {
+        // a new leader may have missed what came between the old one leaving and now: everyone catches up, itself too
+        onLeaderOpen: () => { if (first) { first = false; if (tookOver) { resync(); handle('resync'); } } },
+        onCatchUp: resync,
+      });
+    })).catch(() => {}); };
+    const stepDown = () => { if (stopOwn) { stopOwn(); stopOwn = null; } if (release) { const r = release; release = null; r(); } };
+    // A leader in a background tab hands over to a visible tab that is waiting (hidden tabs pause their streams).
+    const onVis = () => {
+      clearTimeout(hiddenTimer);
+      if (document.visibilityState !== 'hidden' || !stopOwn) return;
+      hiddenTimer = setTimeout(async () => {
+        try {
+          const st = await navigator.locks.query();
+          if (stopOwn && document.visibilityState === 'hidden' && (st.pending || []).some((p) => p.name === name)) { stepDown(); if (!stopped) lead(); }
+        } catch (_) {}
+      }, 10000);
+    };
+    document.addEventListener('visibilitychange', onVis);
+    lead();
+    return () => { stopped = true; clearTimeout(hiddenTimer); document.removeEventListener('visibilitychange', onVis); stepDown(); try { bc.close(); } catch (_) {} };
   }
 
   async function loadNotifications() {
@@ -440,7 +557,7 @@ export function createCore(settings) {
     suggest: (id, note) => api.post(`/v1/changes/${encodeURIComponent(id)}/suggest`, { note }),
     sendRequest: (text, runId) => api.post('/v1/requests', { text, runId, url: location.href }),
     async markRead(id) { await api.post(`/v1/notifications/${encodeURIComponent(id)}/read`); const n = state.notifications.find((x) => x.id === id); if (n) n.read = true; ev.emit('notifications', state.notifications); },
-    async pause(p) { userPaused = !!p; await runtime.setPaused(userPaused || routePaused); ev.emit('changes', mergedChanges()); },
+    async pause(p) { userPaused = !!p; await runtime.setPaused(userPaused || routePaused || cachePaused); ev.emit('changes', mergedChanges()); },
     get excluded() { return routePaused; },
     get paused() { return runtime.paused; },
     setSafeMode(on) { try { if (on) sessionStorage.setItem('liquid:safe', '1'); else sessionStorage.removeItem('liquid:safe'); } catch (_) {} const u = new URL(location.href); u.searchParams.delete('liquid'); location.replace(u.toString()); },
@@ -457,6 +574,7 @@ export function createCore(settings) {
       for (const r of Array.from(state.runs.values())) r.close();
       await runtime.setChanges([]);
     },
+    syncTagIdentity,
     async reidentify(user, token) {
       settings.user = user || null; settings.token = token || null;
       if (stopStream) { stopStream(); stopStream = null; }
@@ -470,6 +588,23 @@ export function createCore(settings) {
   return core;
 }
 
+// The CSRF token server-rendered frameworks expect on same-origin writes, found where each one puts it: Rails,
+// Laravel and Phoenix (<meta name="csrf-token">), Django (csrftoken cookie), Laravel/Angular (XSRF-TOKEN cookie),
+// ASP.NET (__RequestVerificationToken field). data-csrf="false" turns this off.
+function csrfHeaders() {
+  const out = {};
+  const cookie = (name) => { const m = document.cookie.match(new RegExp(`(?:^|;\\s*)${name}=([^;]*)`)); if (!m) return null; try { return decodeURIComponent(m[1]); } catch (_) { return m[1]; } };
+  const meta = document.querySelector('meta[name="csrf-token"], meta[name="_csrf"], meta[name="csrf_token"]');
+  if (meta && meta.content) {
+    const header = (document.querySelector('meta[name="_csrf_header"]') || {}).content; // Spring Security
+    out[header || 'X-CSRF-Token'] = meta.content;
+  }
+  const django = cookie('csrftoken'); if (django) out['X-CSRFToken'] = django;
+  const xsrf = cookie('XSRF-TOKEN'); if (xsrf) out['X-XSRF-TOKEN'] = xsrf;
+  const aspnet = document.querySelector('input[name="__RequestVerificationToken"]'); if (aspnet && aspnet.value) out.RequestVerificationToken = aspnet.value;
+  return out;
+}
+
 // ctx.api: the app's own HTTP API, same origin (or origins the owner allowed), with the user's session.
 function makeAppApi(settings) {
   const allowed = new Set([location.origin, ...(settings.apiOrigins || []).map((o) => { try { return new URL(o).origin; } catch (_) { return o; } })]);
@@ -480,9 +615,9 @@ function makeAppApi(settings) {
     // Liquid.init({ apiHeaders: async () => ({ Authorization: `Bearer ${await getAccessToken()}` }) })
     let extra = {};
     try { extra = typeof settings.apiHeaders === 'function' ? (await settings.apiHeaders(u.toString())) || {} : settings.apiHeaders || {}; } catch (e) { console.warn('[liquid] apiHeaders failed', e); }
-    const headers = { Accept: 'application/json', ...extra, ...(opts.headers || {}) };
+    const headers = { Accept: 'application/json', ...(method !== 'GET' && method !== 'HEAD' && u.origin === location.origin && settings.csrf !== false ? csrfHeaders() : {}), ...extra, ...(opts.headers || {}) };
     let payload = body;
-    if (body !== undefined && !(body instanceof FormData) && typeof body !== 'string') { headers['Content-Type'] = 'application/json'; payload = JSON.stringify(body); }
+    if (body !== undefined && !(body instanceof FormData) && typeof body !== 'string') { headers['Content-Type'] = 'application/json'; payload = stringify(body); }
     const res = await window.fetch(u.toString(), { method, headers, body: payload, credentials: u.origin === location.origin ? 'same-origin' : 'include' });
     const ct = res.headers.get('content-type') || '';
     const data = ct.includes('json') ? await res.json().catch(() => null) : await res.text();

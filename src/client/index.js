@@ -2,6 +2,7 @@
 import { createCore, VERSION } from './core.js';
 import { mountWidget } from './widget/widget.js';
 import { expose } from './capabilities.js';
+import { outsideZone } from './zone.js';
 
 const browser = typeof window !== 'undefined' && typeof document !== 'undefined';
 const OWN_SRC = /\/liquid(\.min)?\.m?js(\?|#|$)/;
@@ -53,6 +54,7 @@ function fromScript() {
   if (d.trustedTypes) out.trustedTypesPolicy = d.trustedTypes;
   if (d.frames) out.frames = bool(d.frames);
   if (d.lockPosition) out.lockPosition = bool(d.lockPosition);
+  if (d.csrf) out.csrf = bool(d.csrf);
   if (d.labels) { try { out.labels = JSON.parse(d.labels); } catch (_) { console.warn('[liquid] data-labels must be JSON'); } }
   if (currentScript.nonce) out.nonce = currentScript.nonce;
   return out;
@@ -70,6 +72,7 @@ function parentHasLiquid() {
 let core = null;
 let widget = null;
 const pending = [];
+const widgetPending = [];
 
 // When two copies of Liquid end up on a page (the script tag and a bundled adapter), the second hands every call to
 // the first, so there is one core, one widget, one stream.
@@ -92,26 +95,43 @@ const Liquid = {
       ...defined(opts),
     };
     settings.server = String(settings.server).replace(/\/$/, '');
-    core = createCore(settings);
-    if (settings.widget !== false && !(parentHasLiquid() && settings.frames !== true)) {
-      try { widget = mountWidget(core); } catch (e) { console.error('[liquid] the widget failed to start; changes still apply', e); }
-    }
-    core.start();
+    // Who the person is follows the script tag (re-read after Turbo/htmx/Livewire page swaps) only when the tag is
+    // where it came from: not when the app passes it in code (window.liquidSettings, init options, identify()) or
+    // through data-identity.
+    const fromCode = { ...defined(window.liquidSettings), ...defined(opts) };
+    settings.identityFromTag = !settings.identity && !('token' in fromCode) && !('user' in fromCode);
+    outsideZone(() => {
+      core = createCore(settings);
+      core.start();
+      // Changes apply first; the widget is built when the browser is idle (soon after load), so it never delays the
+      // page's first paint or the app's own start-up.
+      if (settings.widget !== false && !(parentHasLiquid() && settings.frames !== true)) {
+        const mount = () => {
+          if (!core || widget) return;
+          try { widget = mountWidget(core); } catch (e) { console.error('[liquid] the widget failed to start; changes still apply', e); return; }
+          while (widgetPending.length) { const [m, args] = widgetPending.shift(); try { widget[m](...args); } catch (_) {} }
+        };
+        if (settings.widgetNow || typeof window.requestIdleCallback !== 'function') setTimeout(mount, 0);
+        else window.requestIdleCallback(mount, { timeout: 1500 });
+      }
+    });
     while (pending.length) { const [m, args] = pending.shift(); Liquid[m](...args); }
     return Liquid;
   },
-  identify(user, token) { const o = other(); if (o) return o.identify(user, token); if (!core) { pending.push(['identify', [user, token]]); return Liquid; } core.reidentify(user, token); return Liquid; },
+  identify(user, token) { const o = other(); if (o) return o.identify(user, token); if (!core) { pending.push(['identify', [user, token]]); return Liquid; } core.settings.identityFromTag = false; core.reidentify(user, token); return Liquid; },
   expose(name, def) { const o = other(); if (o) return o.expose(name, def); return expose(name, def); },
-  open(prompt) { const o = other(); if (o) return o.open(prompt); if (!core) { pending.push(['open', [prompt]]); return; } if (widget) widget.open(prompt); },
-  close() { const o = other(); if (o) return o.close(); if (widget) widget.close(); },
-  pause() { const o = other(); if (o) return o.pause(); return core && core.pause(true); },
-  resume() { const o = other(); if (o) return o.resume(); return core && core.pause(false); },
+  open(prompt) { const o = other(); if (o) return o.open(prompt); if (!core) { pending.push(['open', [prompt]]); return; } if (widget) widget.open(prompt); else widgetPending.push(['open', [prompt]]); },
+  close() { const o = other(); if (o) return o.close(); if (widget) widget.close(); else { const i = widgetPending.findIndex(([m]) => m === 'open'); if (i >= 0) widgetPending.splice(i, 1); } },
+  pause() { const o = other(); if (o) return o.pause(); if (!core) { pending.push(['pause', []]); return undefined; } return core.pause(true); },
+  resume() { const o = other(); if (o) return o.resume(); if (!core) { pending.push(['resume', []]); return undefined; } return core.pause(false); },
+  // Change how the widget looks at runtime: { theme: 'light' | 'dark' | 'auto', accent: '#4f46e5' }.
+  configure(opts = {}) { const o = other(); if (o) return o.configure(opts); if (!core) { pending.push(['configure', [opts]]); return Liquid; } Object.assign(core.settings, opts); if (widget && widget.configure) widget.configure(opts); else if (!widget) widgetPending.push(['configure', [opts]]); return Liquid; },
   on(type, fn) { const o = other(); if (o) return o.on(type, fn); if (!core) { pending.push(['on', [type, fn]]); return () => {}; } return core.on(type, fn); },
   // Remove Liquid from the page entirely: widget, changes, streams, timers.
   async destroy() {
     const o = other(); if (o) return o.destroy();
     if (widget && widget.destroy) widget.destroy();
-    widget = null;
+    widget = null; widgetPending.length = 0;
     if (core) await core.destroy();
     core = null;
   },
@@ -121,7 +141,15 @@ const Liquid = {
 
 if (browser) {
   if (window.Liquid && window.Liquid.version) {
-    if (currentScript && OWN_SRC.test(currentScript.src || '')) console.warn('[liquid] loaded twice; keeping the first copy');
+    // A second copy of the tag is usually a body swap (Turbo, htmx, Livewire): the running copy stays, but the new
+    // tag's person (or no person: a sign-out) is taken over.
+    if (currentScript && OWN_SRC.test(currentScript.src || '')) {
+      const d = currentScript.dataset;
+      const c = window.Liquid.core;
+      if (c && typeof c.syncTagIdentity === 'function' && c.settings.identityFromTag) {
+        c.syncTagIdentity({ token: d.token || null, user: d.userId ? { id: d.userId, name: d.userName || d.userId, email: d.userEmail || undefined, tenant: d.userTenant || undefined } : null }).catch(() => {});
+      }
+    }
   } else {
     window.Liquid = Liquid;
     const q = Array.isArray(window.liquidQueue) ? window.liquidQueue : [];

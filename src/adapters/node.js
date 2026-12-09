@@ -11,20 +11,44 @@ export function signUserToken(user, secret = process.env.LIQUID_SECRET, { expire
   return signJwt({ ...(user.claims || {}), sub: String(user.id), name: user.name || String(user.id), ...(user.email ? { email: user.email } : {}), ...(user.owner ? { liquid_role: 'owner' } : {}), ...(user.tenant ? { tenant: String(user.tenant) } : {}) }, secret, { expiresIn });
 }
 
+// The secret for Liquid's calls to your backend: LIQUID_BACKEND_SECRET when set (recommended: it can't mint user
+// tokens), else LIQUID_SECRET. LIQUID_BACKEND_SECRET may be a comma-separated list (or pass an array) while you rotate.
+const backendSecrets = () => (process.env.LIQUID_BACKEND_SECRET ? process.env.LIQUID_BACKEND_SECRET.split(',').map((x) => x.trim()).filter(Boolean) : [process.env.LIQUID_SECRET].filter(Boolean));
+
 // Returns { userId, email?, tenant? } when the request really came from your Liquid server, else null. Pass the
-// method and path (with query string) to check the stronger signature that also covers them.
-export function verifyLiquidRequest(headers, rawBody = '', secret = process.env.LIQUID_SECRET, { method = null, path = null } = {}) {
+// method and path (with query string) to check the stronger signature that also covers them. Works with Node/Express
+// headers objects and with Fetch Headers (Next.js App Router, Remix, Hono).
+export function verifyLiquidRequest(headers, rawBody = '', secret = backendSecrets(), { method = null, path = null } = {}) {
   return verifyRequestSignature(secret, headers, rawBody, { method, path });
 }
 
-// Express/Connect middleware for capability endpoints: sets req.liquidUser or answers 401.
-export function liquidCapability(secret = process.env.LIQUID_SECRET) {
+// Express/Connect middleware for capability endpoints: sets req.liquidUser or answers 401. It needs the raw body as
+// Liquid sent it: mount it before body parsers, use express.json({ verify: (req, _res, buf) => { req.rawBody = buf } }),
+// or let it read the request itself (it does, when nothing has consumed the body yet).
+export function liquidCapability(secret = backendSecrets()) {
   return (req, res, next) => {
-    const raw = req.rawBody != null ? String(req.rawBody) : req.method === 'GET' ? '' : (typeof req.body === 'string' ? req.body : req.body && Object.keys(req.body).length ? JSON.stringify(req.body) : '');
-    const who = verifyRequestSignature(secret, req.headers, raw, { method: req.method, path: req.originalUrl || req.url });
-    if (!who) { res.statusCode = 401; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ error: 'not a signed Liquid request' })); return; }
-    req.liquidUser = who.userId;
-    req.liquidPerson = who; // { userId, email, tenant, name } (email and tenant when Liquid sent the v2 signature)
-    next();
+    const done = (raw) => {
+      const who = verifyRequestSignature(secret, req.headers, raw, { method: req.method, path: req.originalUrl || req.url });
+      if (!who) { res.statusCode = 401; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ error: 'not a signed Liquid request' })); return; }
+      req.liquidUser = who.userId;
+      req.liquidPerson = who; // { userId, email, tenant, name } (email and tenant when Liquid sent the v2 signature)
+      next();
+    };
+    if (req.rawBody != null) return done(String(req.rawBody));
+    if (req.method === 'GET' || req.method === 'HEAD') return done('');
+    if (typeof req.body === 'string') return done(req.body);
+    if (req.body !== undefined && !req.readable) {
+      // A JSON parser already ran: rebuild the body the way Liquid sends it (compact JSON; {} for no arguments). The
+      // empty forms are only tried when the parsed body is empty, so a signature can never be reused for other data.
+      const empty = req.body == null || (typeof req.body === 'object' && Object.keys(req.body).length === 0);
+      const candidates = empty ? ['{}', '', '[]'] : [JSON.stringify(req.body)];
+      const who = candidates.map((c) => verifyRequestSignature(secret, req.headers, c, { method: req.method, path: req.originalUrl || req.url })).find(Boolean);
+      if (!who) { res.statusCode = 401; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ error: 'not a signed Liquid request (if a body parser runs first, give it verify: (req, _res, buf) => { req.rawBody = buf })' })); return; }
+      req.liquidUser = who.userId; req.liquidPerson = who; next(); return;
+    }
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => { const raw = Buffer.concat(chunks).toString('utf8'); req.rawBody = raw; try { req.body = raw ? JSON.parse(raw) : {}; } catch (_) { req.body = raw; } done(raw); });
+    req.on('error', () => { res.statusCode = 400; res.end(); });
   };
 }

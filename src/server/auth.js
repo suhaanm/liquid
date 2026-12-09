@@ -53,10 +53,18 @@ const hexEqual = (a, b) => a.length === String(b).length && crypto.timingSafeEqu
 
 // Returns { userId, email?, tenant?, name? } when the request really came from your Liquid server, else null.
 // Pass method and path (with the query string) to check the stronger v2 signature when Liquid sent one.
-export function verifyRequestSignature(secret, headers, body = '', { maxAgeMs = 5 * 60 * 1000, method = null, path = null } = {}) {
-  const get = (k) => headers[k] ?? headers[k.toLowerCase()];
+// secret may be a list (during a rotation, the new secret and the old one). headers may be a plain object (Node,
+// Express) or a Fetch Headers object (Next.js route handlers, Remix, Hono, Workers).
+export function verifyRequestSignature(secret, headers, body = '', opts = {}) {
+  const secrets = (Array.isArray(secret) ? secret : [secret]).filter(Boolean);
+  for (const s of secrets) { const who = verifyOne(s, headers, body, opts); if (who) return who; }
+  return null;
+}
+function verifyOne(secret, headers, body = '', { maxAgeMs = 5 * 60 * 1000, method = null, path = null } = {}) {
+  const get = (k) => (headers && typeof headers.get === 'function' ? headers.get(k) : headers ? headers[k] ?? headers[k.toLowerCase()] : null) ?? null;
   const user = get('X-Liquid-User'); const ts = Number(get('X-Liquid-Timestamp')); const sig = get('X-Liquid-Signature');
   if (!user || !ts || !sig || !secret) return null;
+  body = body == null ? '' : String(body);
   if (Math.abs(Date.now() - ts) > maxAgeMs) return null;
   const v2 = get('X-Liquid-Signature-V2');
   if (v2 && method && path != null) {

@@ -237,6 +237,10 @@ async function openChange(id, tab = 'overview') {
       const v = d.versions.find((x) => x.version === sel); if (!v) { fill(box, h('p', { class: 'muted', text: 'No versions.' })); return; }
       fill(box,
         h('div', { style: 'display:flex;gap:10px;align-items:center;flex-wrap:wrap' }, h('div', { class: 'seg' }, d.versions.slice(0, 8).map((x) => h('button', { 'aria-pressed': String(x.version === sel), onclick: () => { sel = x.version; render(); } }, `v${x.version}`))), h('span', { class: 'faint', style: 'font-size:12.5px', text: `${v.reason || 'edit'} · ${ago(v.createdAt)}${v.verified ? ' · tested' : ''}` })),
+        // A version that isn't the one running (a repair waiting for review, or an older one): use it from here.
+        c.version && v.version !== c.version.version ? h('div', { class: 'note', style: 'display:flex;gap:10px;align-items:center;flex-wrap:wrap' },
+          h('span', { class: 'grow', text: v.version > c.version.version ? `v${v.version} is not running yet${/repaired/.test(v.reason || '') ? ': Liquid repaired this change after an app update and it waits for you' : ''}. ${c.scope === 'global' ? 'Everyone runs' : 'This person runs'} v${c.version.version}.` : `v${v.version} is an earlier version; v${c.version.version} is running.` }),
+          h('button', { class: 'btn pri', onclick: () => act(`Using v${v.version}`, () => api(`/v1/admin/changes/${id}/activate`, { method: 'POST', body: JSON.stringify({ version: v.version }) })) }, `Use v${v.version}`)) : null,
         v.css ? h('div', null, h('h3', { text: 'CSS' }), code(v.css)) : null,
         v.js ? h('div', null, h('h3', { text: 'JavaScript' }), code(v.js)) : null,
         (v.server || []).map((f) => h('div', null, h('h3', { text: `Server · ${f.name}${f.schedule ? ` · ${f.schedule}` : ''}` }), code(f.code))),

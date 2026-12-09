@@ -80,6 +80,7 @@ const MIGRATIONS = [
   ['changes', 'tenant', 'TEXT'],
   ['outbox', 'attempts', 'INTEGER'],
   ['promotions', 'pr_url', 'TEXT'],
+  ['changes', 'has_schedule', 'INTEGER'],
 ];
 
 const INDEXES = [
@@ -105,6 +106,17 @@ const INDEXES = [
   'jobs_project ON jobs(project, started_at)',
   'claims_at ON claims(at)',
   'bus_at ON bus(at)',
+  // background work stays cheap on large tables: cleanup, schedules, email retries and retention
+  "changes_repairing ON changes(status) WHERE status = 'repairing'",
+  "changes_draft ON changes(updated_at) WHERE status = 'draft'",
+  'changes_sched ON changes(has_schedule) WHERE has_schedule = 1',
+  "outbox_failed ON outbox(created_at) WHERE status = 'failed'",
+  'runs_started ON runs(started_at)',
+  'fn_runs_at ON fn_runs(at)',
+  'data_log_at ON data_log(at)',
+  'outbox_created ON outbox(created_at)',
+  'notifications_created ON notifications(created_at)',
+  'requests_created ON requests(created_at)',
 ];
 
 const SCHEMA_LOCK = 72635401; // pg advisory lock id: one server sets up the schema at a time
@@ -136,17 +148,31 @@ export async function openDb(target, opts = {}) {
   return openSqlite(String(t || ':memory:').replace(/^sqlite:(\/\/)?/i, ''), opts);
 }
 
+// Network filesystems (NFS and so EFS, SMB/CIFS and so Azure Files) don't give SQLite the locking WAL mode needs.
+const NETWORK_FS = new Map([[0x6969, 'NFS'], [0x517b, 'SMB'], [0xff534d42, 'CIFS'], [0xfe534d42, 'SMB2'], [0x01021997, 'a 9P share'], [0x65735546, 'FUSE']]);
+export function networkFilesystem(dir) {
+  if (process.platform !== 'linux') return null;
+  try { const t = fs.statfsSync(dir).type >>> 0; return NETWORK_FS.get(t) || null; } catch (_) { return null; }
+}
+
 // ---------- SQLite ----------
-function openSqlite(file) {
-  if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
+function openSqlite(file, { log = console } = {}) {
+  if (file !== ':memory:') {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const net = networkFilesystem(path.dirname(file));
+    if (net && process.env.LIQUID_SQLITE_NETWORK_OK !== '1') log.warn(`[liquid] the SQLite file ${file} is on ${net}. SQLite can corrupt data on network storage (EFS, Azure Files, NFS shares); use PostgreSQL (LIQUID_DATABASE_URL), or a local disk.`);
+  }
   const db = new DatabaseSync(file);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;');
   db.exec(TABLES);
+  let addedSchedule = false;
   for (const [table, column, type] of MIGRATIONS) {
     const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
-    if (!cols.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    if (!cols.includes(column)) { db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`); if (column === 'has_schedule') addedSchedule = true; }
   }
   for (const ix of INDEXES) db.exec(`CREATE INDEX IF NOT EXISTS ${ix}`);
+  void addedSchedule;
+  backfillSchedules(db);
   const stmts = new Map();
   const prep = (sql) => { let s = stmts.get(sql); if (!s) { s = db.prepare(sql); stmts.set(sql, s); } return s; };
   const exec = {
@@ -188,7 +214,7 @@ export function pgSsl(mode, ca) {
   throw new Error(`database ssl must be off, require, no-verify or verify (got "${mode}")`);
 }
 
-async function openPostgres(url, { schema = null, poolSize = 10, ssl = null, ca = null, connectTimeoutMs = 10000, startupWaitMs = 60000, log = console } = {}) {
+async function openPostgres(url, { schema = null, poolSize = 10, ssl = null, ca = null, connectTimeoutMs = 10000, startupWaitMs = 60000, queryTimeoutMs = Number(process.env.LIQUID_DB_QUERY_TIMEOUT_MS) || 60000, statementTimeoutMs = Number(process.env.LIQUID_DB_STATEMENT_TIMEOUT_MS) || 0, log = console } = {}) {
   const pg = (await import('pg')).default;
   const u = new URL(url);
   // ?schema=… (ours) and ?sslmode=… are read here; pg gets a clean connection string.
@@ -202,7 +228,11 @@ async function openPostgres(url, { schema = null, poolSize = 10, ssl = null, ca 
   const types = { getTypeParser: (oid, format) => (oid === 20 || oid === 1700 ? num : pg.types.getTypeParser(oid, format)) };
   const config = {
     connectionString: u.toString(), max: Math.max(2, Number(poolSize) || 10), types, application_name: 'liquid',
-    connectionTimeoutMillis: connectTimeoutMs, idleTimeoutMillis: 30000, keepAlive: true,
+    connectionTimeoutMillis: connectTimeoutMs, idleTimeoutMillis: 30000, keepAlive: true, keepAliveInitialDelayMillis: 10000,
+    // A database that stops answering (a failover that leaves dead connections behind) fails requests after this
+    // long instead of hanging them; statement_timeout is optional because poolers may refuse startup options.
+    query_timeout: queryTimeoutMs,
+    ...(statementTimeoutMs ? { statement_timeout: statementTimeoutMs, idle_in_transaction_session_timeout: Math.max(statementTimeoutMs, 60000) } : {}),
     ...(sslOpt !== undefined ? { ssl: sslOpt } : {}),
     ...(schema ? { options: `-c search_path=${schema}` } : {}),
   };
@@ -219,16 +249,53 @@ async function openPostgres(url, { schema = null, poolSize = 10, ssl = null, ca 
       await new Promise((r) => setTimeout(r, Math.min(5000, 500 * attempt)));
     }
   }
+  // Schema setup. Only what is missing is created, so a normal start takes no table locks at all (ALTER TABLE and
+  // CREATE INDEX lock even when there is nothing to do, and would queue behind a long report or pg_dump). Tables and
+  // columns are created in one transaction under a transaction-scoped advisory lock (safe through PgBouncer) with a
+  // lock timeout and retries; new indexes are built CONCURRENTLY, so a large table stays writable meanwhile.
+  let broken = null; const onErr = (e) => { broken = e; };
+  client.on('error', onErr);
   try {
-    await client.query(`SELECT pg_advisory_lock(${SCHEMA_LOCK})`);
-    if (schema) await client.query(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
+    if (schema && !(await client.query('SELECT 1 FROM pg_namespace WHERE nspname = $1', [schema])).rows.length) await client.query(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
     const ddl = TABLES.replace(/INTEGER PRIMARY KEY AUTOINCREMENT/g, 'BIGSERIAL PRIMARY KEY').replace(/\bINTEGER\b/g, 'BIGINT').replace(/\bREAL\b/g, 'DOUBLE PRECISION');
-    await client.query(ddl);
-    for (const [table, column, type] of MIGRATIONS) await client.query(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${column} ${type === 'INTEGER' ? 'BIGINT' : type}`);
-    for (const ix of INDEXES) await client.query(`CREATE INDEX IF NOT EXISTS ${ix}`);
+    const wantTables = Array.from(TABLES.matchAll(/CREATE TABLE IF NOT EXISTS (\w+)/g)).map((m) => m[1]);
+    const missing = async (q) => {
+      const tables = new Set((await q.query('SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()')).rows.map((r) => r.table_name));
+      const cols = new Set((await q.query('SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = current_schema()')).rows.map((r) => `${r.table_name}.${r.column_name}`));
+      return { tables: wantTables.filter((t) => !tables.has(t)), columns: MIGRATIONS.filter(([t, c]) => !cols.has(`${t}.${c}`)) };
+    };
+    let need = await missing(client);
+    for (let attempt = 1; need.tables.length || need.columns.length; attempt++) {
+      try {
+        await client.query('BEGIN');
+        await client.query("SET LOCAL lock_timeout = '5s'");
+        await client.query(`SELECT pg_advisory_xact_lock(${SCHEMA_LOCK})`);
+        need = await missing(client); // another server may have just done it
+        if (need.tables.length) await client.query(ddl);
+        for (const [table, column, type] of need.columns) await client.query(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${column} ${type === 'INTEGER' ? 'BIGINT' : type}`);
+        await client.query('COMMIT');
+        break;
+      } catch (e) {
+        try { await client.query('ROLLBACK'); } catch (_) {}
+        if (broken || attempt >= 12 || !/lock timeout|deadlock|could not obtain lock|55P03|40P01/i.test(`${e.code} ${e.message}`)) throw e;
+        log.warn(`[liquid] database tables are busy (${e.message}); setting up the schema again in a few seconds`);
+        await new Promise((r) => setTimeout(r, Math.min(10000, 1000 * attempt)));
+      }
+    }
+    // (an index left INVALID by an interrupted concurrent build is dropped and built again)
+    const ixRows = (await client.query("SELECT c.relname AS name, i.indisvalid AS valid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema()")).rows;
+    const haveIx = new Set(ixRows.filter((r) => r.valid).map((r) => r.name));
+    for (const r of ixRows) if (!r.valid) { try { await client.query(`DROP INDEX CONCURRENTLY IF EXISTS "${r.name.replace(/"/g, '')}"`); } catch (e) { if (broken) throw e; } }
+    for (const ix of INDEXES) {
+      const name = ix.split(/\s+/)[0];
+      if (haveIx.has(name)) continue;
+      try { await client.query(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${ix}`); }
+      catch (e) { if (broken) throw e; log.warn(`[liquid] could not create index ${name} (${e.message}); it will be tried again on the next start`); }
+    }
+    await backfillSchedules(client);
   } finally {
-    try { await client.query(`SELECT pg_advisory_unlock(${SCHEMA_LOCK})`); } catch (_) {}
-    client.release();
+    client.off('error', onErr);
+    client.release(broken || undefined);
   }
 
   const texts = new Map();
@@ -247,20 +314,42 @@ async function openPostgres(url, { schema = null, poolSize = 10, ssl = null, ca 
     ...bind(pool),
     async tx(fn) {
       const c = await pool.connect();
-      try { await c.query('BEGIN'); const out = await fn(bind(c)); await c.query('COMMIT'); return out; } catch (e) { try { await c.query('ROLLBACK'); } catch (_) {} throw e; } finally { c.release(); }
+      // A connection lost mid-transaction emits 'error' on the client (unhandled, it would crash the server); the
+      // client is then thrown away instead of going back to the pool.
+      let broken = null; const onErr = (e) => { broken = e; };
+      c.on('error', onErr);
+      try { await c.query('BEGIN'); const out = await fn(bind(c)); await c.query('COMMIT'); return out; }
+      catch (e) { if (!broken) { try { await c.query('ROLLBACK'); } catch (re) { broken = re; } } throw e; }
+      finally { c.off('error', onErr); c.release(broken || undefined); }
     },
-    async ping() { await pool.query('SELECT 1'); return true; },
+    async ping() { await pool.query({ text: 'SELECT 1', query_timeout: 3000 }); return true; },
     // LISTEN needs a session of its own. Through a transaction-mode pooler (PgBouncer, Supabase :6543) it can't work;
     // callers fall back to polling, so this only makes things faster.
     async listen(channel, onNotify, onState = () => {}) {
-      let stopped = false; let c = null; let delay = 1000;
+      let stopped = false; let c = null; let delay = 1000; let misses = 0;
       const connect = async () => {
         if (stopped) return;
-        c = new pg.Client({ ...config, types: undefined });
-        c.on('notification', (m) => { if (m.channel === channel) onNotify(m.payload); });
+        c = new pg.Client({ ...config, types: undefined, query_timeout: undefined });
+        c.on('notification', (m) => { if (m.channel === channel && !String(m.payload).startsWith('__liquid_ping__')) onNotify(m.payload); });
         c.on('error', () => {});
         c.on('end', () => { if (stopped) return; onState(false); setTimeout(connect, delay = Math.min(delay * 2, 30000)).unref(); });
-        try { await c.connect(); await c.query(`LISTEN ${channel}`); delay = 1000; onState(true); } catch (e) { onState(false, e); try { await c.end(); } catch (_) {} }
+        try {
+          await c.connect(); await c.query(`LISTEN ${channel}`);
+          // Through a transaction-mode pooler LISTEN "works" but nothing ever arrives: prove it with a ping first.
+          const token = `__liquid_ping__${Math.random().toString(36).slice(2)}`;
+          const heard = new Promise((resolve) => { const on = (m) => { if (m.payload === token) { c.off('notification', on); resolve(true); } }; c.on('notification', on); setTimeout(() => { c.off('notification', on); resolve(false); }, 3000).unref?.(); });
+          await pool.query('SELECT pg_notify($1, $2)', [channel, token]);
+          if (!(await heard)) {
+            // Through a pooler this never works; a slow database may just be recovering: try again later, less often.
+            misses++;
+            onState(false, new Error('notifications do not arrive (a transaction-mode pooler?)'));
+            try { c.removeAllListeners('end'); await c.end(); } catch (_) {}
+            if (!stopped) setTimeout(connect, Math.min(60000 * misses, 15 * 60000)).unref();
+            return;
+          }
+          misses = 0;
+          delay = 1000; onState(true);
+        } catch (e) { onState(false, e); try { await c.end(); } catch (_) {} }
       };
       await connect();
       const stop = async () => { stopped = true; try { if (c) await c.end(); } catch (_) {} };
@@ -271,6 +360,15 @@ async function openPostgres(url, { schema = null, poolSize = 10, ssl = null, ca 
     async close() { for (const stop of listeners.splice(0)) await stop(); await pool.end(); },
   };
   return withHelpers(api);
+}
+
+// Changes with scheduled functions are flagged, so the periodic schedule sync reads a few rows instead of joining
+// every change with its version. Existing installs fill the flag once, when the column is added.
+// It runs on every start and only touches rows not decided yet (NULL), so an upgrade interrupted half-way (or a server
+// that lost the race to add the column) still ends up with every change flagged.
+async function backfillSchedules(q) {
+  const sql = "UPDATE changes SET has_schedule = CASE WHEN current_version IS NOT NULL AND EXISTS (SELECT 1 FROM versions v WHERE v.change_id = changes.id AND v.version = changes.current_version AND v.server LIKE '%\"schedule\"%') THEN 1 ELSE 0 END WHERE has_schedule IS NULL AND current_version IS NOT NULL";
+  if (q.query) await q.query(sql); else q.exec(sql);
 }
 
 function withHelpers(api) {

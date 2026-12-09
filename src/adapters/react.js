@@ -2,7 +2,9 @@
 // React adapter: <LiquidProvider> starts Liquid once and follows sign-in changes;
 // useLiquidExpose lets components hand live state and actions to changes (ctx.app).
 import { useEffect, useRef } from 'react';
-import { Liquid } from '../client/index.js';
+// The built browser bundle: it has everything the widget needs (icons, fonts) baked in, so apps that bundle this
+// adapter need nothing beyond useliquid itself.
+import { Liquid } from '../../dist/liquid.mjs';
 
 export function LiquidProvider({ server, project, user = null, token = null, children = null, ...options }) {
   const started = useRef(false);

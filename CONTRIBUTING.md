@@ -70,7 +70,7 @@ The end-to-end suites, the demo apps and the real-world projects are described i
 2. Commit and push `main`.
 3. If the repository has no `NPM_TOKEN` secret or npm trusted publishing, publish to npm first with
    `npm publish --access public` (npm asks for your approval in the browser; the workflow skips versions already on npm).
-4. Tag and push: `git tag v0.3.0 && git push origin v0.3.0`. The release workflow runs the tests, publishes `useliquid`
+4. Tag and push: `git tag v0.4.0 && git push origin v0.4.0`. The release workflow runs the tests, publishes `useliquid`
    to npm with provenance (unless it is already there), publishes the Docker images to `ghcr.io/suhaanm/liquid`, and
    creates the GitHub release with the changelog notes.
 

@@ -1,7 +1,7 @@
 // Real requests answered by Claude on real-world apps: cloned open-source codebases (shadcn-admin,
 // Mosaic, Material Kit), Docusaurus, Astro, a login-protected Django admin, a 5,000-row live grid with
 // nested shadow DOM, and a 10,000-row virtualized grid. Usage: node test/e2e-real-world.mjs [ids...]
-import { chromium } from 'playwright';
+import { launchBrowser } from './helpers.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -105,7 +105,7 @@ const scenarios = [
     } },
 ];
 
-const browser = await chromium.launch();
+const browser = await launchBrowser();
 const results = [];
 const seed = (() => { try { return JSON.parse(fs.readFileSync(path.join(RW, 'django-admin/seed.json'), 'utf8')).superuser; } catch (_) { return null; } })();
 for (const s of scenarios) {

@@ -1,7 +1,7 @@
 // Real end-to-end runs with Claude: realistic requests on different stacks, through the real widget.
 // Each scenario: ask → wait for the agent → check the outcome in the page → keep → reload → re-check.
 // Usage: node test/e2e-real.mjs [only-scenario-ids...]   (server on :4400, demos running)
-import { chromium } from 'playwright';
+import { launchBrowser } from './helpers.mjs';
 import { W, ready, openBar, ask, waitOutcome, keep, tested, closeBar } from './helpers.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -86,7 +86,7 @@ const scenarios = [
   { id: 'react-vague', project: 'react', url: 'http://localhost:5102/orders', user: 'vague', prompt: 'make this nicer', expect: 'any' },
 ];
 
-const browser = await chromium.launch();
+const browser = await launchBrowser();
 const results = [];
 for (const s of scenarios) {
   if (only.length && !only.includes(s.id)) continue;

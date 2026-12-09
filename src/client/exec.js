@@ -27,7 +27,7 @@ export async function compile(code, id, version) {
   const s = detect();
   if (s === 'function') {
     try { const f = new Function(fnSource(src, id, version))(); mark('function'); return f; }
-    catch (e) { if (!(e instanceof EvalError) && !/unsafe-eval|Trusted/i.test(String(e && e.message))) throw e; remember('blob'); }
+    catch (e) { if (!(e instanceof EvalError) && !/unsafe-eval|Trusted|sink type|content security/i.test(String(e && e.message))) throw e; remember('blob'); }
   }
   if (strategy === 'blob') {
     const url = URL.createObjectURL(new Blob([modSource(src, id, version)], { type: 'text/javascript' }));

@@ -1,7 +1,7 @@
 // Browser hardening, in real Chromium: a strict Content-Security-Policy with Trusted Types, Liquid under a path on
 // the app's own domain, a network that holds back event streams (polling takes over), session renewal, privacy
 // markers, edits that leave framework-owned DOM in place, and the owner's script-tag options.
-import { chromium } from 'playwright';
+import { launchBrowser } from './helpers.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -50,7 +50,7 @@ const app = http.createServer((req, res) => {
 });
 const APP = await new Promise((r) => app.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${app.address().port}`)));
 
-const browser = await chromium.launch();
+const browser = await launchBrowser();
 const ctx = await browser.newContext();
 const errors = [];
 let n = 0;
@@ -71,7 +71,8 @@ await t('strict CSP with Trusted Types: code loads as a module, HTML goes throug
   assert.equal(report.ok, true, JSON.stringify(report));
   assert.ok(['blob', 'server'].includes(await p.evaluate(() => window.Liquid.core.execUsed.last)), 'eval is blocked, so the change loaded as a module');
   // The first visit learns what the page allows (and may log that once); later visits stay quiet.
-  assert.deepEqual(violations.filter((v) => !/requires 'Trusted(Script|HTML)' assignment/.test(v)), []);
+  // (Chromium: "requires 'TrustedHTML' assignment"; Safari: "requires a TrustedHTML value"; Firefox: "Sink type mismatch")
+  assert.deepEqual(violations.filter((v) => !/requires 'Trusted(Script|HTML)' assignment|requires a Trusted(Script|HTML) value|sink type mismatch|trusted-types/i.test(v)), []);
   violations.length = 0;
   await p.reload(); await ready(p);
   await preview(p, 'tt2', "ctx.inject('h1', 'after', ctx.create('div', { class: 'tt-two', html: '<i>again</i>' }));", [{ type: 'js', code: 'true' }]);

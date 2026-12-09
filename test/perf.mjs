@@ -1,6 +1,6 @@
 // Performance: a change watching every row of a large table that updates 4x a second must not jank the page.
 // Usage: node test/perf.mjs [rows] [server]   (needs a Liquid server; exits 1 below 55 fps or with long tasks)
-import { chromium } from 'playwright';
+import { launchBrowser } from './helpers.mjs';
 import http from 'node:http';
 const ROWS = Number(process.argv[2] || 5000);
 const SERVER = process.argv[3] || 'http://127.0.0.1:4410';
@@ -11,7 +11,7 @@ for (let i = 0; i < ${ROWS}; i++) { const tr = document.createElement('tr'); tr.
 setInterval(() => { for (let k = 0; k < 50; k++) { const tr = rows[(Math.random()*rows.length)|0]; tr.cells[2].textContent = (Math.random()*1000).toFixed(2); tr.cells[3].textContent = (Math.random()*10-5).toFixed(1); } }, 250);
 </script></body></html>`;
 const srv = http.createServer((q, r) => { r.writeHead(200, { 'Content-Type': 'text/html' }); r.end(html); }).listen(5299);
-const b = await chromium.launch(); const p = await (await b.newContext()).newPage();
+const b = await launchBrowser(); const p = await (await b.newContext()).newPage();
 await p.goto('http://localhost:5299/');
 await p.waitForFunction(() => window.Liquid && window.Liquid.core && window.Liquid.core.state.session, null, { timeout: 15000 });
 const measure = () => p.evaluate(() => new Promise((res) => {
@@ -31,6 +31,8 @@ const snap = await p.evaluate(() => { const t0 = performance.now(); const c = wi
 const hot = await p.evaluate(() => document.querySelectorAll('tr.hot').length);
 console.log(JSON.stringify({ rows: ROWS, baseline: base, applied, withChange, hotRows: hot, snapshot: snap }, null, 1));
 await b.close(); srv.close();
-const ok = applied.ok && withChange.fps >= 55 && withChange.longTasks === 0;
-console.log(ok ? `perf ok: ${ROWS} live rows at ${withChange.fps} fps, no long tasks` : 'perf FAILED');
+// 55+ fps, or (in a browser that caps frames itself, like headless WebKit at 30) within 3 fps of the page without the change
+const target = Math.min(55, base.fps - 3);
+const ok = applied.ok && withChange.fps >= target && withChange.longTasks === 0;
+console.log(ok ? `perf ok: ${ROWS} live rows at ${withChange.fps} fps (the page alone: ${base.fps}), no long tasks` : `perf FAILED: ${withChange.fps} fps against ${target}, ${withChange.longTasks} long tasks`);
 process.exit(ok ? 0 : 1);

@@ -74,8 +74,10 @@ export function createChangeStore(db) {
     async activate(changeId, version, { title, summary, status = 'active' } = {}) {
       const v = await versionOf(changeId, version);
       if (!v) throw new Error('no such version');
-      await db.run('UPDATE changes SET current_version = ?, status = ?, enabled = 1, summary = COALESCE(?, summary), title = COALESCE(?, title), repair_attempts = CASE WHEN ? = \'active\' THEN 0 ELSE repair_attempts END, updated_at = ? WHERE id = ?',
-        version, status, summary ?? v.summary ?? null, title ?? null, status, now(), changeId);
+      const hasSchedule = Array.isArray(v.server) && v.server.some((f) => f && f.schedule) ? 1 : 0;
+      await db.run('UPDATE changes SET current_version = ?, status = ?, enabled = 1, summary = COALESCE(?, summary), title = COALESCE(?, title), repair_attempts = CASE WHEN ? = \'active\' THEN 0 ELSE repair_attempts END, has_schedule = ?, updated_at = ? WHERE id = ?',
+        version, status, summary ?? v.summary ?? null, title ?? null, status, hasSchedule, now(), changeId);
+      await db.run('DELETE FROM kv WHERE key = ?', `repair-held:${changeId}`); // a version was chosen: no repair is waiting any more
       return get(changeId);
     },
 

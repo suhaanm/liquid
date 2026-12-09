@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
+import { validateChange } from './validate.js';
 import { fileURLToPath } from 'node:url';
 import { openDb, uid, now, j, pj } from './db.js';
 import { createCluster } from './cluster.js';
@@ -83,7 +84,9 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
   const db = await openDb(cfg.database && cfg.database.url ? cfg.database : sqliteFile, { log });
   const cluster = await createCluster(db, { log });
   // A repository to clone (source.repository) gives the agent the code on servers that don't have it checked out.
-  await prepareSources(cfg, { log, every: cluster.every });
+  // It is cloned in the background: a big monorepo must not keep the server from listening (a liveness probe would
+  // restart it, and the clone would start over); requests meanwhile simply work without the code.
+  const sourcesReady = prepareSources(cfg, { log, every: cluster.every }).catch((e) => log.warn(`[liquid] could not prepare the source: ${e.message}`));
   // Both secrets are created once and shared by every server on the same database (insert-if-absent, then re-read,
   // so servers starting together agree). LIQUID_SESSION_SECRET pins the session secret explicitly.
   const serverSecret = await db.kvInit('server_secret', randomToken(32));
@@ -114,7 +117,13 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
   const providers = new Map();
   // AI settings saved in the dashboard override the config file, live: no restart, no redeploy, on every server.
   const settings = await createSettings({ db, secret: serverSecret, log, onChange: async () => { providers.clear(); await cluster.publish('settings', {}); } });
-  await settings.rekey().catch((e) => log.warn('[liquid] could not re-encrypt saved API keys:', e.message));
+  // Saved keys are re-encrypted with the first of LIQUID_SETTINGS_KEYS only when asked (LIQUID_SETTINGS_REKEY=1), once
+  // every server runs the new keys: doing it on every start would leave servers still on the old configuration (or a
+  // rollback) unable to read them.
+  if (/^(1|true|yes)$/i.test(process.env.LIQUID_SETTINGS_REKEY || '')) {
+    const n = await settings.rekey().catch((e) => { log.warn('[liquid] could not re-encrypt saved API keys:', e.message); return 0; });
+    if (n) log.log(`[liquid] re-encrypted ${n} saved setting${n === 1 ? '' : 's'} with the new settings key; the old key can be removed now`);
+  }
   cluster.on('settings', async (m, meta) => { if (!meta.local) { await settings.reload(); providers.clear(); } });
   const merged = new Map();
   const cfgFor = (project) => {
@@ -129,6 +138,9 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
     merged.set(project, { v: settings.version, cfg: out });
     return out;
   };
+  // Repositories cloned in the background (source.repository) reach projects whose settings were read meanwhile.
+  sourcesReady.then(() => { cfgCache.clear(); merged.clear(); }).catch(() => {});
+  cluster.every(Number(process.env.LIQUID_SOURCE_REFRESH_MS) || 10 * 60000, async () => { cfgCache.clear(); merged.clear(); }, 'settings cache refresh');
   const providerFor = (project) => {
     if (providerOverride) return providerOverride;
     const ai = (cfgFor(project) || cfgFor(cfg.project) || cfg).ai;
@@ -147,7 +159,7 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
     for (const set of users.values()) for (const s of set) if (!tenant || s.tenant === tenant) s.send(type, data);
   });
   const pushUser = (project, userId, type, data, tenant = null) => { cluster.publish('push', { project, userId: userId ?? null, tenant, type, data }).catch((e) => log.warn('[liquid] push failed:', e.message)); };
-  const pushChange = (c) => pushUser(c.project, c.scope === 'global' ? null : c.user_id, 'changes', { id: c.id }, c.scope === 'global' ? c.tenant : null);
+  const pushChange = (c) => pushUser(c.project, c.scope === 'global' ? null : c.user_id, 'changes', { id: c.id, scope: c.scope }, c.scope === 'global' ? c.tenant : null);
   const hasStream = (project, userId) => cluster.presence.has(project, userId);
 
   const changes = createChangeStore(db);
@@ -258,7 +270,16 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
     if (c.user_id !== u.id && !(u.owner && (!u.tenant || c.tenant === u.tenant))) throw new HttpError(404, 'No such change');
     return c;
   };
-  const clientIp = (req) => (cfg.trustProxy === false ? '' : String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.socket.remoteAddress || '';
+  // The client's address: with trustProxy (a hop count; true = 1 proxy in front), the entry the nearest trusted proxy
+  // appended to X-Forwarded-For, counted from the right. Entries further left are written by the client and can't be
+  // trusted (they would let anyone dodge per-address limits).
+  const proxyHops = cfg.trustProxy === true ? 1 : Math.max(0, Math.floor(Number(cfg.trustProxy) || 0));
+  const clientIp = (req) => {
+    const sock = req.socket.remoteAddress || '';
+    if (!proxyHops) return sock;
+    const xff = String(req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim()).filter(Boolean);
+    return (xff.length ? xff[Math.max(0, xff.length - proxyHops)] : '') || sock;
+  };
   // The address browsers use for Liquid: publicUrl, or the forwarded host and protocol, plus the base path.
   const publicBase = (req) => {
     if (cfg.publicUrl) return cfg.publicUrl;
@@ -275,7 +296,7 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
   // Readiness: the database answers and this server is not shutting down.
   r.get('/ready', async (req, res) => {
     if (!accepting) { send(res, 503, { ok: false, reason: 'shutting down' }); return undefined; }
-    try { await db.ping(); return { ok: true }; } catch (e) { send(res, 503, { ok: false, reason: 'database unavailable' }); return undefined; }
+    try { await Promise.race([db.ping(), new Promise((_, rej) => { const tm = setTimeout(() => rej(new Error('timeout')), 3000); tm.unref?.(); })]); return { ok: true }; } catch (e) { send(res, 503, { ok: false, reason: 'database unavailable' }); return undefined; }
   });
 
   r.post('/v1/session', async (req) => {
@@ -287,6 +308,9 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
     const pc = cfgFor(project);
     if (!pc) throw new HttpError(404, `Unknown project "${project}"`);
     const idc = pc.identity || {};
+    // Behind a sign-in proxy (Cloudflare Access, Google IAP, oauth2-proxy) the proxy's own token arrives in a header
+    // the page can't read; identity.header names it, and it is verified like any other token.
+    if (!body.token && idc.header) { const h = req.headers[String(idc.header).toLowerCase()]; if (typeof h === 'string' && h) body.token = h; }
     let user;
     if (body.token) {
       if (!idc.secret && !(idc.secrets || []).length && !idc.publicKey && !idc.jwksUrl) throw new HttpError(400, 'This Liquid server cannot verify user tokens: set LIQUID_SECRET (shared secret), LIQUID_JWKS_URL (your sign-in provider) or identity.publicKey.');
@@ -325,7 +349,16 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
   });
 
   // ---------- changes ----------
-  r.get('/v1/changes', async (req) => { const u = authUser(req); return { changes: await changes.listForUser(u.project, u.id, u.tenant) }; });
+  // The page-load list carries an ETag: browsers revalidate with If-None-Match and get a 304 when nothing changed.
+  r.get('/v1/changes', async (req, res) => {
+    const u = authUser(req);
+    const body = JSON.stringify({ changes: await changes.listForUser(u.project, u.id, u.tenant) });
+    const etag = `W/"${crypto.createHash('sha1').update(body).digest('base64url').slice(0, 27)}"`;
+    res.setHeader('ETag', etag); res.setHeader('Cache-Control', 'private, no-cache');
+    if (req.headers['if-none-match'] === etag) { res.statusCode = 304; res.end(); return undefined; }
+    send(res, 200, body, { 'Content-Type': 'application/json; charset=utf-8' });
+    return undefined;
+  });
 
   r.patch('/v1/changes/:id', async (req, res, { params }) => {
     const u = authUser(req); const body = await readJson(req);
@@ -396,30 +429,54 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
   r.post('/v1/changes/:id/health', async (req, res, { params }) => {
     const u = authUser(req); const body = await readJson(req);
     limit(`h:${u.project}:${u.id}`, cfg.limits.healthReportsPerMinutePerUser);
-    const c = await visibleChange(u, params.id);
+    return health(u, params.id, body, req);
+  });
+  // All the health reports of one page view in one request (up to 50).
+  r.post('/v1/health', async (req) => {
+    const u = authUser(req); const body = await readJson(req);
+    const reports = Array.isArray(body.reports) ? body.reports.slice(0, 50) : [];
+    limit(`h:${u.project}:${u.id}`, cfg.limits.healthReportsPerMinutePerUser);
+    const results = [];
+    for (const rep of reports) {
+      if (!rep || typeof rep.id !== 'string') { results.push({ ok: false }); continue; }
+      try { results.push(await health(u, rep.id, rep, req)); } catch (e) { results.push({ ok: false, error: e.message }); }
+    }
+    return { ok: true, results };
+  });
+  async function health(u, id, body, req) {
+    const c = await visibleChange(u, id);
+    // A repair waiting for an owner's review: the change stays as it is until an owner picks a version.
+    const held = c.scope === 'global' && Number(await db.kvGet(`repair-held:${c.id}`)) > (c.current_version || 0);
     const status = ['ok', 'broken', 'crashed'].includes(body.status) ? body.status : 'ok';
     const version = Number(body.version) || c.current_version;
     if (version !== c.current_version) return { ok: true, stale: true };
+    if (held && status !== 'ok') return { ok: true, held: true };
     if (status === 'ok') {
       // A healthy page view only records anything when it changes the picture, so busy apps don't write a row per view.
       const fresh = c.last_ok_at && now() - c.last_ok_at < 10 * 60000 && !['broken', 'needs-attention'].includes(c.status);
       if (fresh) return { ok: true };
       await db.run('INSERT INTO health (change_id, version, user_id, status, details, url, at) VALUES (?, ?, ?, ?, ?, ?, ?)', c.id, version, u.id, status, null, String(body.url || '').slice(0, 500), now());
       const fields = { last_ok_at: now(), last_url: String(body.url || '').slice(0, 500) };
-      if (['broken', 'needs-attention'].includes(c.status)) { fields.status = 'active'; }
+      if (['broken', 'needs-attention'].includes(c.status) && !held) { fields.status = 'active'; }
       await changes.update(c.id, fields);
       if (fields.status) pushChange(c);
       return { ok: true };
     }
-    await db.run('INSERT INTO health (change_id, version, user_id, status, details, url, at) VALUES (?, ?, ?, ?, ?, ?, ?)', c.id, version, u.id, status, j({ missing: body.missing, errors: body.errors }), String(body.url || '').slice(0, 500), now());
+    // Many browsers report the same breakage at once (a change for everyone after an app release): one row and one
+    // snapshot per change every 15 seconds is plenty.
+    const quiet = (brokenSeen.get(c.id) || 0) > now() - 15000;
+    if (quiet && (c.status === 'repairing' || c.status === 'needs-attention')) return { ok: true };
+    brokenSeen.set(c.id, now()); if (brokenSeen.size > 5000) brokenSeen.delete(brokenSeen.keys().next().value);
+    if (!quiet) await db.run('INSERT INTO health (change_id, version, user_id, status, details, url, at) VALUES (?, ?, ?, ?, ?, ?, ?)', c.id, version, u.id, status, j({ missing: body.missing, errors: body.errors }), String(body.url || '').slice(0, 500), now());
     const context = { url: body.url, route: body.route, title: body.title, snapshot: body.snapshot, frameworks: body.frameworks, endpoints: body.endpoints, viewport: body.viewport, language: body.language };
     if (status === 'broken' && body.snapshot && Array.isArray(body.missing) && body.missing.length) {
       // Ignore reports where the "missing" anchors are in fact present in the snapshot (they loaded late).
       const dom = pageDom(body.snapshot);
       if (body.missing.every((a) => dom.count(a.selector, a.text) > 0)) return { ok: true, ignored: 'anchors present in snapshot' };
     }
-    if (body.snapshot) await db.run('INSERT INTO snapshots (change_id, url, context, at) VALUES (?, ?, ?, ?) ON CONFLICT (change_id) DO UPDATE SET url = excluded.url, context = excluded.context, at = excluded.at', c.id, body.url || '', j(redactorFor(c.project).context(context)), now());
+    if (body.snapshot && !quiet) await db.run('INSERT INTO snapshots (change_id, url, context, at) VALUES (?, ?, ?, ?) ON CONFLICT (change_id) DO UPDATE SET url = excluded.url, context = excluded.context, at = excluded.at', c.id, body.url || '', j(redactorFor(c.project).context(context)), now());
     if (c.status === 'repairing') return { ok: true, repairing: true };
+    if (held) return { ok: true, held: true };
     const pc = cfgFor(u.project);
     const details = status === 'crashed' ? (body.errors || []).map((e) => `${e.message}${e.stack ? `\n${e.stack}` : ''}`).join('\n') || 'it threw an error' : `missing: ${(body.missing || []).map((a) => `${a.selector}${a.text ? ` containing "${a.text}"` : ''}${a.description ? ` (${a.description})` : ''}`).join(', ')}`;
     const maxAttempts = pc.repair.maxAttempts || 2;
@@ -430,16 +487,17 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
       // only one repair at a time, even when many browsers report the same breakage at once
       if (!(await db.claim(`repair:${c.id}:${Math.floor(now() / 60000)}`, cluster.id))) return { ok: true, repairing: true };
       const reporter = (await userRow(u.project, u.id)) || { id: u.id, name: u.id };
-      await runs.startRepair({ change: c, reporter, context, reason: status === 'crashed' ? 'it crashed with an error' : 'elements it relies on are missing from the page', details });
+      await runs.startRepair({ change: c, reporter, context, reason: status === 'crashed' ? 'it crashed with an error' : 'elements it relies on are missing from the page', details, reporterOwner: !!u.owner });
       pushChange(c);
       return { ok: true, repairing: true };
     }
     const status2 = (c.repair_attempts || 0) >= maxAttempts || repairsToday >= (pc.repair.maxPerChangePerDay ?? 6) ? 'needs-attention' : 'broken';
+    if (status2 === c.status) return { ok: true }; // nothing new: no write, and no push to every browser
     await changes.update(c.id, { status: status2 });
-    if (status2 === 'needs-attention' && c.status !== 'needs-attention') alert(u.project, 'needs-attention', { text: `“${c.title}” stopped fitting the app and could not be repaired automatically`, changeId: c.id, url: `${publicBase(req)}/dashboard#/changes/${c.id}` }).catch(() => {});
+    if (status2 === 'needs-attention') alert(u.project, 'needs-attention', { text: `“${c.title}” stopped fitting the app and could not be repaired automatically`, changeId: c.id, url: `${publicBase(req)}/dashboard#/changes/${c.id}` }).catch(() => {});
     pushChange(c);
     return { ok: true };
-  });
+  }
 
   // ---------- runs ----------
   r.post('/v1/runs', async (req) => {
@@ -449,9 +507,14 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
     if (!prompt) throw new HttpError(400, 'Describe the change you want');
     if (prompt.length > 4000) throw new HttpError(400, 'That request is too long (4000 characters max)');
     const pc = cfgFor(u.project);
+    if (!accepting) throw new HttpError(503, 'This Liquid server is restarting; try again in a moment.', { expected: true, headers: { 'Retry-After': '3' } });
     const active = await runs.activeFor(u.project, u.id);
     if (active.some((x) => ['queued', 'running', 'waiting'].includes(x.status))) throw new HttpError(409, 'You already have a request in progress. Wait for it or cancel it first.');
     if (!u.owner && pc.ai.budgetPerUserPerDayUsd && (await runs.spentToday(u.project, u.id)) >= pc.ai.budgetPerUserPerDayUsd) throw new HttpError(429, 'You have reached today\'s limit for changes. Try again tomorrow.');
+    // Guests (signed-out visitors) pick their own ids, so they share one daily budget instead of one each.
+    const rowNow = (await userRow(u.project, u.id)) || {};
+    if (!u.owner && (rowNow.anonymous || String(u.id).startsWith('anon:')) && pc.ai.budgetGuestsPerDayUsd != null && (await runs.spentTodayGuests(u.project)) >= Number(pc.ai.budgetGuestsPerDayUsd)) throw new HttpError(429, 'Guests have reached today\'s limit for changes. Sign in, or try again tomorrow.');
+    if (runs.queued(u.project) >= (Number(pc.ai.maxQueued) || 200)) throw new HttpError(503, 'Liquid is very busy right now. Try again in a minute.', { expected: true, headers: { 'Retry-After': '30' } });
     if (pc.ai.budgetPerProjectPerDayUsd && (await runs.spentTodayProject(u.project)) >= pc.ai.budgetPerProjectPerDayUsd) { alert(u.project, 'budget', { text: `Today's AI limit for the app ($${pc.ai.budgetPerProjectPerDayUsd}) is used up; new requests wait until tomorrow` }).catch(() => {}); throw new HttpError(429, 'This app has reached today\'s limit for changes. Try again tomorrow.'); }
     let changeId = null;
     if (body.changeId) { const c = await visibleChange(u, String(body.changeId), { write: true }); changeId = c.id; }
@@ -586,12 +649,15 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
     const users = streams.get(u.project);
     if (!users.has(u.id)) users.set(u.id, new Set());
     users.get(u.id).add(stream);
-    await cluster.presence.add(u.project, u.id).catch(() => {});
+    // Set before anything is awaited: a browser that leaves while the database is slow must not leave the stream behind.
+    let added = null;
     stream.onclose = () => {
       const set = users.get(u.id); if (set) { set.delete(stream); if (!set.size) users.delete(u.id); }
       if (!users.size) streams.delete(u.project);
-      cluster.presence.remove(u.project, u.id).catch(() => {});
+      Promise.resolve(added).then(() => cluster.presence.remove(u.project, u.id)).catch(() => {});
     };
+    added = cluster.presence.add(u.project, u.id).catch(() => {});
+    await added;
     return undefined;
   });
 
@@ -704,6 +770,69 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
     pushChange(g);
     return { ok: true, change: await changes.serialize(g) };
   });
+  // ---------- moving changes between installs (staging → production) ----------
+  // Export: the project's changes for everyone, each at its current version. Import: idempotent; a change already
+  // imported (same origin and id) gets a new version only when its content differs. Admin token only.
+  r.get('/v1/admin/project/export', async (req, res, { url }) => {
+    const a = authAdmin(req, url);
+    if (!a.admin) throw new HttpError(403, 'Exporting a project needs the admin token');
+    const rows = await db.all("SELECT * FROM changes WHERE project = ? AND scope = 'global' AND status != 'draft' AND current_version IS NOT NULL ORDER BY created_at", a.project);
+    const out = [];
+    for (const c of rows) {
+      const v = await changes.versionOf(c.id, c.current_version);
+      if (!v) continue;
+      out.push({ id: c.id, title: c.title, summary: c.summary, intent: c.intent, tenant: c.tenant, enabled: !!c.enabled, version: { css: v.css, js: v.js, routes: v.routes, anchors: v.anchors, checks: v.checks, server: v.server } });
+    }
+    await audit(a, 'project.export', null, { changes: out.length });
+    // a stable id for this install, so importing the same export twice (or a newer one) updates instead of duplicating
+    const origin = `${await db.kvInit('install_id', uid('ins_'))}:${a.project}`;
+    return { liquid: VERSION, project: a.project, origin, exportedAt: new Date().toISOString(), changes: out };
+  });
+  r.post('/v1/admin/project/import', async (req, res, { url }) => {
+    const a = authAdmin(req, url);
+    if (!a.admin) throw new HttpError(403, 'Importing into a project needs the admin token');
+    const body = await readJson(req, 20 * 1024 * 1024);
+    const list = Array.isArray(body.changes) ? body.changes : [];
+    const origin = String(body.origin || body.project || 'import').slice(0, 100);
+    const pc = cfgFor(a.project);
+    const result = { created: 0, updated: 0, unchanged: 0, rejected: [] };
+    for (const item of list.slice(0, 2000)) {
+      const { change, errors } = validateChange({ title: item.title, summary: item.summary, ...(item.version || {}) }, { allowServer: !!(pc.functions && pc.functions.enabled !== false), allowHosts: (pc.runtime && pc.runtime.allowHosts) || [], pageOrigin: null });
+      if (errors.length) { result.rejected.push({ id: item.id, title: item.title, errors: errors.slice(0, 5) }); continue; }
+      const key = `import:${a.project}:${origin}:${String(item.id || item.title).slice(0, 120)}`;
+      const existing = await db.kvGet(key);
+      const cur = existing ? await changes.get(existing) : null;
+      if (cur) {
+        const v = await changes.versionOf(cur.id, cur.current_version);
+        const same = v && JSON.stringify([v.css, v.js, v.routes, v.anchors, v.checks, v.server]) === JSON.stringify([change.css, change.js, change.routes, change.anchors, change.checks, change.server]);
+        if (same) { result.unchanged++; continue; }
+        const saved = await changes.saveProposal({ project: a.project, userId: cur.user_id, changeId: cur.id, change, reason: `imported from ${origin}`, runId: null, intent: item.intent || '' });
+        await changes.activate(cur.id, saved.version);
+        result.updated++; pushChange(cur); continue;
+      }
+      const saved = await changes.saveProposal({ project: a.project, userId: 'import', change, reason: `imported from ${origin}`, runId: null, intent: item.intent || '', tenant: item.tenant || null });
+      await db.run("UPDATE changes SET scope = 'global', tenant = ? WHERE id = ?", a.tenant || item.tenant || null, saved.id);
+      const c = await changes.activate(saved.id, saved.version);
+      if (item.enabled === false) await changes.update(saved.id, { enabled: 0 });
+      await db.kvSet(key, saved.id);
+      result.created++; pushChange(c);
+    }
+    await functions.scheduleAll().catch(() => {});
+    await audit(a, 'project.import', null, { origin, ...result, rejected: result.rejected.length });
+    return result;
+  });
+
+  r.post('/v1/admin/changes/:id/activate', async (req, res, { params, url }) => {
+    const a = authAdmin(req, url); const c = await adminChange(a, params.id); const body = await readJson(req);
+    const version = Number(body.version);
+    if (!(await changes.versionOf(c.id, version))) throw new HttpError(404, 'No such version');
+    await changes.activate(c.id, version);
+    await db.run('DELETE FROM kv WHERE key = ?', `repair-held:${c.id}`);
+    await functions.schedule(c.id);
+    await audit(a, 'change.activate', c.id, { version });
+    pushChange(c);
+    return { ok: true };
+  });
   r.post('/v1/admin/changes/:id/promote', async (req, res, { params, url }) => {
     const a = authAdmin(req, url); const c = await adminChange(a, params.id);
     const out = await promoter.start(c.id);
@@ -715,7 +844,7 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
     const snap = await db.get('SELECT * FROM snapshots WHERE change_id = ?', c.id);
     if (!snap) throw new HttpError(400, 'No page snapshot recorded for this change yet; it is captured when the change breaks in someone\'s browser');
     await changes.update(c.id, { repair_attempts: 0 });
-    const run = await runs.startRepair({ change: await changes.get(c.id), reporter: (await userRow(c.project, c.user_id)) || { id: c.user_id, name: c.user_id }, context: pj(snap.context, {}), reason: 'the owner asked for a repair', details: 'Re-check every selector against the current page and fix anything that no longer matches.' });
+    const run = await runs.startRepair({ change: await changes.get(c.id), reporter: (await userRow(c.project, c.user_id)) || { id: c.user_id, name: c.user_id }, context: pj(snap.context, {}), reason: 'the owner asked for a repair', details: 'Re-check every selector against the current page and fix anything that no longer matches.', reporterOwner: true });
     await audit(a, 'change.repair', c.id, { runId: run.id });
     return { ok: true, runId: run.id };
   });
@@ -974,7 +1103,8 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
     const p = (async () => {
       try {
         const result = await fn();
-        await db.run("UPDATE jobs SET status = 'done', result = ?, finished_at = ? WHERE id = ? AND status = 'running'", JSON.stringify(result ?? null), now(), id);
+        // A job marked interrupted by another server during a database outage still records its real result.
+        await db.run("UPDATE jobs SET status = 'done', result = ?, error = NULL, finished_at = ? WHERE id = ? AND (status = 'running' OR (status = 'error' AND error LIKE 'Interrupted%'))", JSON.stringify(result ?? null), now(), id);
       } catch (e) {
         await db.run("UPDATE jobs SET status = 'error', error = ?, finished_at = ? WHERE id = ? AND status = 'running'", String((e && e.message) || e).slice(0, 2000), now(), id).catch(() => {});
       }
@@ -1094,6 +1224,8 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
     res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(await metrics.render());
   }
+  const signinWarned = new Map();
+  const brokenSeen = new Map();
   const handler = async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     // Served under a prefix (/liquid…) by the app's own proxy, or at the root; both work.
@@ -1154,7 +1286,13 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
       if (out !== undefined && !res.headersSent) send(res, res.statusCode && res.statusCode !== 200 ? res.statusCode : 200, out);
     } catch (e) {
       const status = e.status || 500;
-      if (status >= 500) { if (log.json && log.event) log.event('error', 'request failed', { method: req.method, path: pathname, requestId: rid, error: String((e && e.stack) || e) }); else log.error('[liquid]', req.method, pathname, `(request ${rid})`, e); }
+      // Rejected sign-ins are worth seeing on the server (a wrong issuer, audience or key), at most once a minute per reason.
+      if (status === 401 && route === '/v1/session' && e instanceof HttpError) {
+        const why = String(e.message).slice(0, 300); const t0 = Date.now();
+        if (!(signinWarned.get(why) > t0 - 60000)) { signinWarned.set(why, t0); if (signinWarned.size > 200) signinWarned.delete(signinWarned.keys().next().value); log.warn(`[liquid] sign-in rejected: ${why}`); }
+      }
+      if (e instanceof HttpError && e.data && e.data.headers) for (const [k, v] of Object.entries(e.data.headers)) res.setHeader(k, v);
+      if (status >= 500 && !(e instanceof HttpError && e.data && e.data.expected)) { if (log.json && log.event) log.event('error', 'request failed', { method: req.method, path: pathname, requestId: rid, error: String((e && e.stack) || e) }); else log.error('[liquid]', req.method, pathname, `(request ${rid})`, e); }
       if (!res.headersSent) send(res, status, { error: status >= 500 && !(e instanceof HttpError) ? 'Server error' : e.message || 'Server error', ...(status >= 500 ? { requestId: rid } : {}) });
       else try { res.end(); } catch (_) {}
     }
@@ -1169,7 +1307,7 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
   const sockets = new Set();
   server.on('connection', (s) => { sockets.add(s); s.on('close', () => sockets.delete(s)); });
   return {
-    server, handler, db, cluster, runs, changes, functions, promoter, adminToken, cfgFor, pushUser, data, settings, providerFor, retention,
+    server, handler, db, cluster, runs, changes, functions, promoter, adminToken, cfgFor, pushUser, data, settings, providerFor, retention, sourcesReady,
     get provider() { return providerFor(cfg.project); },
     get accepting() { return accepting; },
     listen(port = cfg.port, host = cfg.host) {
@@ -1190,7 +1328,7 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
     },
     // Graceful: report not-ready, give the load balancer a moment to notice (LIQUID_SHUTDOWN_DELAY_MS), let requests
     // in flight finish (up to LIQUID_SHUTDOWN_TIMEOUT_MS), stop runs and record why, then close everything.
-    async close({ delayMs = Number(process.env.LIQUID_SHUTDOWN_DELAY_MS) || 0, timeoutMs = Number(process.env.LIQUID_SHUTDOWN_TIMEOUT_MS) || 10000 } = {}) {
+    async close({ delayMs = Number(process.env.LIQUID_SHUTDOWN_DELAY_MS) || 0, timeoutMs = Number(process.env.LIQUID_SHUTDOWN_TIMEOUT_MS) || 10000, runDrainMs = process.env.LIQUID_RUN_DRAIN_MS != null ? Number(process.env.LIQUID_RUN_DRAIN_MS) : (db.shared ? 20000 : 0) } = {}) {
       if (!accepting) return;
       accepting = false;
       if (delayMs) await new Promise((r2) => setTimeout(r2, delayMs));
@@ -1198,6 +1336,9 @@ export async function createLiquidServer(cfg, { log = console, provider: provide
       for (const users of streams.values()) for (const set of users.values()) for (const s of set) s.close();
       const closed = new Promise((r2) => server.close(() => r2()));
       if (server.closeIdleConnections) server.closeIdleConnections();
+      // Requests already running get time to finish (their browsers follow them from another server); only what is
+      // still going after LIQUID_RUN_DRAIN_MS is stopped. A single server (SQLite) has no one to hand over to.
+      await runs.drain(runDrainMs);
       await runs.stopAll();
       if (runningJobs.size) await db.run("UPDATE jobs SET status = 'error', error = 'Interrupted: the Liquid server restarted', finished_at = ? WHERE status = 'running' AND instance_id = ?", now(), cluster.id).catch(() => {});
       let timer; await Promise.race([closed, new Promise((r2) => { timer = setTimeout(r2, timeoutMs); timer.unref(); })]); clearTimeout(timer);

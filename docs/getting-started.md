@@ -60,6 +60,11 @@ The edit itself is a single script tag, so you can also add it by hand to any HT
 <script src="http://localhost:4400/liquid.js" data-project="my-app" async></script>
 ```
 
+`async` never slows your page down. Changes a person kept come from a cache and apply as soon as the script runs; on a
+slow network an `async` script can run after the first paint, so the page may show its original look for a moment. To
+avoid that, put the tag in `<head>` without `async` (it is small, and the widget itself is built later, when the
+browser is idle).
+
 ## 3. Run it
 
 ```bash
@@ -98,6 +103,9 @@ the package in your app and use an adapter:
 ```bash
 npm install useliquid
 ```
+
+In a front-end project, `npm install useliquid --omit=optional` leaves out the Claude Code binary the server can use
+(the largest part of the package's dependencies). Every entry point ships TypeScript types.
 
 ```jsx
 // React (Vite, CRA, Remix…)

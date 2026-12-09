@@ -3,6 +3,7 @@ import { z } from 'zod';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
+import { Worker } from 'node:worker_threads';
 import { pageDom } from './pagedom.js';
 import { formatReport } from './prompt.js';
 
@@ -87,7 +88,7 @@ export function makeTools(run, deps) {
       description: 'Read the full code of one of the person\'s existing changes by title or id.',
       shape: { id: z.string().describe('change id or exact title') },
       handler: async ({ id }) => {
-        const c = deps.getChangeCode(id);
+        const c = await deps.getChangeCode(id);
         return c ? JSON.stringify(c, null, 1).slice(0, 20000) : `No change "${id}". Their changes: ${deps.existing.map((x) => x.title).join(', ') || 'none'}`;
       },
     },
@@ -166,10 +167,14 @@ export function makeTools(run, deps) {
 }
 
 // Read-only source tools for providers without built-in file tools (the Messages API provider).
-const SECRET_FILE = /(^|\/)(\.env[^/]*|.*\.pem|.*\.key|id_rsa[^/]*|\.npmrc|\.netrc|credentials[^/]*|secrets?[^/]*|.*\.p12|.*\.sqlite3?|.*\.db)$/i;
+// Files that commonly hold credentials, across stacks: env files, keys and keystores, cloud and CI credentials,
+// framework secret configs (Rails, .NET, Azure Functions, Cloudflare, WordPress, Terraform state), databases.
+const SECRET_FILE = /(^|\/)(\.env[^/]*|\.envrc|.*\.pem|.*\.key|.*\.p8|id_(rsa|dsa|ecdsa|ed25519)[^/]*|\.npmrc|\.yarnrc\.yml|\.netrc|\.pgpass|\.pypirc|\.git-credentials|\.htpasswd|\.dockercfg|\.vault-token|\.boto|\.s3cfg|credentials(\.[^/]*)?|secrets?(\.[^/]*)?|.*\.p12|.*\.pfx|.*\.jks|.*\.keystore|.*\.kdbx|.*\.ovpn|.*\.sqlite3?|.*\.db|.*\.tfstate(\.backup)?|.*\.tfvars(\.json)?|\.dev\.vars|wp-config\.php|database\.ya?ml|master\.key|appsettings(\.[^/]*)?\.json|local\.settings\.json|.*service[-_]?account[^/]*\.json|serviceAccountKey[^/]*\.json|firebase-adminsdk[^/]*\.json|kubeconfig[^/]*)$/i;
+// Folders that only hold credentials or repository internals.
+const SECRET_DIR = /(^|\/)(\.git|\.ssh|\.gnupg|\.aws|\.kube|\.docker|\.liquid)(\/|$)/;
 const SKIP_DIR = /(^|\/)(node_modules|\.git|\.next|dist|build|\.venv|venv|__pycache__|\.liquid|coverage|\.turbo|\.cache)(\/|$)/;
 
-export function isSecretPath(p) { return SECRET_FILE.test(p) || /(^|\/)\.liquid(\/|$)/.test(p); }
+export function isSecretPath(p) { return SECRET_FILE.test(p) || SECRET_DIR.test(p); }
 
 // Paths with forward slashes on every platform, so the secret and folder rules hold on Windows too.
 const posix = (p) => p.split(path.sep).join('/');
@@ -186,6 +191,7 @@ export function safeResolve(root, p) {
 // from a walk that skips dependency and build folders. Secret files are never listed. Cached briefly per folder,
 // read without blocking the server, and complete up to 200,000 files.
 const MAX_FILES = 200000;
+const READ_MAX_CHARS = 40000;
 const LIST_TTL_MS = 30000;
 const lists = new Map();
 const yieldNow = () => new Promise((r) => setImmediate(r));
@@ -227,9 +233,27 @@ function hasRipgrep() {
   if (rgOk !== null) return Promise.resolve(rgOk);
   return new Promise((resolve) => execFile('rg', ['--version'], { timeout: 5000, windowsHide: true }, (err) => resolve((rgOk = !err))));
 }
-function ripgrep(root, pattern, glob, max) {
+export function searchInWorker(root, files, pattern, max, budgetMs) {
   return new Promise((resolve) => {
-    const args = ['--line-number', '--no-heading', '--color', 'never', '--ignore-case', '--hidden', '--max-columns', '400', '--max-filesize', '1M', '--max-count', '50'];
+    const lines = []; let settled = false;
+    const w = new Worker(new URL('./search-worker.js', import.meta.url), { workerData: { root, files, pattern, max }, resourceLimits: { maxOldGenerationSizeMb: 256 } });
+    const end = (partial) => { if (settled) return; settled = true; clearTimeout(timer); w.terminate().catch(() => {}); resolve({ lines: lines.slice(0, max), partial }); };
+    const timer = setTimeout(() => end(true), budgetMs);
+    w.on('message', (m) => { if (m.lines) lines.push(...m.lines); if (m.done) end(false); });
+    w.on('error', () => end(true));
+    w.on('exit', () => end(true));
+  });
+}
+
+async function ripgrep(root, pattern, glob, max) {
+  const r = await ripgrepOnce(root, pattern, glob, max, false);
+  // 2 with nothing found: a pattern the default engine can't read (look-around, backreferences); PCRE2 can, when the
+  // build has it.
+  return r && r.unreadable ? ripgrepOnce(root, pattern, glob, max, true).then((p) => (p && !p.unreadable ? p : null)) : r;
+}
+function ripgrepOnce(root, pattern, glob, max, pcre2) {
+  return new Promise((resolve) => {
+    const args = [...(pcre2 ? ['--pcre2'] : []), '--line-number', '--no-heading', '--color', 'never', '--ignore-case', '--hidden', '--max-columns', '400', '--max-filesize', '1M', '--max-count', '50'];
     for (const d of ['node_modules', '.git', '.next', 'dist', 'build', '.venv', 'venv', '__pycache__', '.liquid', 'coverage', '.turbo', '.cache']) args.push('-g', `!**/${d}/**`);
     if (glob) args.push('-g', glob);
     args.push('-e', pattern, '--', '.');
@@ -249,8 +273,7 @@ function ripgrep(root, pattern, glob, max) {
     });
     p.stderr.on('data', (d) => { err += d; });
     p.on('error', () => { clearTimeout(timer); finish(null); });
-    // 1 = no matches; 2 with nothing found = a pattern ripgrep can't read (it has no look-around): use the JS search
-    p.on('close', (code) => { clearTimeout(timer); finish(code === 2 && !out.length ? null : { lines: out }); });
+    p.on('close', (code) => { clearTimeout(timer); finish(code === 2 && !out.length ? { lines: out, unreadable: true } : { lines: out }); });
   });
 }
 
@@ -289,7 +312,10 @@ export function codeTools(root) {
         if (st.size > 2_000_000) return 'File is too large to read.';
         const lines = (await fs.promises.readFile(abs, 'utf8')).split('\n');
         const start = Math.max(0, (offset || 1) - 1); const end = Math.min(lines.length, start + (limit || 400));
-        return lines.slice(start, end).map((l, i) => `${String(start + i + 1).padStart(5)}  ${l}`).join('\n') + (end < lines.length ? `\n… ${lines.length - end} more lines` : '');
+        // Bounded in characters too: one minified line can be megabytes.
+        let out = ''; let i = start;
+        for (; i < end && out.length < READ_MAX_CHARS; i++) { const l = lines[i]; out += `${String(i + 1).padStart(5)}  ${l.length > 2000 ? `${l.slice(0, 2000)}… (${l.length - 2000} more characters on this line)` : l}\n`; }
+        return out.replace(/\n$/, '') + (i < lines.length ? `\n… ${lines.length - i} more lines (continue with offset ${i + 1})` : '');
       },
     },
     {
@@ -297,26 +323,18 @@ export function codeTools(root) {
       description: 'Search project files for a regular expression (case-insensitive). Returns matching lines with file and line number. Pass a glob to narrow it on large codebases.',
       shape: { pattern: z.string(), glob: z.string().optional() },
       handler: async ({ pattern, glob }) => {
-        let re; let whole; try { re = new RegExp(pattern, 'i'); whole = new RegExp(pattern, 'im'); } catch (e) { return `Bad regex: ${e.message}`; }
+        try { new RegExp(pattern, 'i'); } catch (e) { return `Bad regex: ${e.message}`; }
         const MAX = 200;
         if (await hasRipgrep()) {
           const r = await ripgrep(root, pattern, glob, MAX);
           if (r) return r.lines.length ? r.lines.join('\n') + (r.partial ? '\n… (stopped after 15 seconds; narrow it with a glob)' : '') : 'No matches.';
         }
-        // Without ripgrep: read files a few at a time, giving the server room between them, for up to 15 seconds.
+        // Without ripgrep (or for a pattern it can't read): search in a worker thread, stopped after 15 seconds, so no
+        // pattern or file can stall the server.
         const g = glob ? globToRegex(glob) : null;
-        const out = []; const deadline = Date.now() + 15000; let partial = false; let n = 0;
-        for (const f of await listFiles(root)) {
-          if (g && !g.test(f)) continue;
-          if (/\.(png|jpe?g|gif|webp|ico|svg|woff2?|ttf|eot|mp[34]|webm|zip|gz|tgz|pdf|lock|map|wasm|bin|exe|dll|so|dylib|jar|class)$/i.test(f)) continue;
-          if (++n % 25 === 0) { await yieldNow(); if (Date.now() > deadline) { partial = true; break; } }
-          let text; try { const abs = path.join(root, f); const st = await fs.promises.stat(abs); if (st.size > 1_000_000) continue; text = await fs.promises.readFile(abs, 'utf8'); } catch (_) { continue; }
-          if (!whole.test(text)) continue; // ^ and $ per line, as in the line search below
-          const lines = text.split('\n');
-          for (let i = 0; i < lines.length && out.length < MAX; i++) if (re.test(lines[i])) out.push(`${f}:${i + 1}: ${lines[i].trim().slice(0, 200)}`);
-          if (out.length >= MAX) break;
-        }
-        return out.length ? out.join('\n') + (partial ? '\n… (stopped after 15 seconds; narrow it with a glob)' : '') : partial ? 'No matches in the files searched within 15 seconds; narrow it with a glob.' : 'No matches.';
+        const files = (await listFiles(root)).filter((f) => !g || g.test(f));
+        const { lines: out, partial } = await searchInWorker(root, files, pattern, MAX, 15000);
+        return out.length ? out.join('\n') + (partial ? '\n… (stopped after 15 seconds; narrow it with a glob or simplify the pattern)' : '') : partial ? 'No matches in the files searched within 15 seconds; narrow it with a glob or simplify the pattern.' : 'No matches.';
       },
     },
   ];

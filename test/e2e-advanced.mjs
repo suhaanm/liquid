@@ -2,7 +2,7 @@
 // an app update (vanilla DEMO_VERSION=2), promote to code on a git repo, and the zero-setup proxy.
 // Needs: a mock Liquid server started from demos/ (default :4410; pass another as the first argument),
 // ADMIN_TOKEN for it, vanilla on :5101 and streamlit on :5110.
-import { chromium } from 'playwright';
+import { launchBrowser } from './helpers.mjs';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -19,7 +19,7 @@ const ADMIN = process.env.ADMIN_TOKEN;
 let passed = 0; let failed = 0;
 async function step(name, fn) { const t0 = Date.now(); try { await fn(); passed++; console.log(`  ✓ ${name} (${Date.now() - t0}ms)`); } catch (e) { failed++; console.log(`  ✕ ${name}\n      ${String(e.message).split('\n').slice(0, 5).join('\n      ')}`); } }
 const admin = (p, project, opts = {}) => fetch(`${SERVER}${p}${p.includes('?') ? '&' : '?'}project=${project}`, { ...opts, headers: { Authorization: `Bearer ${ADMIN}`, 'Content-Type': 'application/json' } }).then(async (r) => { const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); return j; });
-const browser = await chromium.launch();
+const browser = await launchBrowser();
 async function user(id, extra = {}) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
   await ctx.addInitScript(({ server, id, extra }) => { window.liquidSettings = { server, user: { id, name: id, email: `${id}@example.test` }, ...extra }; }, { server: SERVER, id, extra });
@@ -113,15 +113,28 @@ await step('liquid check flags changes an app update breaks (v2)', async () => {
   assert.ok(cli.data.results.some((x) => x.status === 'broken'), cli.out);
 });
 
-await step('the app updates; the change breaks; Liquid repairs it live in the browser', async () => {
+await step('the app updates; the change for everyone breaks; Liquid repairs it, and the repair waits for an owner', async () => {
   await jo.page.goto('http://localhost:5101/orders'); await ready(jo.page);
   assert.equal(await jo.page.locator('.sales-grid__table').count(), 1, 'running v2 markup');
-  await W(jo.page, '[data-el=toast]:has-text("Repaired")').first().waitFor({ timeout: 30000 });
-  await jo.page.locator('tr.lq-big').first().waitFor({ timeout: 8000 });
-  const ch = (await admin('/v1/admin/changes', 'vanilla')).changes.find((c) => c.scope === 'global');
+  // jo is not an owner: the repaired version is saved for review, not applied to everyone behind the owners' backs
+  let ch; let detail;
+  for (let i = 0; i < 120; i++) {
+    ch = (await admin('/v1/admin/changes', 'vanilla')).changes.find((c) => c.scope === 'global');
+    detail = await admin(`/v1/admin/changes/${ch.id}`, 'vanilla');
+    if (ch.status === 'needs-attention' && detail.versions.some((v) => /repaired/.test(v.reason || ''))) break;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  assert.equal(ch.status, 'needs-attention');
+  const repaired = detail.versions.find((v) => /repaired/.test(v.reason || ''));
+  assert.ok(repaired && repaired.version >= 2, JSON.stringify(detail.versions.map((v) => [v.version, v.reason])));
+  assert.equal(ch.version.version, 1, 'everyone still runs the current version');
+  // the owner looks at it and uses it; jo's page picks it up
+  const res = await fetch(`${SERVER}/v1/admin/changes/${ch.id}/activate?project=vanilla`, { method: 'POST', headers: { Authorization: `Bearer ${ADMIN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ version: repaired.version }) });
+  assert.equal(res.status, 200);
+  await jo.page.reload(); await ready(jo.page);
+  await jo.page.locator('tr.lq-big').first().waitFor({ timeout: 10000 });
+  ch = (await admin('/v1/admin/changes', 'vanilla')).changes.find((c) => c.scope === 'global');
   assert.equal(ch.status, 'active'); assert.ok(ch.version.version >= 2);
-  const detail = await admin(`/v1/admin/changes/${ch.id}`, 'vanilla');
-  assert.match(detail.versions[0].reason, /repaired/);
 });
 
 await step('liquid check passes on v2 after the repair', async () => {

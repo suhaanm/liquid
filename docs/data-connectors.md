@@ -40,8 +40,11 @@ functions and the agent itself:
 - **Raw SQL** (`ctx.db('store').sql('SELECT … WHERE x = $1', [v])`) must be one `SELECT`, is parsed and
   checked against the same allowlists (aliases, CTEs, subqueries, `UNION`s and quoted names included), may not
   read per-person tables (use `select()`), may not call file, sleep or admin functions, and runs in a
-  `READ ONLY` transaction with a statement timeout and a row cap. For defence in depth give the connector a
-  database role that can only read what you allow (`"role": "liquid_reader"` switches to it per query).
+  `READ ONLY` transaction with a statement timeout and a row cap (a query's own `LIMIT` can't go past it). On a
+  table with hidden columns, whole-row references (`to_jsonb(u)`, `row_to_json(users)`, `u::text`) are refused: name
+  the columns. SQLite queries run in a separate process that is stopped at the time limit, so a slow query never
+  holds the server. For defence in depth give the connector a database role that can only read what you allow
+  (`"role": "liquid_reader"` switches to it per query).
 - **Signed identity** is required for connectors when Liquid listens beyond this machine.
 - **Every access is logged** (person, change, tables, rows, time, refusals) and shown on the dashboard's Data page.
 - **`"dataAccess": "app-api-only"`** turns direct database access off for a project: changes use your API and
