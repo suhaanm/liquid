@@ -5,6 +5,17 @@ and versions follow [Semantic Versioning](https://semver.org/) (while in 0.x, mi
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-09
+
+The first published release of the 0.4 changes below: 0.4.0 was tagged but stopped by its own release checks, so it
+never reached npm or the container registry.
+
+### Fixed
+
+- A server function stopped for using up its CPU time is reported as such even when it overran the wall-clock limit
+  too (QuickJS checks for a stop only every so many operations, so a heavy loop can pass both before it is stopped); it
+  was reported as a timeout.
+
 ## [0.4.0] - 2026-12-09
 
 Liquid on the front-ends, identity setups and infrastructure large organisations really run, with the safety to match.
@@ -220,7 +231,8 @@ First public release.
 - Server configuration through environment variables alone (`LIQUID_ORIGINS`, `LIQUID_IDENTITY`, `LIQUID_OWNERS`,
   `LIQUID_PROJECT`), and `https://*.example.com` origin patterns.
 
-[Unreleased]: https://github.com/suhaanm/liquid/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/suhaanm/liquid/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/suhaanm/liquid/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/suhaanm/liquid/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/suhaanm/liquid/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/suhaanm/liquid/compare/v0.1.0...v0.2.0

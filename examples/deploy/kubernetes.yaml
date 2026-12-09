@@ -39,7 +39,7 @@ spec:
       containers:
         - name: liquid
           # pin a version (or a digest) so every replica runs the same Liquid; :slim leaves out the cloud AI SDKs
-          image: ghcr.io/suhaanm/liquid:0.4.0
+          image: ghcr.io/suhaanm/liquid:0.4.1
           ports: [{ containerPort: 4400, name: http }, { containerPort: 9464, name: metrics }]
           env:
             - { name: LIQUID_DATABASE_URL, valueFrom: { secretKeyRef: { name: liquid, key: database-url } } }
