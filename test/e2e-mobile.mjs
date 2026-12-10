@@ -128,13 +128,17 @@ await t('pointing at something by tapping: the app\'s touch handlers never fire,
 if (CHROMIUM) {
   await t('a finger that moves while pointing is scrolling: the page scrolls and nothing is picked', async () => {
     const { p, ctx, cdp } = await phonePage();
+    const swipe = async () => { await finger(cdp, 'touchStart', [[200, 600]]); for (let y = 580; y >= 300; y -= 20) await finger(cdp, 'touchMove', [[200, y]]); await finger(cdp, 'touchEnd', []); await p.waitForTimeout(400); };
+    // Whether a synthesized swipe scrolls at all depends on the browser build (it doesn't on some headless macOS
+    // runners): a swipe without the picker first tells; what Liquid controls is never cancelling the finger's moves.
+    await swipe(); const scrolls = await p.evaluate(() => scrollY) > 50; await p.evaluate(() => scrollTo(0, 0)); await p.waitForTimeout(200);
+    await p.evaluate(() => { window.__blocked = 0; addEventListener('touchmove', (e) => { if (e.defaultPrevented) window.__blocked++; }, { passive: true }); });
     await tap(p, W(p, '[data-el=launcher]')); await W(p, '.lq.open [data-el=dock]').waitFor({ state: 'attached' });
     await tap(p, W(p, '[data-el=point]')); await W(p, '.pick-hint').waitFor();
-    await finger(cdp, 'touchStart', [[200, 600]]);
-    for (let y = 580; y >= 300; y -= 20) await finger(cdp, 'touchMove', [[200, y]]);
-    await finger(cdp, 'touchEnd', []);
-    await p.waitForTimeout(400);
-    assert.ok(await p.evaluate(() => scrollY) > 50, 'the page scrolled');
+    await swipe();
+    assert.equal(await p.evaluate(() => window.__blocked), 0, 'no touchmove was cancelled');
+    if (scrolls) assert.ok(await p.evaluate(() => scrollY) > 50, 'the page scrolled');
+    else console.log('  (this browser does not scroll on synthesized swipes: checked that nothing cancels them)');
     assert.equal(await W(p, '.pick-hint').count(), 1, 'still choosing');
     await tap(p, W(p, '[data-el=pick-cancel]'));
     await ctx.close();

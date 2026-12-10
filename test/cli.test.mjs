@@ -301,6 +301,9 @@ admin.close();
 await t('liquid check from a CI origin that isn\'t in "origins": the page\'s requests to Liquid go through Playwright; a refusal by another server is named', async () => {
   let chromium = null; try { ({ chromium } = await import('playwright')); } catch (_) {}
   if (!chromium) { console.log('  (skipped: Playwright is not installed)'); return; }
+  // (CI's Postgres job installs no browser: liquid check needs one)
+  let exe = null; try { exe = chromium.executablePath(); } catch (_) {}
+  if (!exe || !fs.existsSync(exe)) { console.log('  (skipped: no Chromium for Playwright on this machine)'); return; }
   const dir = path.join(tmp, 'ci-check'); fs.mkdirSync(dir);
   fs.writeFileSync(path.join(dir, 'liquid.config.json'), JSON.stringify({ project: 'lc', origins: ['https://shop.example.com'] }));
   const srv = await startServer(dir, 4867, { LIQUID_ADMIN_TOKEN: 'ci-admin' });
