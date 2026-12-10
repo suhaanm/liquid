@@ -792,7 +792,9 @@ if (PG) {
 
   await t('PostgreSQL: database.directUrl is used for LISTEN and schema work; a pooler-looking URL without it logs a hint once', async () => {
     const url = await fresh('fixb_direct');
-    const db = await openDb({ url, directUrl: url.replace('127.0.0.1', 'localhost') }, { log: quiet });
+    // (a different spelling of the same server: CI's URL already says localhost)
+    const directUrl = url.includes('127.0.0.1') ? url.replace('127.0.0.1', 'localhost') : url.replace('localhost', '127.0.0.1');
+    const db = await openDb({ url, directUrl }, { log: quiet });
     assert.equal(db.direct, true);
     let heard = 0; const stop = await db.listen('fixb_chan', () => { heard++; });
     await db.notify('fixb_chan', 'x'); await until(() => heard > 0, 3000, 'LISTEN through the direct URL');
