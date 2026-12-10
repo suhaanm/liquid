@@ -310,6 +310,9 @@ await t('pages that leave mid-request: the next page (Chromium\'s back/forward c
     const ctx2 = await b.newContext();
     const t1 = await ctx2.newPage(); await t1.goto(`${APP}/app?as=close_${RUN}`); await ready(t1);
     const t2 = await ctx2.newPage(); await t2.goto(`${APP}/app?as=close_${RUN}`); await ready(t2);
+    // (a tab still starting when the request begins may pick it up from its first answers: on slow CI machines that
+    // startup outlasts ready(); let it settle so this checks the takeover rule, not that race)
+    await t2.waitForTimeout(1500);
     const id2 = await t1.evaluate(() => { window.__r = window.Liquid.ask('tint slowly'); return new Promise((res) => window.__r.on('started', (d) => res(d.id))); });
     await t1.waitForTimeout(400);
     assert.equal(await t2.evaluate((id) => window.Liquid.core.state.runs.has(id), id2), false, 'not while the starter follows it');

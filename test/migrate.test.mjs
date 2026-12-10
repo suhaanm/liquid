@@ -68,10 +68,10 @@ if (PG) {
     const admin = new pg.Client({ connectionString: PG }); await admin.connect();
     await admin.query('DROP DATABASE IF EXISTS liquid_migrate_test');
     await admin.query('CREATE DATABASE liquid_migrate_test');
-    await admin.query("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'liquid_rw_test') THEN CREATE ROLE liquid_rw_test LOGIN; END IF; END $$");
+    await admin.query("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'liquid_rw_test') THEN CREATE ROLE liquid_rw_test LOGIN; END IF; END $$"); await admin.query("ALTER ROLE liquid_rw_test PASSWORD 'liquid-test-pw'");
     await admin.end();
     const url = PG.replace(/\/[^/?]*(\?|$)/, '/liquid_migrate_test$1');
-    const rwUrl = (() => { const u = new URL(url); u.username = 'liquid_rw_test'; u.password = ''; return u.toString(); })();
+    const rwUrl = (() => { const u = new URL(url); u.username = 'liquid_rw_test'; u.password = 'liquid-test-pw'; return u.toString(); })();
     try {
       const owner = await openDb(url, { log: quiet });
       await owner.indexesReady; await owner.close();
@@ -101,10 +101,10 @@ if (PG) {
     const pg = (await import('pg')).default;
     const admin = new pg.Client({ connectionString: PG }); await admin.connect();
     await admin.query('DROP DATABASE IF EXISTS liquid_seq_test'); await admin.query('CREATE DATABASE liquid_seq_test');
-    await admin.query("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'liquid_seq_rw') THEN CREATE ROLE liquid_seq_rw LOGIN; END IF; END $$");
+    await admin.query("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'liquid_seq_rw') THEN CREATE ROLE liquid_seq_rw LOGIN; END IF; END $$"); await admin.query("ALTER ROLE liquid_seq_rw PASSWORD 'liquid-test-pw'");
     await admin.end();
     const url = PG.replace(/\/[^/?]*(\?|$)/, '/liquid_seq_test$1');
-    const rwUrl = (() => { const u = new URL(url); u.username = 'liquid_seq_rw'; u.password = ''; return u.toString(); })();
+    const rwUrl = (() => { const u = new URL(url); u.username = 'liquid_seq_rw'; u.password = 'liquid-test-pw'; return u.toString(); })();
     const ins = (db, id, at) => db.run("INSERT INTO liquid_audit (id, project, at, action) VALUES (?, 'p', ?, 'x')", id, at);
     try {
       let db = await openDb(url, { log: quiet });

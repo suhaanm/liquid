@@ -210,7 +210,8 @@ await t('apps updating many times a second: derived text, LiveView pushes and re
   await page.evaluate(() => { window.tick(30, false); window.tick(15, true); });
   await sleep(3000);
   const on = await page.evaluate(async () => { let k = 0; for (let i = 0; i < 20; i++) { await new Promise((r) => setTimeout(r, 50)); if (document.querySelector('.row[data-sym="MSFT"]').classList.contains('lq-hl')) k++; } return k; });
-  assert.ok(on >= 15, `highlight held through 15 morphs a second: ${on}/20`);
+  // (a stopped watcher holds it in ~0 of 20 samples; slow CI machines re-apply a little later after each morph: 13/20 seen)
+  assert.ok(on >= 10, `highlight held through 15 morphs a second: ${on}/20`);
   await page.evaluate(() => { window.stopTicker = true; });
   await sleep(500);
   assert.equal(await page.evaluate(() => document.querySelector('.lq-x2').textContent), await page.evaluate(() => ` (x2 ${(Number(document.querySelector('.price').textContent) * 2).toFixed(2)})`));
