@@ -7,9 +7,12 @@
 
 Capability endpoints called by Liquid server functions (ctx.app.get/call):
 
-    who = verify_request(request.headers, request.get_data(as_text=True), method=request.method, path=request_path(request))
+    # Flask
+    who = verify_request(request.headers, request.get_data(), method=request.method, path=request_path(request))
+    # Django:  verify_request(request.headers, request.body, method=request.method, path=request_path(request))
+    # FastAPI: verify_request(request.headers, await request.body(), method=request.method, path=request_path(request))
     if not who: abort(401)
-    user_id = who["user_id"]
+    user_id = who["user_id"]   # also "email", "tenant", "name", "request_id" (decoded)
 """
 import base64
 import hashlib
@@ -17,7 +20,9 @@ import hmac
 import html
 import json
 import os
+import re
 import time
+from urllib.parse import unquote
 
 __all__ = ["sign_token", "verify_token", "verify_request", "request_path", "script_tag"]
 
@@ -100,21 +105,51 @@ def request_path(environ_or_request):
     return getattr(r, "path", "/") + (f"?{q}" if q else "")
 
 
-def verify_request(headers, body="", secret=None, max_age_ms=5 * 60 * 1000, method=None, path=None):
-    """Return {"user_id", "email", "tenant"} when the request really came from your Liquid server, else None.
+def verify_request(headers, body="", secret=None, max_age_ms=5 * 60 * 1000, method=None, path=None, min_version=None):
+    """Return {"user_id", "email", "tenant", "name", "request_id"} when the request really came from your Liquid
+    server, else None.
 
-    Pass method and path (with the query string; request_path(request) builds it) to check the stronger v2 signature,
-    which also covers them and the person's email and tenant. secret defaults to LIQUID_BACKEND_SECRET, then
-    LIQUID_SECRET; a list (or a comma-separated value) accepts several while you rotate.
+    body is the raw request body, as str or bytes (Django's request.body and FastAPI's await request.body() are bytes).
+    Pass method and path (with the query string; request_path(request) builds it) to check the stronger signature (v3,
+    or v2 from older Liquid servers), which also covers them and the person's email, tenant and name. Non-ASCII values
+    travel encoded (UTF-8'' + percent-encoding) and are returned decoded. secret defaults to LIQUID_BACKEND_SECRET,
+    then LIQUID_SECRET; a list (or a comma-separated value) accepts several while you rotate.
+
+    With method and path, v1 never counts (it covers neither, so a captured call replayed against another endpoint
+    with its v2/v3 headers stripped would pass). v2, what Liquid 0.4 sends, counts unless the request carries
+    X-Liquid-Request-Id (only v3 servers send it). min_version=3 accepts only v3: set it once every Liquid server you
+    run is 0.5 or later.
     """
+    if isinstance(body, (bytes, bytearray, memoryview)):
+        body = bytes(body).decode("utf-8", "replace")
     for s in _backend_secrets(secret):
-        who = _verify_one(headers, body, s, max_age_ms, method, path)
+        who = _verify_one(headers, body, s, max_age_ms, method, path, min_version)
         if who:
             return who
     return None
 
 
-def _verify_one(headers, body, secret, max_age_ms, method, path):
+def _header_decode(value):
+    # Values Liquid had to encode (non-ASCII, leading or trailing spaces) arrive as UTF-8'' + percent-encoded UTF-8
+    # (RFC 8187's form); every other value arrives exactly as it is, "%" included.
+    if not value:
+        return None
+    if value[:7].lower() == "utf-8''":
+        return unquote(value[7:], encoding="utf-8", errors="replace")
+    return value
+
+
+def _hmac_hex(secret, text):
+    return hmac.new(secret.encode(), text.encode(), hashlib.sha256).hexdigest()
+
+
+def _hex_equal(expected, given):
+    # A signature header is 64 hex digits; anything else is refused before comparing (compare_digest raises TypeError
+    # on a non-ASCII str, which would turn a forged header into a server error).
+    return isinstance(given, str) and re.fullmatch(r"[0-9a-f]{64}", given) is not None and hmac.compare_digest(expected, given)
+
+
+def _verify_one(headers, body, secret, max_age_ms, method, path, min_version=None):
     get = lambda k: headers.get(k) or headers.get(k.lower())
     user, ts, sig = get("X-Liquid-User"), get("X-Liquid-Timestamp"), get("X-Liquid-Signature")
     if not (user and ts and sig and secret):
@@ -125,16 +160,31 @@ def _verify_one(headers, body, secret, max_age_ms, method, path):
         return None
     if abs(int(time.time() * 1000) - ts_i) > max_age_ms:
         return None
-    v2 = get("X-Liquid-Signature-V2")
-    if v2 and method and path is not None:
+    v3, v2 = get("X-Liquid-Signature-V3"), get("X-Liquid-Signature-V2")
+    dec = _header_decode  # the same for every signature: only UTF-8''... values are encoded, signed as sent
+    scoped = bool(method) and path is not None
+    minimum = max(2, int(min_version if min_version is not None else 2)) if scoped else int(min_version if min_version is not None else 1)
+    if scoped and get("X-Liquid-Request-Id") and not v3:
+        return None  # a v3 server's request with its v3 signature removed
+    if scoped and not v3 and minimum >= 3:
+        return None
+    if v3 and scoped:
+        email, tenant = get("X-Liquid-Email") or "", get("X-Liquid-Tenant") or ""
+        name, request_id = get("X-Liquid-Name") or "", get("X-Liquid-Request-Id") or ""
+        base = "\n".join(["v3", str(ts_i), method.upper(), path, user, tenant, email, name, request_id, body or ""])
+        if not _hex_equal(_hmac_hex(secret, base), v3):
+            return None
+        return {"user_id": dec(user), "email": dec(email), "tenant": dec(tenant), "name": dec(name), "request_id": request_id or None}
+    if v2 and scoped:
         email, tenant = get("X-Liquid-Email") or "", get("X-Liquid-Tenant") or ""
         base = f"v2\n{ts_i}\n{method.upper()}\n{path}\n{user}\n{tenant}\n{email}\n{body or ''}"
-        expected = hmac.new(secret.encode(), base.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected, v2):
+        if not _hex_equal(_hmac_hex(secret, base), v2):
             return None
-        return {"user_id": user, "email": email or None, "tenant": tenant or None}
-    expected = hmac.new(secret.encode(), f"{ts_i}.{user}.{body or ''}".encode(), hashlib.sha256).hexdigest()
-    return {"user_id": user} if hmac.compare_digest(expected, sig) else None
+        return {"user_id": dec(user), "email": dec(email), "tenant": dec(tenant)}
+    if minimum >= 2:
+        return None
+    expected = _hmac_hex(secret, f"{ts_i}.{user}.{body or ''}")
+    return {"user_id": dec(user)} if _hex_equal(expected, sig) else None
 
 
 def script_tag(server, project, token=None, user_id=None, user_name=None, nonce=None):

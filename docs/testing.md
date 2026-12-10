@@ -1,17 +1,83 @@
 # Tests and demo apps
 
-How Liquid is tested, and how to run the suites and demo apps yourself. The browser suites run in Chromium by default;
+Keeping Liquid out of your app's own tests, and `liquid check` in CI, come first; then how Liquid itself is tested, and
+how to run the suites and demo apps yourself. The browser suites run in Chromium by default;
 `BROWSER=firefox`, `BROWSER=webkit` (Safari's engine; `npx playwright install firefox webkit`), `BROWSER=chrome` or
 `BROWSER=msedge` (the installed browsers) runs any of them there, and CI runs them in Firefox and WebKit too. You need a clone of the repository with
 `npm install`, `npm run build` and, for the browser suites, `npx playwright install chromium` (see
 [CONTRIBUTING.md](../CONTRIBUTING.md)). CI runs `npm test`, the runtime suite and the package test on Linux and macOS.
 
+## Your app's own tests, Lighthouse and screenshots
+
+Liquid adds a widget, a session, an open event stream and the changes people kept: things your end-to-end tests,
+Lighthouse runs and visual snapshots shouldn't see. The event stream stays open, so Playwright's
+`waitUntil: 'networkidle'` never settles while Liquid runs; the widget's button and live region join `getByRole`
+queries and ARIA snapshots; a change for everyone rewrites text your assertions read. Turn Liquid off for them, in
+whichever way suits the tool:
+
+- **`?liquid=disabled` in the address** (query or hash): Liquid doesn't start on that page load. No widget, session,
+  stream, storage or observers. For Lighthouse (`lighthouse "https://app.example.com/?liquid=disabled"`), a screenshot
+  service (Percy, Chromatic) or a quick look at the page without it.
+- **`data-disabled` on the script tag**, or `window.liquidSettings = { disabled: true }` before it: for a test build
+  (render the attribute when `process.env.E2E` is set, say).
+- **Block the script** in the test runner: Playwright `await page.route('**/liquid.js*', (r) => r.abort())`, Cypress
+  `cy.intercept('**/liquid.js*', { statusCode: 404 })`.
+
+While Liquid is turned off, `Liquid.*` calls are harmless no-ops that resolve to empty values (`Liquid.disabled` is
+`true`), so app code that exposes things to Liquid keeps working; what was pushed to `window.liquidQueue` is drained as
+no-ops (functions pushed to it are not called). A blocked script leaves the queue as it is, without errors:
+
+```js
+(window.liquidQueue = window.liquidQueue || []).push(['expose', 'cart', () => cart.items]);
+```
+
+Known crawlers and prerenderers (Googlebot, Bingbot, social previews, Prerender, Rendertron) are left out by
+themselves (`data-bots="run"` lets them in); plain headless Chrome is not, so your tests and `liquid check` see Liquid.
+To test **with** Liquid on, wait for `load` rather than `networkidle`, and scope role queries to your app's root
+element. Session replay and analytics tools don't record the widget: see
+[Owner tools](owner-tools.md#what-the-widget-adds-to-your-page). The [Browser API](browser-api.md#tests-lighthouse-screenshots-and-crawlers)
+has the details of each switch.
+
+## `liquid check` in CI
+
+`liquid check --url <your build> --server <Liquid server> --token <deployer token>` loads the build as each person who
+has changes, in headless Chromium, and exits 1 when a change no longer fits (an anchor is gone, a check fails, it
+throws); [CLI](cli.md) lists the options. Run it on every pull request, against the build served in the job or against
+its preview deployment:
+
+- The browser runs on the CI machine: the project needs `playwright` as a dev dependency and
+  `npx playwright install --with-deps chromium` in the job (or `--on-server` runs it on the Liquid server instead).
+- The page's requests to Liquid go out from the CLI's process, not from the browser, so the CI origin
+  (`http://localhost:4173`, a preview URL) doesn't have to be in the server's `origins`. If the page talks to another
+  Liquid server (its script tag's `data-server`) and that server refuses its origin, the results say so instead of
+  reporting every change broken.
+- The check starts Liquid on the page even where the app keeps it off (`data-auto="false"` until consent,
+  `liquidSettings.disabled`); don't put `?liquid=disabled` in `--url`.
+- Give CI a `deployer` token ([Configuration](configuration.md#admin-access)): it may check, export and import, and
+  nothing else.
+
+Ready-made jobs: [GitHub Actions](../examples/ci/github-actions.yml) and [GitLab CI](../examples/ci/gitlab-ci.yml).
+
 ## Tests
 
 ```bash
-npm test                       # unit, sandbox, providers, API edge cases, data connectors, liquid init, AI providers and
-                               # settings, identity, deployment, code tools, operations, security (and several servers on
-                               # PostgreSQL when one is at PG_TEST_URL or localhost:5433)
+npm test                       # unit, sandbox, providers, models (local and self-hosted quirks, context windows, streaming),
+                               # API edge cases, data connectors, back ends (signatures, edge helpers, gateways, dialects, types),
+                               # storage and platforms, liquid init, AI settings, identity, deployment, code tools, operations,
+                               # security, variants (works-for-some health, old copies, proxy sign-in), selectors, the CLI
+                               # (restore after kill -9, import conflicts, admin tokens, pause, tenant erase, db migrate,
+                               # the Node check), platforms (PORT, IPv6, signals, shutdown budgets), integrations (types for
+                               # every moduleResolution, useliquid/next outside Next, the streaming proxy) (and PostgreSQL
+                               # storage, db copy and several servers when one is at PG_TEST_URL or localhost:5433)
+node test/e2e-durability.mjs   # changes over time: no leaks in long-lived apps, exact undo, live text, 40 changes on a big page,
+                               # health on SPA navigations, redeploys with re-hashed classes
+node test/e2e-a11y.mjs         # the widget and dashboard by keyboard and screen reader, IME, forced colours, contrast, translation
+                               # (axe-core checks when AXE_CORE points at axe.min.js or node_modules/axe-core exists)
+node test/e2e-hosts.mjs        # iframes and sandboxed frames, several script tags, tabs and the back/forward cache, destroy mid-start,
+                               # full storage, old copies, Capacitor/Tauri origins, prerendering, big-page snapshots (~4 min)
+node test/e2e-edge.mjs         # the edge helpers (useliquid/edge) in a real browser with WebCrypto only
+node test/e2e-panel.mjs        # the widget's panel loaded on first open: nothing before, versioned and cached, integrity, offline,
+                               # self-hosted dist/ and CORS, strict CSP with nonces and Trusted Types, no panel of the page's own
 node test/e2e-frameworks.mjs   # morphing frameworks, Turbo's cache and sign-in swaps, Prototype.js, monitoring tools, CSRF,
                                # shadow DOM, Angular's zone, blocked storage, keyboards, tabs on HTTP/1.1, wide tables, themes
 MYSQL_TEST=1 node test/data.test.mjs   # also runs the MySQL driver against a throwaway MySQL server

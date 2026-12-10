@@ -6,6 +6,8 @@ import { execFile, spawn } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
 import { pageDom } from './pagedom.js';
 import { formatReport } from './prompt.js';
+import { cut } from '../../shared/text.js';
+import { parseArgSpec, agentToolName } from '../policy.js';
 
 const anchorShape = z.object({ selector: z.string(), text: z.string().optional().describe('an element matching selector must contain this text, e.g. a column header label the change relies on'), description: z.string().optional(), route: z.string().optional() });
 const checkShape = z.object({
@@ -29,7 +31,8 @@ export const changeShape = {
 
 const STEP = {
   inspect_page: (a) => ({ label: 'Looking closer at the page', detail: a.selector }),
-  find_elements: (a) => ({ label: `Finding “${String(a.text).slice(0, 40)}”` }),
+  // a label with values also comes as a key and its values, so a translated widget can show it in the person's language
+  find_elements: (a) => { const text = cut(String(a.text ?? ''), 40); return { label: `Finding “${text}”`, labelKey: 'Finding “{text}”', labelVars: { text } }; },
   list_api_calls: () => ({ label: 'Checking the app’s data' }),
   get_api_call: (a) => ({ label: 'Reading the app’s data', detail: a.path }),
   read_change: () => ({ label: 'Reading your existing change' }),
@@ -43,7 +46,35 @@ const STEP = {
 
 export function stepFor(name, args) {
   const f = STEP[name];
+  if (!f && String(name).startsWith('app_')) return { label: 'Asking the app', detail: String(name).slice(4) };
   return f ? f(args || {}) : null;
+}
+
+// The app's own read-only capabilities as agent tools (capabilities[].agent: true): app_<name>, with the arguments
+// the owner described ("type: description", "?" for optional). Each call goes to the app signed as the person, so the
+// app answers exactly what they may see. Answers are cut at 8,000 characters (and redacted by the caller).
+export function capabilityTools(capabilities, call) {
+  return (capabilities || []).map((c) => {
+    const shape = {};
+    for (const [k, spec] of Object.entries(c.args || {})) {
+      const a = parseArgSpec(spec); if (!a) continue;
+      let t = a.type === 'boolean' ? z.boolean() : a.type === 'number' ? z.number() : a.type === 'integer' ? z.number().int() : z.string();
+      if (a.description) t = t.describe(a.description);
+      shape[k] = a.optional ? t.optional() : t;
+    }
+    return {
+      name: agentToolName(c.name),
+      description: `Read from the app's own server, as this person (what they may see): ${c.description || c.name}. Read-only. Returns JSON.`,
+      shape,
+      handler: async (args) => {
+        try {
+          const out = await call(c.name, args || {});
+          const str = typeof out === 'string' ? out : JSON.stringify(out, null, 1);
+          return str.length > 8000 ? `${cut(str, 8000)}\n… (cut at 8000 characters; ask for less)` : str;
+        } catch (e) { return `The app could not answer: ${e && e.message ? e.message : e}`; }
+      },
+    };
+  });
 }
 
 // deps: { emit, submit(change) -> Promise<string>, ask(question, options) -> Promise<string>, cannot(reason, request) -> string,
@@ -110,17 +141,26 @@ export function makeTools(run, deps) {
     tools.push(
       {
         name: 'describe_data',
-        description: `Explore the owner-connected data (${names.join(', ')}). No table: list the tables you can use with row estimates and flags. With a table: its columns and types, links to other tables, and a few sample rows. Acts as this person.`,
-        shape: { connector: z.string().optional().describe(`one of: ${names.join(', ')}`), table: z.string().optional() },
-        handler: async ({ connector, table }) => {
+        description: `Explore the owner-connected data (${names.join(', ')}). No table: list the tables you can use with row estimates and flags (a page at a time; pass search to find tables by words in their name, description or columns). With a table: its columns and types, links to other tables, and a few sample rows. Acts as this person.`,
+        shape: { connector: z.string().optional().describe(`one of: ${names.join(', ')}`), table: z.string().optional(), search: z.string().optional().describe('words a table name, description or column must contain, e.g. "invoice customer"'), page: z.number().optional().describe('page of the table list, from 1') },
+        handler: async ({ connector, table, search, page }) => {
           const name = pick(connector);
           if (!table) {
-            const r = await deps.data.run(name, { kind: 'tables' });
-            if (!r.tables.length) return `No tables in "${name}" are available to this person.`;
-            return `${r.tables.length} tables in "${name}":\n` + r.tables.map((t) => `- ${t.name}${t.rowEstimate != null ? ` (~${t.rowEstimate} rows)` : ''}${t.perPerson ? ` [per-person by ${t.perPerson.column}]` : ''}${t.writable ? ' [writable]' : ''}${t.view ? ' [view]' : ''}: ${t.columns.slice(0, 14).map((c) => c.name).join(', ')}${t.columns.length > 14 ? `, … (${t.columns.length} columns)` : ''}`).join('\n').slice(0, 14000);
+            // Big schemas (thousands of tables) come a page at a time, so every table can be found and none is cut off
+            // silently in the middle of the list.
+            const PAGE = 100;
+            const p = Math.max(1, Math.floor(Number(page) || 1));
+            const r = await deps.data.run(name, { kind: 'tables', search: search || undefined, offset: (p - 1) * PAGE, limit: PAGE });
+            const total = r.total ?? r.tables.length; const matched = r.matched ?? total;
+            if (!r.tables.length) return search ? `No tables in "${name}" match "${search}" (${total} tables available in all).` : total ? `No tables on page ${p}; there are ${total}.` : `No tables in "${name}" are available to this person.`;
+            const from = (p - 1) * PAGE + 1; const to = from + r.tables.length - 1;
+            const cols = matched > 40 ? 8 : 14;
+            const head = `${total} tables in "${name}"${search ? `, ${matched} matching "${search}"` : ''}${matched > r.tables.length ? `; showing ${from}-${to}${to < matched ? ` (next: page ${p + 1})` : ''}` : ''}${!search && total > PAGE ? '. Pass search to find tables by name or column.' : ''}`;
+            return `${head}\n` + r.tables.map((t) => `- ${t.name}${t.rowEstimate != null ? ` (~${t.rowEstimate} rows)` : ''}${t.perPerson ? ` [per-person by ${t.perPerson.column}]` : ''}${t.writable ? ' [writable]' : ''}${t.view ? ' [view]' : ''}: ${t.columns.slice(0, cols).map((c) => c.name).join(', ')}${t.columns.length > cols ? `, … (${t.columns.length} columns)` : ''}`).join('\n').slice(0, 14000);
           }
           const r = await deps.data.run(name, { kind: 'describe', table, sample: 3 });
-          return JSON.stringify(r, null, 1).slice(0, 12000);
+          let text; try { text = JSON.stringify(r, null, 1); } catch (_) { text = JSON.stringify(r); }
+          return text.length > 12000 ? `${text.slice(0, 12000)}… (cut; ask for fewer columns with query_data)` : text;
         },
       },
       {
@@ -143,6 +183,8 @@ export function makeTools(run, deps) {
       },
     );
   }
+  // the app's own read-only capabilities (capabilities[].agent), before the last three (code tools go in there too)
+  if (Array.isArray(deps.appTools) && deps.appTools.length) tools.push(...deps.appTools);
   tools.push(
     {
       name: 'submit_change',
@@ -170,20 +212,33 @@ export function makeTools(run, deps) {
 // Files that commonly hold credentials, across stacks: env files, keys and keystores, cloud and CI credentials,
 // framework secret configs (Rails, .NET, Azure Functions, Cloudflare, WordPress, Terraform state), databases.
 const SECRET_FILE = /(^|\/)(\.env[^/]*|\.envrc|.*\.pem|.*\.key|.*\.p8|id_(rsa|dsa|ecdsa|ed25519)[^/]*|\.npmrc|\.yarnrc\.yml|\.netrc|\.pgpass|\.pypirc|\.git-credentials|\.htpasswd|\.dockercfg|\.vault-token|\.boto|\.s3cfg|credentials(\.[^/]*)?|secrets?(\.[^/]*)?|.*\.p12|.*\.pfx|.*\.jks|.*\.keystore|.*\.kdbx|.*\.ovpn|.*\.sqlite3?|.*\.db|.*\.tfstate(\.backup)?|.*\.tfvars(\.json)?|\.dev\.vars|wp-config\.php|database\.ya?ml|master\.key|appsettings(\.[^/]*)?\.json|local\.settings\.json|.*service[-_]?account[^/]*\.json|serviceAccountKey[^/]*\.json|firebase-adminsdk[^/]*\.json|kubeconfig[^/]*)$/i;
-// Folders that only hold credentials or repository internals.
-const SECRET_DIR = /(^|\/)(\.git|\.ssh|\.gnupg|\.aws|\.kube|\.docker|\.liquid)(\/|$)/;
-const SKIP_DIR = /(^|\/)(node_modules|\.git|\.next|dist|build|\.venv|venv|__pycache__|\.liquid|coverage|\.turbo|\.cache)(\/|$)/;
+// Folders that only hold credentials or repository internals. Case-insensitive, like the file rule: on macOS and
+// Windows .GIT/config and .Liquid/admin-token are the same files as .git/config and .liquid/admin-token.
+const SECRET_DIR = /(^|\/)(\.git|\.ssh|\.gnupg|\.aws|\.kube|\.docker|\.liquid)(\/|$)/i;
+const SKIP_DIR = /(^|\/)(node_modules|\.git|\.next|dist|build|\.venv|venv|__pycache__|\.liquid|coverage|\.turbo|\.cache)(\/|$)/i;
 
-export function isSecretPath(p) { return SECRET_FILE.test(p) || SECRET_DIR.test(p); }
+export function isSecretPath(p) { const q = String(p).replace(/\\/g, '/'); return SECRET_FILE.test(q) || SECRET_DIR.test(q); }
 
 // Paths with forward slashes on every platform, so the secret and folder rules hold on Windows too.
 const posix = (p) => p.split(path.sep).join('/');
+const real = (p) => { try { return fs.realpathSync.native(p); } catch (_) { return null; } };
+const inside = (dir, p) => { const r = path.relative(dir, p); return r === '' || (!r.startsWith('..') && !path.isAbsolute(r)); };
 
-export function safeResolve(root, p) {
+// blocked: folders never readable whatever their name (Liquid's own data directory, wherever it is configured).
+export function safeResolve(root, p, { blocked = [] } = {}) {
   const abs = path.resolve(root, String(p || '.'));
   const rel = posix(path.relative(root, abs));
   if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('path is outside the project');
   if (isSecretPath(rel)) throw new Error('that file may contain secrets and is not readable');
+  // The file the path really names: a symlink (config/db.yml -> ../.env, docs -> /etc) or another spelling of the
+  // name on a case-insensitive disk is checked as what it points at.
+  const target = real(abs);
+  if (target) {
+    const rootReal = real(root) || root;
+    if (!inside(rootReal, target)) throw new Error('path is outside the project');
+    if (isSecretPath(posix(path.relative(rootReal, target)))) throw new Error('that file may contain secrets and is not readable');
+  }
+  for (const b of blocked) { if (!b) continue; const br = real(b) || path.resolve(b); if (inside(br, target || abs) || inside(path.resolve(b), abs)) throw new Error('that file is Liquid\'s own data and is not readable'); }
   return abs;
 }
 
@@ -216,14 +271,17 @@ async function walkList(root) {
   }
   return out.sort();
 }
-export async function listFiles(root) {
-  const hit = lists.get(root);
+export async function listFiles(root, { blocked = [] } = {}) {
+  const key = `${root}\u0000${blocked.join('\u0000')}`;
+  const hit = lists.get(key);
   if (hit && Date.now() - hit.at < LIST_TTL_MS) return hit.files;
   // an empty listing (a folder git ignores, inside some enclosing repository) means: walk it instead
   const fromGit = await gitList(root);
   const raw = fromGit && fromGit.length ? fromGit : await walkList(root);
-  const files = raw.map(posix).filter((f) => !SKIP_DIR.test(f) && !isSecretPath(f)).slice(0, MAX_FILES);
-  lists.set(root, { at: Date.now(), files });
+  const skip = blocked.filter(Boolean).map((b) => posix(path.relative(root, path.resolve(b)))).filter((r) => r && !r.startsWith('..') && !path.isAbsolute(r));
+  const files = raw.map(posix).filter((f) => !SKIP_DIR.test(f) && !isSecretPath(f) && !skip.some((d) => f === d || f.startsWith(`${d}/`))).slice(0, MAX_FILES);
+  lists.set(key, { at: Date.now(), files });
+  if (lists.size > 50) lists.delete(lists.keys().next().value);
   return files;
 }
 
@@ -245,15 +303,18 @@ export function searchInWorker(root, files, pattern, max, budgetMs) {
   });
 }
 
-async function ripgrep(root, pattern, glob, max) {
-  const r = await ripgrepOnce(root, pattern, glob, max, false);
+async function ripgrep(root, pattern, glob, max, blocked) {
+  const r = await ripgrepOnce(root, pattern, glob, max, false, blocked);
   // 2 with nothing found: a pattern the default engine can't read (look-around, backreferences); PCRE2 can, when the
   // build has it.
-  return r && r.unreadable ? ripgrepOnce(root, pattern, glob, max, true).then((p) => (p && !p.unreadable ? p : null)) : r;
+  return r && r.unreadable ? ripgrepOnce(root, pattern, glob, max, true, blocked).then((p) => (p && !p.unreadable ? p : null)) : r;
 }
-function ripgrepOnce(root, pattern, glob, max, pcre2) {
+function ripgrepOnce(root, pattern, glob, max, pcre2, blocked = []) {
   return new Promise((resolve) => {
-    const args = [...(pcre2 ? ['--pcre2'] : []), '--line-number', '--no-heading', '--color', 'never', '--ignore-case', '--hidden', '--max-columns', '400', '--max-filesize', '1M', '--max-count', '50'];
+    // --path-separator /: on Windows ripgrep prints .\config\database.yml, which the secret rules (and the ./ strip)
+    // would not recognise.
+    const args = [...(pcre2 ? ['--pcre2'] : []), '--line-number', '--no-heading', '--color', 'never', '--ignore-case', '--hidden', '--path-separator', '/', '--max-columns', '400', '--max-filesize', '1M', '--max-count', '50'];
+    const skip = blocked.filter(Boolean).map((b) => posix(path.relative(root, path.resolve(b)))).filter((r) => r && !r.startsWith('..') && !path.isAbsolute(r));
     for (const d of ['node_modules', '.git', '.next', 'dist', 'build', '.venv', 'venv', '__pycache__', '.liquid', 'coverage', '.turbo', '.cache']) args.push('-g', `!**/${d}/**`);
     if (glob) args.push('-g', glob);
     args.push('-e', pattern, '--', '.');
@@ -265,9 +326,9 @@ function ripgrepOnce(root, pattern, glob, max, pcre2) {
     p.stdout.on('data', (d) => {
       buf += d; let i;
       while ((i = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, i).replace(/^\.\//, ''); buf = buf.slice(i + 1);
-        const file = line.slice(0, line.indexOf(':'));
-        if (file && !isSecretPath(file) && !SKIP_DIR.test(file)) out.push(line.length > 300 ? `${line.slice(0, 300)}…` : line);
+        const line = buf.slice(0, i).replace(/^\.[\\/]/, ''); buf = buf.slice(i + 1);
+        const file = line.slice(0, line.indexOf(':')).replace(/\\/g, '/');
+        if (file && !isSecretPath(file) && !SKIP_DIR.test(file) && !skip.some((d) => file === d || file.startsWith(`${d}/`))) out.push(line.length > 300 ? `${line.slice(0, 300)}…` : line);
         if (out.length >= max) { clearTimeout(timer); p.kill(); return finish({ lines: out }); }
       }
     });
@@ -290,7 +351,8 @@ function globToRegex(glob) {
   return new RegExp(`^${re}$`);
 }
 
-export function codeTools(root) {
+// options.blocked: folders the agent must never read (Liquid's data directory, wherever it is configured).
+export function codeTools(root, { blocked = [] } = {}) {
   return [
     {
       name: 'list_files',
@@ -298,7 +360,7 @@ export function codeTools(root) {
       shape: { pattern: z.string() },
       handler: async ({ pattern }) => {
         const re = globToRegex(pattern);
-        const files = (await listFiles(root)).filter((f) => re.test(f));
+        const files = (await listFiles(root, { blocked })).filter((f) => re.test(f));
         return files.length ? files.slice(0, 300).join('\n') + (files.length > 300 ? `\n…${files.length - 300} more (narrow the pattern)` : '') : 'No files match.';
       },
     },
@@ -307,7 +369,7 @@ export function codeTools(root) {
       description: 'Read a project file (read-only). Optional 1-based line offset and limit.',
       shape: { path: z.string(), offset: z.number().optional(), limit: z.number().optional() },
       handler: async ({ path: p, offset, limit }) => {
-        const abs = safeResolve(root, p);
+        const abs = safeResolve(root, p, { blocked });
         const st = await fs.promises.stat(abs);
         if (st.size > 2_000_000) return 'File is too large to read.';
         const lines = (await fs.promises.readFile(abs, 'utf8')).split('\n');
@@ -326,13 +388,13 @@ export function codeTools(root) {
         try { new RegExp(pattern, 'i'); } catch (e) { return `Bad regex: ${e.message}`; }
         const MAX = 200;
         if (await hasRipgrep()) {
-          const r = await ripgrep(root, pattern, glob, MAX);
+          const r = await ripgrep(root, pattern, glob, MAX, blocked);
           if (r) return r.lines.length ? r.lines.join('\n') + (r.partial ? '\n… (stopped after 15 seconds; narrow it with a glob)' : '') : 'No matches.';
         }
         // Without ripgrep (or for a pattern it can't read): search in a worker thread, stopped after 15 seconds, so no
         // pattern or file can stall the server.
         const g = glob ? globToRegex(glob) : null;
-        const files = (await listFiles(root)).filter((f) => !g || g.test(f));
+        const files = (await listFiles(root, { blocked })).filter((f) => !g || g.test(f));
         const { lines: out, partial } = await searchInWorker(root, files, pattern, MAX, 15000);
         return out.length ? out.join('\n') + (partial ? '\n… (stopped after 15 seconds; narrow it with a glob or simplify the pattern)' : '') : partial ? 'No matches in the files searched within 15 seconds; narrow it with a glob or simplify the pattern.' : 'No matches.';
       },

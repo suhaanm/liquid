@@ -16,7 +16,10 @@ let n = 0;
 const t = async (name, fn) => { process.stdout.write(`… ${name}\n`); try { await fn(); n++; } catch (e) { console.log('FAIL', name, '\n ', e.stack || e.message); process.exitCode = 1; } };
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'liquid-fw-'));
-const cfg = resolveConfig({ project: 'fw', origins: ['http://127.0.0.1:*', 'http://localhost:*'], identity: { mode: 'open' }, ai: { provider: 'mock', mock: async () => 'ok' } }, { cwd: dir, env: {} });
+// (the agent builds one change, for the legacy pages' widget flow; otherwise it just answers)
+const legacyChange = { title: 'Legacy probe', summary: 'Marks orders.', routes: ['**'], css: 'tr.lq-legacy td { outline: 1px solid rgb(1, 2, 3); }', js: "ctx.watch('.orders-table__row', (tr) => ctx.patch(tr, { classes: { add: ['lq-legacy'] } }));", checks: [{ type: 'exists', selector: 'tr.lq-legacy' }] };
+const mock = async ({ prompt, call }) => { if (!/legacy probe/.test(prompt)) return 'ok'; const out = await call('submit_change', legacyChange); return /PASSED/.test(out) ? 'Done.' : `failed ${out}`; };
+const cfg = resolveConfig({ project: 'fw', origins: ['http://127.0.0.1:*', 'http://localhost:*'], identity: { mode: 'open' }, ai: { provider: 'mock', mock } }, { cwd: dir, env: {} });
 const liquid = await createLiquidServer(cfg, { log: quiet });
 const LIQ = await liquid.listen(0, '127.0.0.1');
 const tag = (user, extra = '') => `<script src="${LIQ}/liquid.js" data-project="fw" ${user ? `data-user-id="${user}"` : ''} ${extra}></script>`;
@@ -47,10 +50,15 @@ const app = http.createServer((req, res) => {
   if (u.pathname === '/zone') return html(page('Zone', `<script>window.__zoneRuns = 0; window.Zone = { root: { run(fn) { window.__zoneRuns++; const prev = window.Zone.current; window.Zone.current = window.Zone.root; try { return fn(); } finally { window.Zone.current = prev; } } } }; window.Zone.current = { name: 'angular' };</script>${tag('u-zone')}`));
   if (u.pathname === '/wide') return html(page('Wide', tag('u-wide'), `<nav><ul>${['Home', 'Orders', 'Customers', 'Products', 'Invoices', 'Payments', 'Reports'].map((x) => `<li><a href="/${x.toLowerCase()}">${x}</a></li>`).join('')}</ul></nav><table><thead><tr>${['Sym', 'Bid', 'Ask', 'Last', 'Chg', 'Vol', 'High', 'Low', 'Venue', 'Status'].map((x) => `<th>${x}</th>`).join('')}</tr></thead><tbody>${Array.from({ length: 30 }, (_, i) => `<tr>${['S', 'B', 'A', 'L', 'C', 'V', 'H', 'Lo', 'Ve', 'St'].map((x) => `<td>${x}${i}</td>`).join('')}</tr>`).join('')}</tbody></table>`));
   if (u.pathname === '/tabs') return html(page('Tabs', tag('u-tabs')));
+  // pages built on Prototype.js 1.7 (Magento 1 / OpenMage) and MooTools 1.4.5 (Joomla 3), which replace Array.from
+  if (u.pathname.startsWith('/fixtures/legacy-')) { res.writeHead(200, { 'Content-Type': 'text/javascript' }); res.end(fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures', path.basename(u.pathname)))); return; }
+  if (u.pathname === '/legacy') return html(page('Legacy', `<script src="/fixtures/${path.basename(u.searchParams.get('lib'))}"></script>${tag(`u-${u.searchParams.get('lib').slice(7, 11)}`)}`, legacyOrders(0)));
   if (u.pathname === '/theme') return html(page('Theme', tag('u-theme', 'data-theme="auto"')));
   if (u.pathname === '/watch') return html(page('Watch', `${tag('u-watch')}<script>customElements.define('x-chip', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<span class="inner">chip</span>'; } });</script>`, '<p class="price">10</p><div class="banner promo">Ad</div><details><summary>More</summary><p>Hidden part</p></details><div id="holder"><x-chip></x-chip></div>'));
   res.writeHead(404); res.end();
 });
+function legacyOrders(k) { return `<div class="promo">Promo banner</div><table class="orders-table__table"><thead><tr><th>ID</th><th>Customer</th><th>Amount</th></tr></thead><tbody>${legacyRows(k)}</tbody></table>`; }
+function legacyRows(k) { return Array.from({ length: 6 }, (_, i) => `<tr class="orders-table__row"><td>A${k}${i}</td><td>Cust ${i}</td><td class="orders-table__cell--amount">$${(i % 2 ? 900 : 100) + i}</td></tr>`).join(''); }
 const APP = await new Promise((r) => app.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${app.address().port}`)));
 const browser = await launchBrowser();
 const ctx = await browser.newContext();
@@ -107,6 +115,48 @@ await t('Prototype.js pages (Array#toJSON, String#toJSON): sessions, requests an
   await p.close();
 });
 
+// What Liquid does on the page, with everything a change can do (CSS, classes, hides, injected nodes, a table column,
+// the store, a delegated listener), as the auditor's legacy-page probe did.
+const LEGACY_PROBE = `ctx.css('.lq-css-probe { outline: 3px solid rgb(1, 2, 3); }');
+ctx.watch('.orders-table__row', (tr) => { const c = tr.querySelector('.orders-table__cell--amount'); if (ctx.parseNumber(c.textContent) > 500) return ctx.patch(tr, { classes: { add: ['lq-big'] } }); }, { track: 'text' });
+ctx.watch('h1', (el) => ctx.inject(el, 'after', ctx.create('div', { class: 'lq-note', text: 'note' })));
+ctx.hide('.promo');
+ctx.table('.orders-table__table').addColumn('Twice', (row) => String(row.number('Amount') * 2), { className: 'lq-col' });
+await ctx.store.set('k', [1, 2, 3]);
+const v = await ctx.store.get('k');
+ctx.inject('body', 'append', ctx.create('div', { class: 'lq-store', text: Array.isArray(v) ? v.join(',') : typeof v }));
+ctx.patch(document.body, { classes: { add: ['lq-css-probe'] } });
+ctx.on('h1', 'click', () => { window.__h1clicks = (window.__h1clicks || 0) + 1; });`;
+for (const [name, lib] of [['Prototype.js 1.7 (Magento 1, old Rails)', 'legacy-prototype-1.7.js'], ['MooTools 1.4.5 (Joomla 3)', 'legacy-mootools-1.4.5.js']]) {
+  await t(`${name}: a preview applies, comes back after a re-render, goes away completely, and the widget shows a proposal`, async () => {
+    const p = await ctx.newPage(); const errors = [];
+    p.on('pageerror', (e) => errors.push(e.message)); p.on('console', (m) => { if (m.type() === 'error' && !/favicon/.test(m.text())) errors.push(m.text()); });
+    await p.goto(`${APP}/legacy?lib=${lib}`); await ready(p);
+    assert.equal(await p.evaluate(() => Array.from(new Set([1, 2])).length === 2), false, 'the page replaced Array.from');
+    const state = () => p.evaluate(() => ({ big: document.querySelectorAll('tr.lq-big').length, note: document.querySelectorAll('.lq-note').length, promoHidden: getComputedStyle(document.querySelector('.promo')).display === 'none', col: document.querySelectorAll('td.lq-col').length, head: document.querySelectorAll('th.lq-col').length, store: (document.querySelector('.lq-store') || {}).textContent || null, css: getComputedStyle(document.body).outlineStyle === 'solid' }));
+    const r = await preview(p, 'lg', LEGACY_PROBE);
+    assert.equal(r.ok, true, JSON.stringify(r.errors));
+    assert.deepEqual(await state(), { big: 3, note: 1, promoHidden: true, col: 6, head: 1, store: '1,2,3', css: true });
+    await p.click('h1'); assert.equal(await p.evaluate(() => window.__h1clicks), 1);
+    // the app re-renders its table: everything comes back
+    await p.evaluate((html) => { document.querySelector('.orders-table__table tbody').innerHTML = html; }, legacyRows(1));
+    await p.waitForFunction(() => document.querySelectorAll('td.lq-col').length === 6 && document.querySelectorAll('tr.lq-big').length === 3, null, { timeout: 5000 });
+    // and turning it off removes every trace
+    await p.evaluate(() => window.Liquid.core.runtime.discard('lg')); await p.waitForTimeout(300);
+    assert.deepEqual(await state(), { big: 0, note: 0, promoHidden: false, col: 0, head: 0, store: null, css: false });
+    await p.click('h1'); assert.equal(await p.evaluate(() => window.__h1clicks), 1, 'the listener went with it');
+    assert.deepEqual(await p.evaluate(() => window.Liquid.core.runtime.list().map((c) => c.id)), []);
+    // the person asks in the widget and gets a proposal they can keep
+    await p.locator('liquid-widget [data-el=launcher]').click();
+    await p.locator('liquid-widget [data-el=input]').fill('legacy probe');
+    await p.locator('liquid-widget [data-el=input]').press('Enter');
+    await p.locator('liquid-widget [data-el=keep]').waitFor({ timeout: 30000 });
+    assert.ok(await p.evaluate(() => document.querySelectorAll('tr.lq-legacy').length === 6));
+    assert.deepEqual(errors, []);
+    await p.close();
+  });
+}
+
 await t('where storage is blocked, each visitor gets their own guest id (never a shared one)', async () => {
   const ids = [];
   for (let i = 0; i < 2; i++) { const c = await browser.newContext(); const p = await c.newPage(); await p.goto(`${APP}/nostorage`); await ready(p); ids.push(await p.evaluate(() => window.Liquid.core.state.user.id)); await c.close(); }
@@ -115,7 +165,7 @@ await t('where storage is blocked, each visitor gets their own guest id (never a
 
 await t('monitoring tools that add tracing headers to fetch (Datadog, Sentry, OpenTelemetry) do not break Liquid', async () => {
   const p = await ctx.newPage(); await p.goto(`${APP}/rum`); await ready(p);
-  assert.equal(await p.evaluate(() => !!window.Liquid.core.state.session.session), true);
+  assert.equal(await p.evaluate(() => !!window.Liquid.core.state.session && window.Liquid.core.api.signedIn), true);
   await p.close();
 });
 
@@ -173,7 +223,7 @@ await t('several tabs share one event stream (HTTP/1.1 allows six connections pe
   const open = Number((m.match(/^liquid_streams_open(?:\{[^}]*\})? (\d+)/m) || [])[1] || 0);
   assert.ok(open >= 1 && open <= 2, `${open} streams for 4 tabs`);
   // a push reaches every tab, not just the one holding the stream
-  const s = await tabs[3].evaluate(() => window.Liquid.core.state.session.session);
+  const s = await tabs[3].evaluate(() => window.Liquid.core.api.signedIn);
   void s;
   await c.close();
 });
@@ -188,8 +238,16 @@ await t('theme "auto" follows the app\'s own dark mode switch; Liquid.configure(
   await p.waitForTimeout(100); assert.equal(await isLight(), true);
   await p.evaluate(() => window.Liquid.configure({ theme: 'dark', accent: '#e11d48' }));
   assert.equal(await isLight(), false);
-  const events = await p.evaluate(() => { const seen = []; window.Liquid.on('open', () => seen.push('open')); window.Liquid.on('close', () => seen.push('close')); window.Liquid.open(); window.Liquid.close(); return seen; });
-  assert.deepEqual(events, ['open', 'close']);
+  // (the first open loads the panel's code: 'open' fires once it has opened; a close before then cancels the open, and
+  // nothing fires. Once it is here, both happen at once.)
+  await p.evaluate(() => { window.__seen = []; window.Liquid.on('open', () => window.__seen.push('open')); window.Liquid.on('close', () => window.__seen.push('close')); window.Liquid.open(); window.Liquid.close(); });
+  await p.waitForTimeout(600);
+  assert.deepEqual(await p.evaluate(() => window.__seen), [], 'closed before the panel was here: it never opened');
+  await p.evaluate(() => window.Liquid.open());
+  await p.waitForFunction(() => window.__seen.length === 1, null, { timeout: 15000 });
+  await p.evaluate(() => window.Liquid.close());
+  const events = await p.evaluate(() => { window.Liquid.open(); window.Liquid.close(); return window.__seen; });
+  assert.deepEqual(events, ['open', 'close', 'open', 'close']);
   await p.close();
 });
 

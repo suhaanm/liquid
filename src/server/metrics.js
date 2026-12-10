@@ -7,6 +7,12 @@ const esc = (v) => String(v).replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replac
 const labelText = (labels) => { const e = Object.entries(labels || {}); return e.length ? `{${e.map(([k, v]) => `${k}="${esc(v)}"`).join(',')}}` : ''; };
 const key = (labels) => JSON.stringify(Object.entries(labels || {}).sort());
 
+// Process-wide metrics that modules register themselves (db.js: liquid_database_writable, cluster.js:
+// liquid_timer_stalls_total, agent/providers.js: liquid_ai_breaker_open): every createMetrics() includes them, so the
+// app needs no wiring for them. One entry per name (the last registration wins); read(): [{ labels, value }].
+const processMetrics = new Map();
+export function processMetric(name, type, help, read) { processMetrics.set(name, { name, type, help, read }); }
+
 export function createMetrics() {
   const families = new Map();
   const family = (name, type, help, extra = {}) => {
@@ -51,10 +57,11 @@ export function createMetrics() {
         }
       }
     }
-    for (const g of gauges) {
+    const own = new Set(gauges.map((g) => g.name).concat(Array.from(families.keys())));
+    for (const g of [...gauges, ...Array.from(processMetrics.values()).filter((m) => !own.has(m.name))]) {
       let rows = [];
       try { rows = await g.read(); } catch (_) { continue; }
-      out.push(`# HELP ${g.name} ${g.help}`, `# TYPE ${g.name} gauge`);
+      out.push(`# HELP ${g.name} ${g.help}`, `# TYPE ${g.name} ${g.type || 'gauge'}`);
       for (const r of rows || []) out.push(`${g.name}${labelText(r.labels)} ${Number(r.value) || 0}`);
     }
     return `${out.join('\n')}\n`;

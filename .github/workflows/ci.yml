@@ -34,16 +34,44 @@ jobs:
       - run: npm run build
       - name: Install Chromium for the browser suites
         run: npx playwright install --with-deps chromium
-      - name: Fast tests (unit, sandbox, providers, API edge cases, data, liquid init, AI settings, identity, deployment, code tools, operations, security)
+      - name: Fast tests (unit, sandbox, providers, models, API edge cases, data, back ends, storage, platforms, liquid init, AI settings, identity, deployment, code tools, operations, security, variants, selectors)
         run: npm test
       - name: Browser hardening (strict CSP and Trusted Types, base path, blocked streams, privacy, sessions)
         run: node test/e2e-hardening.mjs
+      - name: Prompt injection end to end (lint and runtime guards, owner powers need a real click)
+        run: node test/e2e-injection.mjs
       - name: The widget over modal dialogs, focus traps and fullscreen (Chromium)
         run: node test/e2e-overlays.mjs
       - name: Real front-end stacks (morphing, Turbo, legacy pages, monitoring tools, CSRF, shadow DOM, tabs)
         run: node test/e2e-frameworks.mjs
       - name: Change runtime in a real browser
         run: node test/runtime.test.mjs
+      - name: Changes that last (leaks, exact undo, live text, many changes, SPA health, redeploys)
+        run: node test/e2e-durability.mjs
+      - name: Accessibility, keyboard, IME and translation of the widget and dashboard
+        run: node test/e2e-a11y.mjs
+      - name: Edge-runtime helpers in a real browser (WebCrypto)
+        run: node test/e2e-edge.mjs
+      - name: Host pages (iframes, several tags, tabs and bfcache, PWAs and old copies, hybrid apps, prerendering, big pages)
+        run: node test/e2e-hosts.mjs
+      - name: The headless browser API (Liquid.ask, keep/undo/reply/cancel, setEnabled/remove/restore)
+        run: node test/e2e-headless.mjs
+      - name: Governance in the widget and dashboard (review before everyone, approvals, rollout, audit export, brand, ask policy)
+        run: node test/e2e-governance-ui.mjs
+      - name: The widget's panel, loaded on first open (integrity, caching, offline, self-hosted dist/, strict CSP, captured built-ins)
+        run: node test/e2e-panel.mjs
+      - name: Layouts (phone, tablet, desktop) in health checks and previews
+        run: node test/e2e-layouts.mjs
+      - name: Unreliable networks (lost answers, retries, polling fallback, reconnect windows, pause, offline writes)
+        run: node test/e2e-networks.mjs
+      - name: Phones and tablets (dashboard on a phone, touch picker and orb, safe areas, keyboard)
+        run: node test/e2e-mobile.mjs
+      - name: Front ends that rewrite the page (morphdom, idiomorph, htmx history, fast updates, production Vue, hydration)
+        run: node test/e2e-morph.mjs
+      - name: Script-tag settings (off switch for tests, crawlers, liquidQueue, consent, destroy)
+        run: node test/e2e-settings.mjs
+      - name: Framework bindings (React hooks, Vue composables, Svelte stores)
+        run: node test/e2e-adapters.mjs
       - name: Dashboard AI settings in a real browser
         run: node test/e2e-dashboard-ai.mjs
       - name: Deployed-server flow with a non-Claude model
@@ -76,6 +104,20 @@ jobs:
           node test/e2e-hardening.mjs
           node test/e2e-frameworks.mjs
           node test/runtime.test.mjs
+          node test/e2e-durability.mjs
+          node test/e2e-a11y.mjs
+          node test/e2e-edge.mjs
+          node test/e2e-hosts.mjs
+          node test/e2e-headless.mjs
+          node test/e2e-governance-ui.mjs
+          node test/e2e-panel.mjs
+          node test/e2e-layouts.mjs
+          node test/e2e-networks.mjs
+          node test/e2e-mobile.mjs
+          node test/e2e-morph.mjs
+          node test/e2e-settings.mjs
+          node test/e2e-adapters.mjs
+          node test/e2e-injection.mjs
 
   postgres:
     name: Postgres · storage, several servers, data connectors
@@ -101,6 +143,34 @@ jobs:
           PG_TEST_URL: postgres://postgres:postgres@localhost:5432/postgres
       - name: Liquid's own storage on Postgres, two servers sharing it
         run: node test/cluster.test.mjs
+        env:
+          PG_TEST_URL: postgres://postgres:postgres@localhost:5432/postgres
+      - name: Storage safety (shared databases, poolers, read-only failover, index builds by one server, NUL text)
+        run: node test/storage.test.mjs
+        env:
+          PG_TEST_URL: postgres://postgres:postgres@localhost:5432/postgres
+      - name: Back ends against Postgres (schemas, types, big schemas)
+        run: node test/backends.test.mjs
+        env:
+          PG_TEST_URL: postgres://postgres:postgres@localhost:5432/postgres
+      - name: CLI against Postgres (db copy in batches)
+        run: node test/cli.test.mjs
+        env:
+          PG_TEST_URL: postgres://postgres:postgres@localhost:5432/postgres
+      - name: Spend limits and one run per person across servers on Postgres
+        run: node test/budgets.test.mjs
+        env:
+          PG_TEST_URL: postgres://postgres:postgres@localhost:5432/postgres
+      - name: Schema migrations by a separate role (liquid db migrate, LIQUID_DB_MIGRATE=off)
+        run: node test/migrate.test.mjs
+        env:
+          PG_TEST_URL: postgres://postgres:postgres@localhost:5432/postgres
+      - name: Server safety on Postgres (approvals never lost, key choice across servers, readiness, statement counts)
+        run: node test/server-safety.test.mjs
+        env:
+          PG_TEST_URL: postgres://postgres:postgres@localhost:5432/postgres
+      - name: Resilience on Postgres (runs survive database trouble, bus retry, AI breaker)
+        run: node test/resilience.test.mjs
         env:
           PG_TEST_URL: postgres://postgres:postgres@localhost:5432/postgres
 

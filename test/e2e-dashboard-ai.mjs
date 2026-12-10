@@ -54,6 +54,19 @@ try {
         assert.equal(await page.locator('.card.ai input[list=lq-models]').inputValue(), 'claude-opus-5-5', 'a custom gateway may route Claude, so the id is kept');
         assert.equal(await page.locator('.card.ai .field', { hasText: 'Key header' }).isVisible(), true);
       });
+      await step('a dated or regional Claude id shows its list price (the server\'s model-id rule), not "Unknown"', async () => {
+        await page.locator('.card.ai select.in').first().selectOption('anthropic');
+        const model = page.locator('.card.ai input[list=lq-models]');
+        const priceIn = page.locator('.card.ai input[aria-label="Price per 1M input tokens ($)"], .card.ai .field:has-text("Price per 1M input tokens") input').first();
+        for (const id of ['us.anthropic.claude-opus-5-5-20260101-v1:0', 'claude-opus-5-5@20260101', 'claude-opus-5-5[1m]']) {
+          await model.fill(id);
+          assert.match(await priceIn.getAttribute('placeholder'), /\$?4.*list price/, id);
+        }
+        await model.fill('claude-opus-5-5-fast');
+        assert.match(await priceIn.getAttribute('placeholder'), /\$?8.*list price/);
+        await model.fill('claude-opus-5-5');
+        await page.locator('.card.ai select.in').first().selectOption('custom');
+      });
       await step('load models, test the connection, save', async () => {
         await page.locator('.card.ai .field', { hasText: 'Base URL' }).locator('input').fill(FAKE);
         await page.locator('.card.ai input[type=password]').fill('sk-ui-test');

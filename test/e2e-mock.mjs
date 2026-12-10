@@ -9,7 +9,9 @@ const APP = process.argv[2] || 'http://localhost:5101';
 const SERVER = process.argv[3] || 'http://127.0.0.1:4410';
 const ADMIN = process.env.ADMIN_TOKEN;
 let passed = 0; let failed = 0;
+// SKIP=<words> skips the steps whose name contains them (e.g. "server function" without the demo API on :5100).
 async function step(name, fn) {
+  if (process.env.SKIP && name.includes(process.env.SKIP)) { console.log(`  - ${name} (skipped)`); return; }
   const t0 = Date.now();
   try { await fn(); passed++; console.log(`  ✓ ${name} (${Date.now() - t0}ms)`); }
   catch (e) { failed++; console.log(`  ✕ ${name}\n      ${String(e.message).split('\n').slice(0, 6).join('\n      ')}`); }
@@ -219,7 +221,8 @@ await step('offline: changes still apply from cache when the server is unreachab
   await page.unroute(`${SERVER}/v1/**`);
 });
 await step('no unexpected console errors in the host page', async () => {
-  assert.deepEqual(page.errors.filter((e) => !/boom from a test change|net::ERR_FAILED|Failed to fetch/.test(e)), []);
+  // (requests the offline step blocks on purpose: Chromium says net::ERR_FAILED, WebKit "due to access control checks")
+  assert.deepEqual(page.errors.filter((e) => !/boom from a test change|net::ERR_FAILED|Failed to fetch|due to access control checks/.test(e)), []);
 });
 await ctx.close(); await browser.close();
 console.log(`\n${passed} passed, ${failed} failed\n`);

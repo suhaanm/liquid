@@ -18,22 +18,43 @@ services:
       interval: 5s
       retries: 20
 
-  liquid:
-    image: ghcr.io/suhaanm/liquid:latest
-    deploy: { replicas: 2 }
+  # Brings the schema up to date (tables, columns, every index) and exits, before the servers start: on an upgrade,
+  # change the image tag here and below, then `docker compose up -d`. Rolling back to 0.4.x: 0.4 has no
+  # `liquid db migrate`, so remove this service and the `migrate` entry under liquid's depends_on (LIQUID_DB_MIGRATE
+  # can stay: 0.4 ignores it); read docs/upgrading.md, "Before rolling back", first.
+  migrate:
+    image: ghcr.io/suhaanm/liquid:0.5.0
+    command: ["node", "src/cli/index.js", "db", "migrate"]
     depends_on: { postgres: { condition: service_healthy } }
     environment:
       LIQUID_DATABASE_URL: postgres://liquid:${POSTGRES_PASSWORD}@postgres:5432/liquid
+    restart: "no"
+
+  liquid:
+    # pin a version (or a digest): every replica runs the same Liquid, and upgrades happen when you choose
+    image: ghcr.io/suhaanm/liquid:0.5.0
+    deploy: { replicas: 2 }
+    depends_on: { postgres: { condition: service_healthy }, migrate: { condition: service_completed_successfully } }
+    environment:
+      LIQUID_DATABASE_URL: postgres://liquid:${POSTGRES_PASSWORD}@postgres:5432/liquid
+      # the migrate service did the schema: servers only check it
+      LIQUID_DB_MIGRATE: "off"
       LIQUID_PUBLIC_URL: ${LIQUID_PUBLIC_URL:-http://localhost:8080/liquid}
       LIQUID_PROJECT: ${LIQUID_PROJECT:-my-app}
       LIQUID_ORIGINS: ${LIQUID_ORIGINS:-http://localhost:*}
       LIQUID_IDENTITY: ${LIQUID_IDENTITY:-signed}
       LIQUID_SECRET: ${LIQUID_SECRET:?set LIQUID_SECRET in .env}
+      # Liquid's own sessions: without it, anyone who can read the database could sign them
+      LIQUID_SESSION_SECRETS: ${LIQUID_SESSION_SECRETS:?set LIQUID_SESSION_SECRETS in .env}
       LIQUID_SETTINGS_KEY: ${LIQUID_SETTINGS_KEY:?set LIQUID_SETTINGS_KEY in .env}
-      LIQUID_ADMIN_TOKEN: ${LIQUID_ADMIN_TOKEN:?set LIQUID_ADMIN_TOKEN in .env}
+      # name:token pairs (the audit log names who acted); a bare token still works
+      LIQUID_ADMIN_TOKENS: ops:${LIQUID_ADMIN_TOKEN:?set LIQUID_ADMIN_TOKEN in .env}
+      # on `docker compose down` or a redeploy: not-ready, 3 s for nginx to notice, then requests finish; all of it
+      # fits in LIQUID_SHUTDOWN_GRACE_MS, which must match stop_grace_period below
       LIQUID_SHUTDOWN_DELAY_MS: 3000
+      LIQUID_SHUTDOWN_GRACE_MS: 30000
       LIQUID_LOG_FORMAT: json
-    stop_grace_period: 20s
+    stop_grace_period: 30s
 
   nginx:
     image: nginx:1.27-alpine

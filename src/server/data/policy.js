@@ -8,6 +8,9 @@ export const SENSITIVE_TABLE = /(^|_)(sessions?|session_data|auth_identit(y|ies)
 
 export const SENSITIVE = /(^|_)(pass(word|wd|phrase)?|pwd|secret|token|hash(ed)?|salt|api_?key|private_?key|otp|totp|mfa|ssn|cvv|cvc|card_?number|pan|iban|refresh|session_?key|credential)s?($|_)/i;
 
+// Binary columns (bytea, BLOB, VARBINARY, image, RAW…) are left out when no columns are named, and read as { bytes: n }.
+export const isBinaryType = (type) => /^(bytea|(tiny|medium|long)?blob|(var)?binary|image|raw|long raw|bfile|varbinary\(max\))\b/i.test(String(type || '').trim());
+
 const clamp = (n, lo, hi, d) => { const v = Number(n); return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d; };
 
 export function inferType(url = '') {
@@ -99,7 +102,12 @@ export function normalizeConnector(name, raw, { env } = {}) {
     maxRows: clamp(c.maxRows, 1, 5000, 200),
     maxWriteRows: clamp(c.maxWriteRows, 1, 1000, 50),
     timeoutMs: clamp(c.timeoutMs, 100, 60000, 5000),
+    // Long text cells are cut to maxCellChars, and rows stop once a result reaches maxResultBytes (it says truncated).
+    maxCellChars: clamp(c.maxCellChars, 100, 10_000_000, 50_000),
+    maxResultBytes: clamp(c.maxResultBytes, 10_000, 100_000_000, 4_000_000),
     sql: c.sql !== false,
+    // Functions raw SQL may call beyond the built-in allowlist (data/functions.js): "similarity", "public.similarity".
+    allowFunctions: Array.isArray(c.allowFunctions) ? c.allowFunctions.map(String) : [],
   };
 }
 

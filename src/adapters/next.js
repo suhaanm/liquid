@@ -2,12 +2,14 @@
 //   import { LiquidScript, signLiquidToken } from 'useliquid/next'
 //   <LiquidScript project="my-app" token={await signLiquidToken(session.user)} />
 import { createElement } from 'react';
-import Script from 'next/script';
+// next/script.js, with its extension: Node's ESM loader, webpack 5 and rspack ("fully specified") need it, since Next
+// has no exports map; Next's own bundler resolves it to the same module.
+import Script from 'next/script.js';
 
 // Every data-* option of the script tag is a prop here (camelCase): shortcut, identity, credentials, accent, lang,
-// exclude, orb, widget, fonts, network, zIndex, lockPosition, labels, trustedTypes, apiOrigins. A nonce is passed on
-// for strict Content-Security-Policies.
-const PASS = ['position', 'theme', 'shortcut', 'identity', 'credentials', 'accent', 'lang', 'orb', 'widget', 'fonts', 'network', 'zIndex', 'lockPosition', 'trustedTypes', 'repairSnapshots', 'frames'];
+// exclude, orb, widget, fonts, network, zIndex, lockPosition, labels, trustedTypes, apiOrigins, auto, disabled, bots,
+// csp, recordable. A nonce is passed on for strict Content-Security-Policies.
+const PASS = ['position', 'theme', 'shortcut', 'identity', 'credentials', 'accent', 'lang', 'orb', 'widget', 'fonts', 'network', 'zIndex', 'lockPosition', 'trustedTypes', 'repairSnapshots', 'frames', 'auto', 'disabled', 'bots', 'csp', 'recordable', 'container', 'dir', 'csrf', 'reloadWhenOutdated'];
 const attr = (k) => `data-${k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`;
 
 export function LiquidScript({ server = process.env.NEXT_PUBLIC_LIQUID_SERVER || 'http://localhost:4400', project, user, token, nonce, exclude, apiOrigins, labels, strategy = 'afterInteractive', ...rest }) {
@@ -22,10 +24,11 @@ export function LiquidScript({ server = process.env.NEXT_PUBLIC_LIQUID_SERVER ||
   return createElement(Script, props);
 }
 
-// Server-side only: signs the current user so Liquid can trust who they are (identity.mode "signed"). Loaded lazily
-// so a client component that imports LiquidScript never pulls node:crypto into the browser bundle.
+// Server-side only: signs the current user so Liquid can trust who they are (identity.mode "signed"). WebCrypto, so it
+// works in the Node.js runtime, the Edge runtime and middleware alike (node:crypto and Buffer don't exist on the edge).
+// Loaded lazily so a client component that imports LiquidScript never pulls the signing code into the browser bundle.
 export async function signLiquidToken(user, secret = process.env.LIQUID_SECRET, options) {
   if (!user) return undefined;
-  const { signUserToken } = await import('./node.js');
+  const { signUserToken } = await import('./edge.js');
   return signUserToken(user, secret, options);
 }

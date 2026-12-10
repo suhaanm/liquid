@@ -316,7 +316,9 @@ if (pgOk) {
     await refuses(pdata.run('p', boss, 'pg', { kind: 'sql', sql: 'SELECT count(*) FROM "order", generate_series(1, 100000000)' }), /timeout|cancel/i, 408);
     await refuses(pdata.run('p', boss, 'pg', { kind: 'sql', sql: "SELECT pg_read_file('/etc/passwd') FROM \"order\"" }), /does not allow/);
     await refuses(pdata.run('p', boss, 'pg', { kind: 'sql', sql: 'SELECT "pg_sleep"(5) FROM "order"' }), /does not allow/);
-    await refuses(pdata.run('p', boss, 'pg', { kind: 'sql', sql: "SELECT 'x\\' , pg_sleep(5) --' FROM \"order\"" }), /does not allow/);
+    await refuses(pdata.run('p', boss, 'pg', { kind: 'sql', sql: "SELECT 'x\\' , pg_sleep(5) --' FROM \"order\"" }), /does not allow|backslash before a quote/);
+    // The backslash-quote trick that hid a subquery from the checks (Postgres ends 'a\' at the quote).
+    await refuses(pdata.run('p', ana, 'pg', { kind: 'sql', sql: "SELECT 'a\\', (SELECT token FROM \"order\" LIMIT 1) AS z -- '\nFROM \"order\"" }), /backslash before a quote/);
     await refuses(pdata.run('p', boss, 'pg', { kind: 'sql', sql: 'SELECT usename FROM pg_catalog.pg_user' }), /not available/);
     await refuses(pdata.run('p', boss, 'pg', { kind: 'sql', sql: 'SELECT table_name FROM information_schema.tables' }), /not available/);
     const ins = await pdata.run('p', ana, 'pg', { kind: 'insert', table: 'wish', rows: [{ item: 'Sourdough', person: 'evil' }] });
@@ -324,6 +326,105 @@ if (pgOk) {
     const dry = await pdata.run('p', { ...ana, dryRun: true }, 'pg', { kind: 'delete', table: 'wish', where: { item: 'Sourdough' } });
     assert.equal(dry.count, 1);
     assert.equal((await pdata.run('p', ana, 'pg', { kind: 'select', table: 'wish' })).rows.length, 1, 'dry run rolled back');
+  });
+  await t('Postgres: a connector schema confines raw SQL; another schema, the role\'s own schema and hidden columns stay unreadable', async () => {
+    const c2 = new pg.Client({ connectionString: url }); await c2.connect();
+    // The same table name in three schemas: the connector's, public (other tenants), and one named after the role
+    // (the default search_path starts with "$user").
+    const role = (await c2.query('SELECT current_user AS u')).rows[0].u;
+    await c2.query(`CREATE SCHEMA tenant_acme; CREATE TABLE tenant_acme.accounts (id int PRIMARY KEY, name text, password_hash text);
+      INSERT INTO tenant_acme.accounts VALUES (1, 'acme-alice', 'acme-hash');
+      CREATE TABLE public.accounts (id int PRIMARY KEY, name text, tenant text, password_hash text);
+      INSERT INTO public.accounts VALUES (1, 'globex-bob', 'globex', 'globex-hash'), (2, 'initech-carol', 'initech', 'h2');
+      CREATE SCHEMA "${role}"; CREATE TABLE "${role}".accounts (id int, name text); INSERT INTO "${role}".accounts VALUES (99, 'shadow');`);
+    await c2.end();
+    try {
+      const stranger = { user: { id: 'u_x', email: 'x@x.test' }, owner: false };
+      useCfg({ acme: { url, schema: 'tenant_acme', who: 'everyone', tables: { accounts: { public: true } } }, plain: { url, who: 'everyone', tables: { accounts: { public: true } } } });
+      const names = await pdata.run('p', stranger, 'acme', { kind: 'sql', sql: 'SELECT id, name FROM accounts ORDER BY id' });
+      assert.deepEqual(names.rows, [{ id: 1, name: 'acme-alice' }], 'unqualified names resolve in the connector schema, not public');
+      const viaSelect = await pdata.run('p', stranger, 'acme', { kind: 'select', table: 'accounts' });
+      assert.deepEqual(viaSelect.rows, [{ id: 1, name: 'acme-alice' }]);
+      await refuses(pdata.run('p', stranger, 'acme', { kind: 'sql', sql: 'SELECT * FROM accounts' }), /list the columns/);
+      await refuses(pdata.run('p', stranger, 'acme', { kind: 'sql', sql: 'SELECT name, password_hash FROM accounts' }), /not available/);
+      await refuses(pdata.run('p', stranger, 'acme', { kind: 'sql', sql: 'SELECT name FROM public.accounts' }), /schema public is not available/);
+      await refuses(pdata.run('p', stranger, 'acme', { kind: 'sql', sql: 'SELECT a.name, a.tenant FROM accounts a' }), /not available/, undefined);
+      await refuses(pdata.run('p', stranger, 'acme', { kind: 'sql', sql: `SELECT name FROM "${role}".accounts` }), /not available/);
+      // No schema configured: public, never the role's own schema that "$user" would put first.
+      const plain = await pdata.run('p', stranger, 'plain', { kind: 'sql', sql: 'SELECT id, name, tenant FROM accounts ORDER BY id' });
+      assert.deepEqual(plain.rows.map((r) => r.name), ['globex-bob', 'initech-carol']);
+    } finally {
+      const c3 = new pg.Client({ connectionString: url }); await c3.connect();
+      await c3.query(`DROP SCHEMA tenant_acme CASCADE; DROP TABLE public.accounts; DROP SCHEMA "${role}" CASCADE`); await c3.end();
+    }
+  });
+  await t('Postgres: dates stay as stored, big JSON integers stay exact, binary is summarised, matviews and partitioned tables are listed', async () => {
+    const c2 = new pg.Client({ connectionString: url }); await c2.connect();
+    await c2.query(`CREATE TYPE mood AS ENUM ('ok', 'meh');
+      CREATE TABLE kinds (id bigint PRIMARY KEY, d date, ts timestamp, tz timestamptz, j jsonb, m mood, tags text[], blob bytea, note text);
+      INSERT INTO kinds VALUES (9007199254740993, '2024-03-10', '2024-03-10 12:00:00', '2024-03-10 23:30:00+00', '{"id": 9007199254740993, "n": 1.5}', 'ok', ARRAY['a','b'], convert_to(repeat('x', 3000000), 'UTF8'), repeat('é', 200));
+      CREATE MATERIALIZED VIEW kinds_daily AS SELECT d, count(*) AS n FROM kinds GROUP BY d;
+      CREATE TABLE ev (id int, at date) PARTITION BY RANGE (at);
+      CREATE TABLE ev_2024 PARTITION OF ev FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
+      INSERT INTO ev VALUES (1, '2024-05-01');`);
+    await c2.end();
+    try {
+      useCfg({ pgk: { url, maxCellChars: 100 } }); // a fresh connector name: table lists are cached per connector
+      const r = await pdata.run('p', boss, 'pgk', { kind: 'select', table: 'kinds' });
+      const row = r.rows[0];
+      assert.ok(!('blob' in row), 'binary columns are left out by default');
+      assert.equal(row.id, '9007199254740993');
+      assert.equal(row.d, '2024-03-10'); assert.equal(row.ts, '2024-03-10 12:00:00');
+      assert.equal(new Date(row.tz).toISOString(), '2024-03-10T23:30:00.000Z');
+      assert.deepEqual(row.j, { id: '9007199254740993', n: 1.5 });
+      assert.equal(row.m, 'ok'); assert.deepEqual(row.tags, ['a', 'b']);
+      assert.equal(row.note.length, 101, 'long text is cut at maxCellChars'); assert.ok(r.cellsCut >= 1);
+      const b = await pdata.run('p', boss, 'pgk', { kind: 'sql', sql: 'SELECT id, blob FROM kinds' });
+      assert.deepEqual(b.rows[0].blob, { bytes: 3000000 });
+      const tables = await pdata.run('p', boss, 'pgk', { kind: 'tables' });
+      const byName = Object.fromEntries(tables.tables.map((x) => [x.name, x]));
+      assert.ok(byName.kinds_daily && byName.kinds_daily.view, 'materialized views are listed');
+      assert.ok(byName.ev && !byName.ev_2024, 'partitions are read through their parent');
+      assert.equal(byName.kinds.columns.find((x) => x.name === 'm').type, 'mood', 'enums are named');
+      assert.equal(byName.kinds.columns.find((x) => x.name === 'tags').type, 'text[]');
+      assert.deepEqual((await pdata.run('p', boss, 'pgk', { kind: 'sql', sql: 'SELECT d, n FROM kinds_daily' })).rows, [{ d: '2024-03-10', n: '1' }]);
+      assert.equal((await pdata.run('p', boss, 'pgk', { kind: 'select', table: 'ev' })).rows.length, 1);
+    } finally {
+      const c3 = new pg.Client({ connectionString: url }); await c3.connect();
+      await c3.query('DROP MATERIALIZED VIEW kinds_daily; DROP TABLE kinds; DROP TYPE mood; DROP TABLE ev'); await c3.end();
+    }
+  });
+  await t('Postgres: raw SQL can\'t run SQL text (ts_stat, ts_rewrite) or another schema\'s functions to reach hidden columns or other tenants', async () => {
+    const c2 = new pg.Client({ connectionString: url }); await c2.connect();
+    await c2.query(`CREATE SCHEMA tenant_a; CREATE SCHEMA tenant_b;
+      CREATE TABLE tenant_a.users (id int primary key, name text, password_hash text);
+      INSERT INTO tenant_a.users VALUES (1, 'alice', '$2b$10$ALICEHASH'), (2, 'bob', '$2b$10$BOBHASH');
+      CREATE TABLE tenant_a.orders (id int primary key, total int); INSERT INTO tenant_a.orders VALUES (1, 10), (2, 20);
+      CREATE TABLE tenant_b.accounts (id int primary key, email text, api_key text);
+      INSERT INTO tenant_b.accounts VALUES (1, 'ceo@tenant-b.example', 'sk_live_TENANTB');
+      CREATE FUNCTION tenant_b.all_accounts() RETURNS SETOF tenant_b.accounts LANGUAGE sql AS 'SELECT * FROM tenant_b.accounts';
+      CREATE FUNCTION tenant_a.sum_totals() RETURNS bigint LANGUAGE sql AS 'SELECT sum(total) FROM tenant_a.orders';`);
+    await c2.end();
+    try {
+      const mallory = { user: { id: 'mallory' }, owner: false };
+      useCfg({ ta: { url, schema: 'tenant_a', who: 'everyone', tables: { orders: { public: true }, users: { public: true } } } });
+      const attempts = [
+        ["SELECT o.id, s.word FROM orders o, ts_stat('SELECT to_tsvector(''simple'', password_hash) FROM users') s", /ts_stat/],
+        ["SELECT s.word FROM orders o, ts_stat('SELECT to_tsvector(''simple'', email || '' '' || api_key) FROM tenant_b.accounts') s", /ts_stat/],
+        ['SELECT o.id, f.email, f.api_key FROM orders o, tenant_b.all_accounts() f', /outside this connector's schema/],
+        ["SELECT ts_rewrite('a'::tsquery, 'SELECT to_tsquery(''simple'', ''a''), to_tsquery(''simple'', regexp_replace(password_hash, ''[^A-Za-z0-9]'', '''', ''g'')) FROM users') AS x FROM orders LIMIT 1", /ts_rewrite/],
+        ['SELECT sum_totals() FROM orders', /sum_totals/],
+      ];
+      for (const [sql, re] of attempts) await refuses(pdata.run('p', mallory, 'ta', { kind: 'sql', sql }), re);
+      // Ordinary analytics still run, and the owner can allow a function of their own.
+      const r = await pdata.run('p', mallory, 'ta', { kind: 'sql', sql: "SELECT count(*) AS n, sum(total) AS s, max(total) FILTER (WHERE total > 5) AS m, string_agg(id::text, ',' ORDER BY id) AS ids FROM orders" });
+      assert.deepEqual(r.rows, [{ n: '2', s: '30', m: 20, ids: '1,2' }]);
+      useCfg({ ta: { url, schema: 'tenant_a', who: 'everyone', allowFunctions: ['sum_totals'], tables: { orders: { public: true } } } });
+      assert.deepEqual((await pdata.run('p', mallory, 'ta', { kind: 'sql', sql: 'SELECT sum_totals() AS t FROM orders LIMIT 1' })).rows, [{ t: '30' }]);
+    } finally {
+      const c3 = new pg.Client({ connectionString: url }); await c3.connect();
+      await c3.query('DROP SCHEMA tenant_a CASCADE; DROP SCHEMA tenant_b CASCADE'); await c3.end();
+    }
   });
   await pdata.closeAll();
 } else console.log('… Postgres tests skipped (no server at PG_TEST_URL or localhost:5433)');

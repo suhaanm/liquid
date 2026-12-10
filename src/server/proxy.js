@@ -7,13 +7,15 @@ import zlib from 'node:zlib';
 import net from 'node:net';
 import tls from 'node:tls';
 
-function decompress(buf, encoding) {
-  const e = String(encoding || '').toLowerCase();
-  if (e === 'gzip' || e === 'x-gzip') return zlib.gunzipSync(buf);
-  if (e === 'br') return zlib.brotliDecompressSync(buf);
-  if (e === 'deflate') { try { return zlib.inflateSync(buf); } catch (_) { return zlib.inflateRawSync(buf); } }
-  if (e === 'zstd' && zlib.zstdDecompressSync) return zlib.zstdDecompressSync(buf);
-  return buf;
+// A decompressing stream for the encodings browsers send, or null for identity (or one we can't read).
+function decoder(encoding) {
+  const e = String(encoding || '').toLowerCase().trim();
+  if (!e || e === 'identity') return 'identity';
+  if (e === 'gzip' || e === 'x-gzip') return zlib.createGunzip();
+  if (e === 'br') return zlib.createBrotliDecompress();
+  if (e === 'deflate') return zlib.createInflate();
+  if (e === 'zstd' && zlib.createZstdDecompress) return zlib.createZstdDecompress();
+  return null;
 }
 
 // Add the Liquid origin to an existing CSP and return the nonce (if any) to put on the script tag.
@@ -33,6 +35,18 @@ export function adjustCsp(header, liquidOrigin) {
     map.set(k, v);
   }
   return { header: Array.from(map, ([k, v]) => [k, ...v].join(' ')).join('; '), nonce };
+}
+
+// Where to put the tag in the start of a page that is still arriving: right after <head> once the whole head is here (so
+// a Liquid tag already in it is seen), or after <html>/<body> when the page has no head. -1: not yet (keep reading).
+const SNIFF_LIMIT = 256 * 1024;
+export function injectionPoint(text, done = false) {
+  const headEnd = text.search(/<\/head\s*>|<body[\s>]/i);
+  if (headEnd < 0 && !done && text.length < SNIFF_LIMIT) return -1;
+  const upTo = headEnd < 0 ? text : text.slice(0, headEnd);
+  if (/<script[^>]+\/liquid(\.min)?\.js/.test(upTo)) return null; // already integrated
+  for (const re of [/<head(\s[^>]*)?>/i, /<html(\s[^>]*)?>/i, /<body(\s[^>]*)?>/i]) { const m = re.exec(text); if (m) return m.index + m[0].length; }
+  return 0;
 }
 
 export function injectScript(html, tag) {
@@ -57,27 +71,35 @@ export function createProxy({ target, liquidServer, project, port = 4401, host =
     const upstream = lib.request({ protocol: t.protocol, hostname: t.hostname, port: t.port || (t.protocol === 'https:' ? 443 : 80), method: req.method, path: req.url, headers, rejectUnauthorized: false }, (up) => {
       const h = { ...up.headers };
       if (h.location) { try { const loc = new URL(h.location, t); if (loc.host === t.host) h.location = loc.pathname + loc.search + loc.hash; } catch (_) {} }
-      if (h['set-cookie']) h['set-cookie'] = [].concat(h['set-cookie']).map((c) => c.replace(/;\s*domain=[^;]+/i, '').replace(/;\s*secure/i, t.protocol === 'https:' ? '' : '$&'));
+      // Cookies keep Secure even from an https app: browsers accept Secure cookies on http://localhost, and __Secure-,
+      // __Host- and SameSite=None cookies are refused without it. Only the Domain goes (the proxy is another host).
+      if (h['set-cookie']) h['set-cookie'] = [].concat(h['set-cookie']).map((c) => c.replace(/;\s*domain=[^;]+/i, ''));
       const type = String(h['content-type'] || '');
       const isHtml = /text\/html/i.test(type) && req.method === 'GET' && up.statusCode !== 204 && up.statusCode !== 304;
       if (!isHtml) { res.writeHead(up.statusCode, h); up.pipe(res); return; }
-      const chunks = [];
-      up.on('data', (c) => chunks.push(c));
-      up.on('end', () => {
-        let body;
-        try { body = decompress(Buffer.concat(chunks), h['content-encoding']).toString('utf8'); }
-        catch (e) { res.writeHead(up.statusCode, h); res.end(Buffer.concat(chunks)); return; }
-        const csp = adjustCsp(h['content-security-policy'], liquidOrigin);
-        if (csp.header) h['content-security-policy'] = csp.header;
-        delete h['content-security-policy-report-only'];
-        const tag = `<script src="${liquidOrigin}/liquid.js"${attrs}${csp.nonce ? ` nonce="${csp.nonce}"` : ''}></script>`;
-        const out = Buffer.from(injectScript(body, tag), 'utf8');
-        delete h['content-encoding']; delete h['content-length']; delete h['transfer-encoding']; delete h.etag;
-        h['content-length'] = String(out.length);
-        res.writeHead(up.statusCode, h);
-        res.end(out);
-      });
-      up.on('error', () => { try { res.end(); } catch (_) {} });
+      const dec = decoder(h['content-encoding']);
+      if (!dec) { res.writeHead(up.statusCode, h); up.pipe(res); return; } // an encoding we can't read: untouched
+      const csp = adjustCsp(h['content-security-policy'], liquidOrigin);
+      if (csp.header) h['content-security-policy'] = csp.header;
+      delete h['content-security-policy-report-only'];
+      const tag = Buffer.from(`\n<script src="${liquidOrigin}/liquid.js"${attrs}${csp.nonce ? ` nonce="${csp.nonce}"` : ''}></script>`, 'utf8');
+      delete h['content-encoding']; delete h['content-length']; delete h['transfer-encoding']; delete h.etag;
+      res.writeHead(up.statusCode, h);
+      // Streamed pages (React/Next streaming, slow back ends) keep streaming: the start is held only until the head has
+      // arrived (usually the first chunk), the tag goes in, and everything after passes straight through.
+      const body = dec === 'identity' ? up : up.pipe(dec);
+      let held = []; let decided = false;
+      const flush = (done) => {
+        const buf = Buffer.concat(held); held = [];
+        const at = injectionPoint(buf.toString('latin1'), done); // latin1: one character per byte, so offsets are byte offsets
+        if (at === -1) { held = [buf]; return; }
+        decided = true;
+        res.write(at === null ? buf : Buffer.concat([buf.subarray(0, at), tag, buf.subarray(at)]));
+      };
+      body.on('data', (c) => { if (decided) { res.write(c); return; } held.push(c); flush(false); });
+      body.on('end', () => { if (!decided) flush(true); res.end(); });
+      body.on('error', () => { try { res.destroy(); } catch (_) {} });
+      if (body !== up) up.on('error', () => { try { res.destroy(); } catch (_) {} });
     });
     upstream.on('error', (e) => {
       if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/html; charset=utf-8' });

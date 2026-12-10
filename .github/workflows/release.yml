@@ -1,6 +1,6 @@
 name: Release
 
-# Push a tag like v0.4.1 (matching package.json) to publish the npm package, the Docker image and the GitHub release.
+# Push a tag like v0.5.0 (matching package.json) to publish the npm package, the Docker image and the GitHub release.
 on:
   push:
     tags: ['v*']
@@ -100,7 +100,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      # A smaller image without the cloud SDKs (Bedrock, Vertex AI, Foundry, Claude Platform on AWS): 0.4.1-slim, slim.
+      # A smaller image without the cloud SDKs (Bedrock, Vertex AI, Foundry, Claude Platform on AWS): 0.5.0-slim, slim.
       - id: meta-slim
         uses: docker/metadata-action@v5
         with:

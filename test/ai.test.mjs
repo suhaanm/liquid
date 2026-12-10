@@ -111,7 +111,7 @@ await t('presets and Gemini: endpoints filled in, env keys picked up, schema red
   const schema = sanitizeSchema(z.toJSONSchema(z.object({ a: z.string(), any: z.any(), nested: z.object({ b: z.number() }) })), true);
   assert.equal(JSON.stringify(schema).includes('additionalProperties'), false);
   assert.equal(JSON.stringify(schema).includes('$schema'), false);
-  assert.equal(schema.properties.any.type, 'object', 'an untyped value gets a type');
+  assert.ok(Array.isArray(schema.properties.any.anyOf) && schema.properties.any.anyOf.some((x) => x.type === 'string') && schema.properties.any.anyOf.some((x) => x.type === 'object'), 'an untyped value is described by the types it may take, not as an object');
   seen.length = 0; script = [{ content: 'z' }];
   await createProvider({ provider: 'gemini', baseUrl: FAKE, apiKey: 'sk-good' }).run({ system: 's', prompt: 'p', tools: echoTools([]), model: 'gemini-x' });
   assert.equal(JSON.stringify(seen[0].body.tools).includes('additionalProperties'), false);
@@ -161,7 +161,7 @@ await t('settings API: save a provider in the dashboard, used on the next reques
     assert.equal(seen[0].auth, 'Bearer sk-saved');
     assert.ok(seen[0].body.tools.some((x) => x.function.name === 'submit_change'), "Liquid's own tools were offered");
     assert.match(seen[1].body.messages.find((m) => m.role === 'tool').content, /<h1>Orders<\/h1>/, 'the inspect_page result went back to the model');
-    assert.equal(done.provider, 'custom'); assert.equal(done.input_tokens, 2000); assert.equal(done.cost_usd, (2000 * 2 + 400 * 8) / 1e6);
+    assert.equal(done.provider, 'custom'); assert.equal(done.inputTokens, 2000); assert.equal(done.costUsd, (2000 * 2 + 400 * 8) / 1e6); // (camelCase admin shapes since round 7)
     // Test and model list use the saved key when the form leaves it blank.
     script = [{ calls: [{ name: 'report_status', args: '{"status":"ok"}' }] }, { content: 'done' }];
     assert.equal((await admin('POST', '/v1/admin/ai/test', { provider: 'custom', baseUrl: FAKE, model: 'fake-large' })).data.ok, true);

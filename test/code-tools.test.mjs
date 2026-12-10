@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { codeTools, listFiles } from '../src/server/agent/tools.js';
+import { codeTools, listFiles, isSecretPath, safeResolve } from '../src/server/agent/tools.js';
 
 let n = 0;
 const t = async (name, fn) => { process.stdout.write(`… ${name}\n`); try { await fn(); n++; } catch (e) { console.log('FAIL', name, '\n ', e.stack || e.message); process.exitCode = 1; } };
@@ -71,6 +71,29 @@ await t('code in a folder that an enclosing repository ignores is still listed (
   fs.writeFileSync(path.join(outer, 'app/src/main.ts'), 'export const x = 1;\n');
   assert.match(await codeTools(path.join(outer, 'app'))[0].handler({ pattern: '**/*.ts' }), /src\/main\.ts/);
   fs.rmSync(outer, { recursive: true, force: true });
+});
+
+await t('secrets stay unreadable under another spelling, through a symlink, or in a data directory with any name', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'liquid-secrets-'));
+  fs.mkdirSync(path.join(root, '.git')); fs.writeFileSync(path.join(root, '.git/config'), '[remote] url = https://token@host\n');
+  fs.mkdirSync(path.join(root, '.liquid')); fs.writeFileSync(path.join(root, '.liquid/admin-token'), 'adm\n');
+  fs.writeFileSync(path.join(root, '.env'), 'SECRET=1\n');
+  fs.mkdirSync(path.join(root, 'config')); fs.symlinkSync('../.env', path.join(root, 'config/app.yml'));
+  const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'liquid-elsewhere-')); fs.writeFileSync(path.join(elsewhere, 'notes.txt'), 'not yours');
+  fs.symlinkSync(elsewhere, path.join(root, 'outside'));
+  fs.mkdirSync(path.join(root, 'var/liquid-data'), { recursive: true }); fs.writeFileSync(path.join(root, 'var/liquid-data/liquid.db'), 'x'); fs.writeFileSync(path.join(root, 'var/liquid-data/notes.txt'), 'private');
+  fs.writeFileSync(path.join(root, 'app.js'), 'ok\n');
+  const blocked = [path.join(root, 'var/liquid-data')];
+  const [listTool, readTool] = codeTools(root, { blocked });
+  for (const p of ['.GIT/config', '.Liquid/admin-token', '.git/CONFIG', 'config/app.yml']) await assert.rejects(readTool.handler({ path: p }), /secrets/, p);
+  await assert.rejects(readTool.handler({ path: 'outside/notes.txt' }), /outside the project/);
+  await assert.rejects(readTool.handler({ path: 'var/liquid-data/notes.txt' }), /Liquid's own data/);
+  assert.ok(isSecretPath('.\\config\\database.yml') && isSecretPath('.Docker/config.json') && isSecretPath('a/.SSH/id_rsa'), 'backslashes and other cases count');
+  assert.throws(() => safeResolve(root, '.GIT/config'), /secrets/);
+  assert.match(await readTool.handler({ path: 'app.js' }), /ok/);
+  const listed = await listTool.handler({ pattern: '**' });
+  assert.doesNotMatch(listed, /liquid-data/); assert.match(listed, /app\.js/);
+  fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(elsewhere, { recursive: true, force: true });
 });
 
 console.log(`code tools: ${n} groups passed${process.exitCode ? ' (with failures)' : ''}`);

@@ -1,7 +1,13 @@
-// Helpers for connector plugin authors whose source returns plain rows (a JSON file, a REST API, a
-// spreadsheet): apply Liquid's structured query to an array in memory.
+// Helpers for connector plugin authors.
+// Sources that return plain rows (a JSON file, a REST API, a spreadsheet): apply Liquid's structured query to an
+// array in memory.
 //   import { applyQuery, matchWhere, inferColumns } from 'useliquid/connectors';
+// SQL databases Liquid has no built-in driver for (SQL Server, Oracle, Snowflake…): compile the structured query to
+// parameterised SQL in that dialect, or in your own (an object with quote, placeholder and limit functions).
+//   import { compileSelect } from 'useliquid/connectors';
+//   const { text, params } = compileSelect('mssql', query);   // SELECT [Id] … WHERE [Total] > @p1 … FETCH NEXT 5 ROWS ONLY
 // Liquid has already checked tables, columns and conditions before your connector sees a query.
+export { compileSelect, compileWhere, compileInsert, compileUpdate, compileDelete, binder, quoteIdent, dialectOf } from './sql.js';
 
 const cmp = (a, b) => (a == null && b == null ? 0 : a == null ? -1 : b == null ? 1 : typeof a === 'number' && typeof b === 'number' ? a - b : String(a).localeCompare(String(b), undefined, { numeric: true }));
 const likeRe = (pattern, flags) => new RegExp('^' + String(pattern).replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*').replace(/_/g, '.') + '$', flags);

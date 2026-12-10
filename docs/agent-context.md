@@ -6,7 +6,8 @@ The agent works from four sources, all automatic except the last two which you o
    and secrets are never sent), the frameworks in use, and your design tokens and exemplar elements so new UI
    matches your look (it reuses your classes, including Vue/Angular/Svelte scoped-style attributes).
 2. **Your API traffic**: the endpoints the page called, with response shapes and short redacted samples, so
-   changes can call your real API (`ctx.api.get('/api/orders')`, same origin, the person's own session).
+   changes can call your real API (`ctx.api.get('/api/orders')`, same origin, the person's own session). Relative
+   URLs (in requests and in the snapshot's links) are resolved as the browser does, against the page's `<base href>`.
 3. **Your source code** (`source.root`): read-only file listing, reading and search, for requests from owners
    (`source.agentAccess`: `owners` by default, `everyone`, or `none`): the people using your app can't have the agent
    read your code to them. Secret files (`.env*`, keys and keystores, cloud and CI credentials, `.git`, `.ssh`,
@@ -27,7 +28,9 @@ The agent works from four sources, all automatic except the last two which you o
 4. **What you expose**: hand live state and actions to changes.
 
    ```js
-   Liquid.expose('cart', { description: 'Items in the cart', get: () => store.cart, call: ({ sku }) => store.add(sku) });
+   // works before liquid.js has loaded (an async tag), after, and when it never loads (an ad blocker): never throws
+   window.liquidQueue = window.liquidQueue || [];
+   window.liquidQueue.push(['expose', 'cart', { description: 'Items in the cart', get: () => store.cart, call: ({ sku }) => store.add(sku) }]);
    // React: useLiquidExpose('cart', { description, get: () => cart, call: addItem })
    ```
 

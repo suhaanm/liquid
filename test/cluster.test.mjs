@@ -61,7 +61,10 @@ const t = async (name, fn) => { process.stdout.write(`… ${name}\n`); try { awa
 const sess = async (srv, id) => (await call(srv, 'POST', '/v1/session', { project: 'cl', user: { id, name: id } })).data.session;
 
 await t('servers agree on the secrets: a session from one works on the other, and so does the admin token', async () => {
-  assert.equal(A.app.adminToken, B.app.adminToken);
+  // the database keeps only the generated token's hash: a server that didn't make it verifies against the hash
+  assert.ok(A.app.adminToken || B.app.adminToken, 'one of them made it');
+  const token = A.app.adminToken || B.app.adminToken;
+  for (const srv of [A, B]) assert.equal((await call(srv, 'GET', '/v1/admin/status', undefined, token)).status, 200);
   const s = await sess(A, 'ann');
   assert.equal((await call(B, 'GET', '/v1/changes', undefined, s)).status, 200);
 });
@@ -143,9 +146,10 @@ await t('ai.maxConcurrentTotal caps requests across all servers: one waits while
 });
 
 await t('a background job started on one server is read from the other', async () => {
-  const r = await call(A, 'POST', '/v1/admin/insights', { async: true }, A.app.adminToken);
+  const token = A.app.adminToken || B.app.adminToken; // whichever server made the generated token
+  const r = await call(A, 'POST', '/v1/admin/insights', { async: true }, token);
   assert.equal(r.status, 202);
-  const done = await until(async () => { const j = await call(B, 'GET', `/v1/admin/jobs/${r.data.jobId}`, undefined, B.app.adminToken); return j.data.status !== 'running' && j.data; }, 8000, 'job result on B');
+  const done = await until(async () => { const j = await call(B, 'GET', `/v1/admin/jobs/${r.data.jobId}`, undefined, token); return j.data.status !== 'running' && j.data; }, 8000, 'job result on B');
   assert.equal(done.status, 'done', JSON.stringify(done));
 });
 

@@ -1,0 +1,50 @@
+# liquid check in GitHub Actions: load the new build as each person who has changes, in Chromium on the runner, and
+# fail the job when a change no longer fits (an anchor is gone, a check fails, it throws). Copy this file to
+# .github/workflows/liquid-check.yml and adjust the build and preview steps.
+#
+# Repository secrets:
+#   LIQUID_URL       your Liquid server as the browser reaches it, e.g. https://app.example.com/liquid
+#   LIQUID_CI_TOKEN  a "deployer" admin token (check, export/import, no settings or erasing): an adminTokens entry in
+#                    the server's config, { "name": "ci", "token": "env:LIQUID_CI_TOKEN", "role": "deployer" }
+#                    (docs/configuration.md#admin-access)
+#
+# The build is served here (http://localhost:4173). That origin doesn't need to be in the server's "origins": the
+# page's requests to Liquid go out from this job (Playwright's request API), not from the browser.
+# Your project needs `useliquid` and `playwright` as dev dependencies (npm i -D useliquid playwright).
+# Exit codes: 0 every change fits, 1 some don't, 2 it could not run (server, token), 3 the token's role is refused.
+name: liquid check
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  liquid-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22        # Liquid needs Node.js 22.13 or newer
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      # Serve the build as you preview it: vite preview, next start, astro preview, a static file server…
+      - name: Start the app
+        run: |
+          npx vite preview --port 4173 --strictPort &
+          node -e "const t=Date.now();(async function w(){try{await fetch(process.argv[1]);}catch(_){if(Date.now()-t<60000)return setTimeout(w,1000);console.error('the app did not start');process.exit(1);}})()" http://localhost:4173
+      - run: npx playwright install --with-deps chromium
+      - name: liquid check
+        run: npx liquid check --url http://localhost:4173 --server "$LIQUID_URL" --token "$LIQUID_CI_TOKEN"
+        # (--project <id> when the repository has no liquid.config.json naming it; --repair to start repairs for what
+        # broke; --json for a machine-readable report)
+        env:
+          LIQUID_URL: ${{ secrets.LIQUID_URL }}
+          LIQUID_CI_TOKEN: ${{ secrets.LIQUID_CI_TOKEN }}
+
+# Checking a preview deployment instead (Vercel, Netlify, Render…): run on `deployment_status` and pass its URL:
+#   on: deployment_status
+#   if: github.event.deployment_status.state == 'success'
+#   run: npx liquid check --url "${{ github.event.deployment_status.target_url }}" --server "$LIQUID_URL" --token "$LIQUID_CI_TOKEN"

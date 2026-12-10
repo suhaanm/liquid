@@ -67,11 +67,34 @@ ${kind === 'native' ? '<dialog id="box"><h2 class="title">Edit invoice</h2><inpu
   document.addEventListener('keydown', (e) => { if (e.key === 's' && !/INPUT|TEXTAREA/.test(e.target.tagName)) log('shortcut'); });
   ${behaviours[kind] || ''}
 </script>
-<script src="${LIQ}/liquid.js" data-project="ov" data-user-id="pat" data-user-name="Pat" ${attrs}></script></body></html>`;
+<script src="${LIQ}/liquid.js" data-project="ov" data-debug data-user-id="pat" data-user-name="Pat" ${attrs}></script></body></html>`;
+// Pages for the layers Liquid has to stay above (round 8: L7, L8, L10).
+const tag = (attrs = '', user = 'pat') => `<script src="${LIQ}/liquid.js" data-project="ov" data-debug data-user-id="${user}" data-user-name="Pat" ${attrs}></script>`;
+const layerPages = {
+  // two app popovers in the top layer: a full-viewport manual overlay, and one opened later
+  popover: () => `<main><h1>App</h1><button id="opener">Open</button></main>
+<div id="pop" popover="manual" style="position:fixed;inset:0;width:100vw;height:100vh;max-width:none;max-height:none;margin:0;border:0;background:rgba(0,0,0,.45)"><h2 class="title">Overlay</h2></div>
+<div id="pop2" popover="manual" style="position:fixed;inset:auto 0 0 0;width:100vw;height:50vh;max-width:none;margin:0;border:0;background:#fff">Another layer</div>
+<script>document.getElementById('opener').onclick = () => document.getElementById('pop').showPopover();</script>${tag()}`,
+  // a cookie banner on the highest layer, across the bottom where the panel opens
+  banner: (q) => `<main><h1>App</h1></main><div id="banner" style="position:fixed;left:0;right:0;bottom:0;height:160px;z-index:2147483647;background:#eee">We use cookies</div>${tag(q.get('z') ? `data-z-index="${Number(q.get('z'))}"` : '')}`,
+  // a modal mounted later, hidden for a moment before it shows (no attribute changes when it does)
+  late: () => `<main><h1>App</h1><button id="opener">Open</button></main>
+<script>document.getElementById('opener').onclick = () => { const d = document.createElement('div'); d.id = 'late'; d.setAttribute('role', 'dialog'); d.setAttribute('aria-modal', 'true'); d.style.cssText = 'position:fixed;inset:20%;background:#fff;visibility:hidden'; d.innerHTML = '<h2 class="title">Late</h2><input>'; document.body.append(d); setTimeout(() => { d.style.visibility = 'visible'; }, 300); };</script>${tag()}`,
+  // (someone with no changes of their own: what runs is Liquid's idle state, nothing a change waits for)
+  // a modal that is always aria-modal and shown by a class (no element added, no attribute Liquid watches page-wide)
+  classmodal: () => `<style>.m{display:none;position:fixed;inset:20%;background:#fff}.m.show{display:block}</style><main><h1>App</h1><button id="opener">Open</button></main>
+<div id="cm" class="m" role="dialog" aria-modal="true"><h2 class="title">Modal</h2><input></div>
+<script>document.getElementById('opener').onclick = () => document.getElementById('cm').classList.toggle('show');</script>${tag()}`,
+  // a page that keeps adding elements (a feed, a log) ten times a second
+  busy: (q) => `<main><h1>App</h1><div id="feed"></div></main><script>setInterval(() => { const f = document.getElementById('feed'); f.append(document.createElement('p')); if (f.children.length > 50) f.firstChild.remove(); }, 100);</script>${tag(q.get('widget') === 'off' ? 'data-widget="false"' : '', `busy-${Date.now().toString(36)}`)}`,
+  idle: (q) => `<main><h1>App</h1><p>Nothing happens here.</p></main>${tag(q.get('widget') === 'off' ? 'data-widget="false"' : '', `idle-${Date.now().toString(36)}`)}`,
+};
 const app = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://x');
   const kind = u.pathname.slice(1);
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+  if (layerPages[kind]) { res.end(`<!doctype html><html><head><meta charset="utf-8"><title>${kind}</title></head><body>${layerPages[kind](u.searchParams)}</body></html>`); return; }
   res.end(pageHtml(kind, u.searchParams.get('rtl') ? `data-dir="rtl" data-labels='{"Change anything…":"غيّر أي شيء…"}'` : ''));
 });
 const APP = await new Promise((r) => app.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${app.address().port}`)));
@@ -79,8 +102,10 @@ const APP = await new Promise((r) => app.listen(0, '127.0.0.1', () => r(`http://
 const browser = await launchBrowser();
 const ctx = await browser.newContext();
 let n = 0;
-const t = async (name, fn) => { process.stdout.write(`… ${name}\n`); try { await fn(); n++; } catch (e) { console.log('FAIL', name, '\n ', e.stack || e.message); process.exitCode = 1; } };
-const ready = (p) => p.waitForFunction(() => window.Liquid && window.Liquid.core && window.Liquid.core.state.session, null, { timeout: 20000 });
+// (ONLY=<words>|<words> runs just the groups whose name has them, for working on one)
+const t = async (name, fn) => { if (process.env.ONLY && !process.env.ONLY.split('|').some((w) => name.includes(w))) return; process.stdout.write(`… ${name}\n`); try { await fn(); n++; } catch (e) { console.log('FAIL', name, '\n ', e.stack || e.message); process.exitCode = 1; } };
+// the session and the widget (built when the browser is idle, which can come after the session)
+const ready = (p) => p.waitForFunction(() => window.Liquid && window.Liquid.core && window.Liquid.core.state.session && document.querySelector('liquid-widget'), null, { timeout: 20000 });
 const W = (p, sel) => p.locator(`liquid-widget ${sel}`);
 const log = (p) => p.locator('#log').textContent();
 const focusedInLiquid = (p) => p.evaluate(() => { const h = document.querySelector('liquid-widget'); return !!(h && h.shadowRoot.activeElement && h.shadowRoot.activeElement.dataset.el === 'input'); });
@@ -104,6 +129,10 @@ async function scenario(kind, { escape = true } = {}) {
   assert.doesNotMatch(await log(p), /closed/, `${kind}: the overlay stays open`);
   await p.keyboard.press('Enter');
   await W(p, '[data-el=keep]').waitFor({ timeout: 20000 });
+  // focus followed the bar from the field to the result, and the app's focus trap didn't take it
+  const inLiquid = () => p.evaluate(() => { const a = document.querySelector('liquid-widget').shadowRoot.activeElement; return a ? a.dataset.el : null; });
+  await p.waitForFunction(() => { const a = document.querySelector('liquid-widget').shadowRoot.activeElement; return a && a.dataset.el === 'proposal'; }, null, { timeout: 3000 }).catch(() => {});
+  assert.equal(await inLiquid(), 'proposal', `${kind}: focus is on the result`);
   assert.equal(await p.locator('#box .title').evaluate((e) => getComputedStyle(e).color), 'rgb(200, 0, 0)', `${kind}: the preview applies inside the overlay`);
   await W(p, '[data-el=keep]').click();
   await W(p, '[data-el=toast]:has-text("Kept")').first().waitFor();
@@ -136,6 +165,9 @@ await t('a modal <dialog>: Liquid moves inside it and into the top layer, takes 
 await t('a Radix-style focus scope and dismissable layer (shadcn/ui): focus stays in Liquid, outside clicks and Escape leave the dialog open', async () => {
   const p = await scenario('radix');
   assert.equal(await p.evaluate(() => document.querySelector('liquid-widget').parentElement.id), 'box', 'followed the focus trap into its container');
+  // the app closes it with the hidden attribute (no event, no element removed): Liquid comes back out at once
+  await p.evaluate(() => { document.getElementById('box').hidden = true; });
+  await p.waitForFunction(() => document.querySelector('liquid-widget').parentElement === document.documentElement, null, { timeout: 1500 });
   await p.close();
 });
 
@@ -172,6 +204,111 @@ await t('right-to-left: data-dir="rtl" with translated labels', async () => {
   await p.keyboard.press('Alt+L'); await W(p, '.lq.open [data-el=dock]').waitFor();
   assert.equal(await W(p, '[data-el=input]').getAttribute('placeholder'), 'غيّر أي شيء…');
   await p.close();
+});
+
+// ---------- round 8: layers (L8, L10) and no polling (L7) ----------
+const hitsHost = (p, sel) => p.evaluate((s) => { const h = document.querySelector('liquid-widget'); const r = h.shadowRoot.querySelector(s).getBoundingClientRect(); return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === h; }, sel);
+
+await t('an app popover in the top layer (a full-viewport popover="manual" overlay) never hides the orb or the panel', async () => {
+  const p = await ctx.newPage();
+  const errors = []; p.on('pageerror', (e) => errors.push(e.message));
+  await p.goto(`${APP}/popover`); await ready(p);
+  if (!(await p.evaluate(() => typeof HTMLElement.prototype.showPopover === 'function'))) { console.log('   (no popovers in this browser)'); await p.close(); return; }
+  await p.click('#opener');
+  await p.waitForFunction(() => document.querySelector('liquid-widget').matches(':popover-open'), null, { timeout: 3000 });
+  assert.equal(await hitsHost(p, '[data-el=launcher]'), true, 'the orb is above the overlay');
+  await W(p, '[data-el=launcher]').click(); await W(p, '.lq.open [data-el=dock]').waitFor();
+  // another popover opened after Liquid went up: Liquid goes above it again
+  await p.evaluate(() => document.getElementById('pop2').showPopover());
+  await p.waitForFunction(() => { const h = document.querySelector('liquid-widget'); const r = h.shadowRoot.querySelector('[data-el=input]').getBoundingClientRect(); return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === h; }, null, { timeout: 3000 });
+  await W(p, '[data-el=input]').click(); await p.keyboard.type('abc');
+  assert.equal(await W(p, '[data-el=input]').inputValue(), 'abc');
+  await p.evaluate(() => { document.getElementById('pop').hidePopover(); document.getElementById('pop2').hidePopover(); });
+  await p.waitForFunction(() => !document.querySelector('liquid-widget').hasAttribute('popover'), null, { timeout: 3000 });
+  assert.deepEqual(errors, []);
+  await p.close();
+});
+
+await t('z-index: the highest by default, and a banner on that layer too stays under the panel; data-z-index still sets it', async () => {
+  const p = await ctx.newPage();
+  await p.goto(`${APP}/banner`); await ready(p);
+  assert.equal(await p.evaluate(() => getComputedStyle(document.querySelector('liquid-widget')).zIndex), '2147483647');
+  await p.keyboard.press('Alt+L'); await W(p, '.lq.open [data-el=dock]').waitFor();
+  await p.waitForTimeout(400);
+  assert.equal(await hitsHost(p, '[data-el=input]'), true, 'the panel is above the banner');
+  await p.goto(`${APP}/banner?z=10`); await ready(p);
+  assert.equal(await p.evaluate(() => getComputedStyle(document.querySelector('liquid-widget')).zIndex), '10');
+  await p.close();
+});
+
+await t('a modal mounted later that shows a moment after (no attribute change) is followed, and left when it goes', async () => {
+  const p = await ctx.newPage();
+  await p.goto(`${APP}/late`); await ready(p);
+  await p.click('#opener');
+  await p.waitForFunction(() => document.querySelector('liquid-widget').parentElement.id === 'late', null, { timeout: 2500 });
+  await p.evaluate(() => document.getElementById('late').remove());
+  await p.waitForFunction(() => { const h = document.querySelector('liquid-widget'); return h && h.parentElement === document.documentElement; }, null, { timeout: 2500 });
+  await p.close();
+});
+
+await t('a modal that is always aria-modal and shown or hidden by a class is followed at once', async () => {
+  const p = await ctx.newPage();
+  await p.goto(`${APP}/classmodal`); await ready(p);
+  await p.click('#opener');
+  await p.waitForFunction(() => document.querySelector('liquid-widget').parentElement.id === 'cm', null, { timeout: 600 });
+  await p.evaluate(() => document.getElementById('cm').classList.remove('show'));
+  await p.waitForFunction(() => { const h = document.querySelector('liquid-widget'); return h && h.parentElement === document.documentElement; }, null, { timeout: 600 });
+  await p.close();
+});
+
+await t('idle: the widget wakes no timers on a page where nothing happens (visible or hidden): it follows events, not a clock', async () => {
+  // every setTimeout / setInterval callback scheduled from liquid.js is counted
+  const count = () => {
+    window.__wakes = 0; window.__by = {};
+    for (const k of ['setTimeout', 'setInterval']) {
+      const orig = window[k];
+      window[k] = function (fn, ms, ...a) {
+        const st = new Error().stack || '';
+        if (typeof fn === 'function' && /liquid\.js/.test(st)) {
+          const f = fn; const key = `${k} ${ms} ${st.split('\n').slice(2, 5).join(' | ')}`;
+          fn = function () { window.__wakes++; window.__by[key] = (window.__by[key] || 0) + 1; return f.apply(this, arguments); };
+        }
+        return orig.call(this, fn, ms, ...a);
+      };
+    }
+  };
+  const c2 = await browser.newContext(); await c2.addInitScript(count);
+  const measure = async (widget) => {
+    const p = await c2.newPage();
+    await p.goto(`${APP}/idle${widget ? '' : '?widget=off'}`);
+    await p.waitForFunction((w) => window.Liquid && window.Liquid.core && window.Liquid.core.state.session && (!w || document.querySelector('liquid-widget')), widget, { timeout: 20000 });
+    await p.waitForTimeout(2500); // start-up done
+    await p.evaluate(() => { window.__wakes = 0; });
+    await p.waitForTimeout(10000);
+    const visible = await p.evaluate(() => window.__wakes);
+    if (process.env.WAKES) console.log(widget, await p.evaluate(() => JSON.stringify(window.__by, null, 1)));
+    await p.evaluate(() => { for (const [k, v] of [['hidden', true], ['visibilityState', 'hidden']]) Object.defineProperty(document, k, { configurable: true, get: () => v }); document.dispatchEvent(new Event('visibilitychange')); window.__wakes = 0; });
+    await p.waitForTimeout(10000);
+    const hidden = await p.evaluate(() => window.__wakes);
+    await p.close();
+    return { visible, hidden };
+  };
+  // a busy page (an element added ten times a second): Liquid looks at most about once a second, not per change
+  const busy = async (widget) => {
+    const p = await c2.newPage();
+    await p.goto(`${APP}/busy${widget ? '' : '?widget=off'}`);
+    await p.waitForFunction((w) => window.Liquid && window.Liquid.core && window.Liquid.core.state.session && (!w || document.querySelector('liquid-widget')), widget, { timeout: 20000 });
+    await p.waitForTimeout(2500); await p.evaluate(() => { window.__wakes = 0; }); await p.waitForTimeout(6000);
+    const n = await p.evaluate(() => window.__wakes); await p.close(); return n;
+  };
+  const [bOn, bOff] = [await busy(true), await busy(false)];
+  assert.ok(bOn - bOff <= 12, `busy page, 6 s: ${bOn} wakeups with the widget, ${bOff} without`);
+  const [on, off] = [await measure(true), await measure(false)];
+  // (the rest of Liquid wakes the same with or without the widget, give or take a timer's phase: polling once a second
+  // or every 2.5 s, as the widget did, would be 10 to 14 more)
+  assert.ok(on.visible - off.visible <= 3, `visible, 10 s: ${on.visible} wakeups with the widget, ${off.visible} without`);
+  assert.ok(on.hidden - off.hidden <= 3, `hidden, 10 s: ${on.hidden} wakeups with the widget, ${off.hidden} without`);
+  await c2.close();
 });
 
 await browser.close(); app.close(); await liquid.close();

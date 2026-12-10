@@ -24,10 +24,13 @@ const mock = async ({ prompt }) => {
   if (/Kept changes \(title/.test(prompt)) return '## Themes\n- People want bigger tables';
   return 'An answer, no change needed.';
 };
+// every server made here is closed at the end, also when a group failed half-way (otherwise the process never exits)
+const opened = [];
 const mk = async (extra = {}, env = {}) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'liquid-ops-'));
   const cfg = resolveConfig({ project: 'ops', origins: ['http://localhost:*'], identity: { mode: 'open', owners: ['olga'] }, ai: { provider: 'mock', mock }, ...extra }, { cwd: dir, env });
   const app = await createLiquidServer(cfg, { log: quiet });
+  opened.push(app);
   const url = await app.listen(0, '127.0.0.1');
   return { app, url, dir };
 };
@@ -86,11 +89,12 @@ await t('a job interrupted by a server that stopped is marked as such', async ()
   assert.equal(j.data.status, 'error'); assert.match(j.data.error, /stopped/);
 });
 
-await t('liquid check from CI: the plan needs the admin token, results are recorded only for this project', async () => {
+await t('liquid check from CI: the plan needs the admin token or an owner of the project, results are recorded only for this project', async () => {
   const s = await sess(A, 'olga');
   const plan = await call(A, 'POST', '/v1/admin/check/plan', {}, ADMIN);
   assert.equal(plan.status, 200); assert.ok(Array.isArray(plan.data.targets));
-  assert.equal((await call(A, 'POST', '/v1/admin/check/plan', {}, s)).status, 403, 'an owner session cannot get sessions for other people');
+  assert.equal((await call(A, 'POST', '/v1/admin/check/plan', {}, s)).status, 200, 'an owner of the project may plan a check (CI with an owner\'s session)');
+  assert.equal((await call(A, 'POST', '/v1/admin/check/plan', {}, await sess(A, 'not-an-owner'))).status, 403, 'nobody else');
   const { id } = await A.app.changes.saveProposal({ project: 'ops', userId: 'mia', change: { title: 'Checked', summary: '', routes: ['**'], css: 'a{}', js: '', anchors: [], checks: [] }, reason: 'created', runId: null });
   await A.app.changes.activate(id, 1);
   const res = await call(A, 'POST', '/v1/admin/check/results', { results: [{ changeId: id, userId: 'mia', status: 'ok', url: 'http://localhost:3000/' }, { changeId: 'chg_not_here', userId: 'x', status: 'broken' }] }, ADMIN);
@@ -235,7 +239,8 @@ await t('staging → production: export changes for everyone, import them elsewh
   const id = (await P.app.changes.saveProposal({ project: 'ops', userId: 'olga', change: { title: 'Wide tables', summary: 's', routes: ['/orders'], css: 'table { width: 100% }', js: '', anchors: [], checks: [] }, reason: 'created', runId: null })).id;
   await P.app.changes.activate(id, 1);
   const g = (await call(P, 'POST', `/v1/admin/changes/${id}/global`, {}, P.app.adminToken)).data.change;
-  assert.equal((await call(P, 'GET', '/v1/admin/project/export', undefined, await sess(P, 'olga'))).status, 403, 'an owner session cannot export; the admin token can');
+  assert.equal((await call(P, 'GET', '/v1/admin/project/export', undefined, await sess(P, 'olga'))).status, 200, 'an owner of the project may export it (as the admin token may)');
+  assert.equal((await call(P, 'GET', '/v1/admin/project/export', undefined, await sess(P, 'not-an-owner'))).status, 403, 'nobody else');
   const exp = (await call(P, 'GET', '/v1/admin/project/export', undefined, P.app.adminToken)).data;
   assert.equal(exp.changes.length, 1); assert.equal(exp.changes[0].id, g.id); assert.match(exp.origin, /:ops$/);
   const r1 = (await call(Q, 'POST', '/v1/admin/project/import', exp, Q.app.adminToken)).data;
@@ -282,7 +287,7 @@ await t('a slow SQLite connector query is stopped at its time limit without hold
 
 await t('liquid db backup copies the SQLite database while it is in use, WAL included', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'liquid-bk-'));
-  const B = await (async () => { const cfg = resolveConfig({ project: 'bk', dataDir: path.join(dir, '.liquid'), ai: { provider: 'mock', mock } }, { cwd: dir, env: {} }); const app = await createLiquidServer(cfg, { log: quiet }); return app; })();
+  const B = await (async () => { const cfg = resolveConfig({ project: 'bk', dataDir: path.join(dir, '.liquid'), ai: { provider: 'mock', mock } }, { cwd: dir, env: {} }); const app = await createLiquidServer(cfg, { log: quiet }); opened.push(app); return app; })();
   await B.db.run("INSERT INTO kv (key, value) VALUES ('probe', 'still-in-wal')");
   const { spawnSync } = await import('node:child_process');
   const out = path.join(dir, 'copy.db');
@@ -295,4 +300,6 @@ await t('liquid db backup copies the SQLite database while it is in use, WAL inc
 });
 
 await A.app.close();
+for (const app of opened) await app.close({ delayMs: 0, timeoutMs: 500, runDrainMs: 0 }).catch(() => {}); // (closing twice is a no-op)
 console.log(`operations: ${n} groups passed${process.exitCode ? ' (with failures)' : ''}`);
+process.exit(process.exitCode || 0);

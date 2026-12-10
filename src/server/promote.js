@@ -91,7 +91,7 @@ export function createPromoter({ db, changes, provider = null, providerFor = nul
     const wt = fs.mkdtempSync(path.join(os.tmpdir(), 'liquid-promote-'));
     fs.rmSync(wt, { recursive: true, force: true });
     await git(top, 'worktree', 'add', '-b', branch, wt, 'HEAD');
-    emit(id, 'step', { label: `Created branch ${branch}` });
+    emit(id, 'step', { label: `Created branch ${branch}`, labelKey: 'Created branch {branch}', labelVars: { branch } });
     const appRoot = path.join(wt, sub);
     try {
       const state = { finished: null };

@@ -50,6 +50,84 @@ function pathFor(c) {
   return (c.routes || []).some((r) => r === '**' || r === '*') ? '/' : null;
 }
 
+// The page's requests to the Liquid server go through this process (Playwright's request API, which no CORS rule
+// applies to), so a check works from any CI origin, also one that isn't in "origins": a preview URL, localhost:4173.
+// They are sent without the Origin header, as from any server-side client (the session is the person's, minted by the
+// plan). The event stream is answered with an empty one: the page loads its changes without it.
+const LIQUID_REQUEST_HEADERS_DROPPED = new Set(['origin', 'referer', 'host', 'content-length', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade']);
+const RESPONSE_HEADERS_DROPPED = new Set(['content-encoding', 'content-length', 'transfer-encoding', 'connection', 'keep-alive']);
+const LIQUID_PATH = /\/(liquid(\.min|\.panel)?\.m?js|v1\/(session|stream|changes|health|notifications|runs|requests|fn|data|code)\b)/;
+const originOf = (u) => { try { const o = new URL(u).origin; return o && o !== 'null' ? o : null; } catch (_) { return null; } };
+
+export async function routeLiquidRequests(ctx, server, { timeoutMs = 20000, problems = null } = {}) {
+  const base = String(server).replace(/\/+$/, '');
+  const basePath = new URL(base).pathname.replace(/\/+$/, '');
+  const ours = (u) => { const href = typeof u === 'string' ? u : u.href; return href === base || href.startsWith(`${base}/`) || href.startsWith(`${base}?`); };
+  await ctx.route(ours, async (route) => {
+    const req = route.request();
+    let pageOrigin = null;
+    try { pageOrigin = (await req.headerValue('origin')) || originOf(req.frame().url()); } catch (_) {}
+    if (pageOrigin === 'null') pageOrigin = null;
+    const cors = pageOrigin ? { 'access-control-allow-origin': pageOrigin, 'access-control-allow-credentials': 'true', vary: 'Origin' } : {};
+    try {
+      if (req.method() === 'OPTIONS') {
+        const asked = (await req.headerValue('access-control-request-headers')) || 'authorization, content-type';
+        return await route.fulfill({ status: 204, headers: { ...cors, 'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS', 'access-control-allow-headers': asked, 'access-control-max-age': '600' } });
+      }
+      const p = new URL(req.url()).pathname.slice(basePath.length);
+      if (p === '/v1/stream') return await route.fulfill({ status: 200, headers: { ...cors, 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store' }, body: ': liquid check\n\n' });
+      const headers = {};
+      for (const [k, v] of Object.entries(await req.allHeaders())) if (!k.startsWith(':') && !LIQUID_REQUEST_HEADERS_DROPPED.has(k)) headers[k] = v;
+      let res;
+      try { res = await route.fetch({ headers, timeout: timeoutMs, maxRedirects: 0 }); }
+      catch (e) {
+        if (problems && !problems.unreachable) problems.unreachable = `${req.url()}: ${String(e.message || e).split('\n')[0]}`;
+        return await route.abort('connectionfailed');
+      }
+      const out = { ...cors };
+      for (const [k, v] of Object.entries(res.headers())) if (!RESPONSE_HEADERS_DROPPED.has(k) && !k.startsWith('access-control-')) out[k] = v;
+      Object.assign(out, cors);
+      return await route.fulfill({ status: res.status(), headers: out, body: await res.body() });
+    } catch (_) { /* the page closed while the request was on its way */ }
+  });
+  return ours;
+}
+
+// Requests the page made to a Liquid server other than the one checked (its script tag's data-server, say) go out from
+// the browser and may be refused for their origin: that is said in the results, not reported as broken changes.
+function watchProblems(page, ours, problems) {
+  page.on('console', (m) => {
+    const t = m.text();
+    if (m.type() === 'error' && /CORS policy|Access-Control-Allow-Origin|Cross-Origin Request Blocked/i.test(t) && LIQUID_PATH.test(t) && !problems.cors) {
+      problems.cors = t.slice(0, 400).replace(/\.+$/, '');
+      const at = /(https?:\/\/[^\s'"]+)/.exec(t); if (at) problems.url = at[1];
+    }
+  });
+  page.on('requestfailed', (r) => {
+    if (ours(r.url()) || problems.failed) return;
+    if (LIQUID_PATH.test(new URL(r.url()).pathname)) problems.failed = `${r.url().split('?')[0]}: ${(r.failure() && r.failure().errorText) || 'failed'}`;
+  });
+  page.on('response', async (r) => {
+    if (ours(r.url()) || r.status() !== 403 || !/\/v1\//.test(r.url()) || problems.origin) return;
+    try { const j = await r.json(); if (j && /Origin .* is not allowed/.test(String(j.error))) { problems.origin = String(j.error).replace(/\.+$/, ''); problems.url = r.url(); } } catch (_) {}
+  });
+}
+
+export function explainProblems(problems, { server, pageOrigin }) {
+  if (!problems) return null;
+  if (problems.origin || problems.cors) {
+    const head = `the page's Liquid was refused by a Liquid server for its origin${pageOrigin ? ` (${pageOrigin})` : ''}: ${problems.origin || problems.cors}. `;
+    const base = String(server).replace(/\/+$/, '');
+    const there = problems.url && (problems.url === base || problems.url.startsWith(`${base}/`));
+    return head + (there
+      ? `Add the origin to "origins" (LIQUID_ORIGINS) of ${server}`
+      : `The page talks to a Liquid server other than ${server} (its script tag's data-server?): check against that server (--server), or add the origin to its "origins" (LIQUID_ORIGINS)`);
+  }
+  if (problems.unreachable) return `the Liquid server could not be reached from here: ${problems.unreachable}`;
+  if (problems.failed) return `the page's requests to Liquid failed: ${problems.failed}`;
+  return null;
+}
+
 export async function executeCheck({ plan, baseUrl, server, chromium, timeoutMs = 20000, headless = true, repair = false, log = () => {} }) {
   if (!baseUrl) { const e = new Error('Pass the URL of the running app to check, e.g. --url http://localhost:3000'); e.status = 400; throw e; }
   const base = new URL(baseUrl);
@@ -68,19 +146,36 @@ export async function executeCheck({ plan, baseUrl, server, chromium, timeoutMs 
         urls.get(url).push(c);
       }
       const ctx = await browser.newContext();
-      await ctx.addInitScript(({ project: pr, server: s, session: sess }) => { window.liquidSettings = { project: pr, server: s, session: sess, check: true, widget: false }; }, { project: plan.project, server, session: target.session });
+      const problems = {};
+      const ours = await routeLiquidRequests(ctx, server, { timeoutMs, problems });
+      // The check's settings win over the page's own window.liquidSettings (assigned later by the app's code).
+      await ctx.addInitScript(({ project: pr, server: s, session: sess }) => {
+        // (on for the check even where the app keeps Liquid off: consent gating, a tests switch, a crawler rule)
+        // (debug: Liquid.core, read below for a repair's page context; `check` implies it, said here for clarity)
+        const keep = { project: pr, server: s, session: sess, check: true, debug: true, widget: false, auto: true, disabled: false, bots: 'run' };
+        let value = { ...keep };
+        try { Object.defineProperty(window, 'liquidSettings', { configurable: true, enumerable: true, get: () => value, set: (v) => { value = { ...(v && typeof v === 'object' ? v : {}), ...keep }; } }); }
+        catch (_) { window.liquidSettings = keep; }
+      }, { project: plan.project, server, session: target.session });
       for (const [url, cs] of urls) {
         log(`checking ${url} as ${userId}`);
         const page = await ctx.newPage();
+        for (const k of Object.keys(problems)) delete problems[k];
+        watchProblems(page, ours, problems);
+        const why = () => explainProblems(problems, { server, pageOrigin: base.origin });
         try {
           await page.goto(url, { waitUntil: 'load', timeout: timeoutMs });
-          const hasLiquid = await page.evaluate(() => !!(window.Liquid && window.Liquid.version));
-          if (!hasLiquid) { await page.addScriptTag({ url: `${server}/liquid.js` }); await page.evaluate(() => window.Liquid.init()); }
-          await page.waitForFunction(() => window.__liquidCheck, null, { timeout: timeoutMs });
+          const state = await page.evaluate(() => ({ has: !!(window.Liquid && window.Liquid.version), ready: typeof window.__liquidCheck === 'function' }));
+          if (!state.has) { await page.addScriptTag({ url: `${server}/liquid.js` }); await page.evaluate(() => window.Liquid.init()); }
+          // a tag that waits for Liquid.init() (data-auto="false", after consent): the check starts it
+          else if (!state.ready) await page.evaluate(() => { try { window.Liquid.init(); } catch (_) {} });
+          await page.waitForFunction(() => window.__liquidCheck, null, { timeout: timeoutMs }).catch(() => {
+            throw new Error(`Liquid did not start on this page within ${Math.round(timeoutMs / 1000)} s (is the tag turned off with data-disabled?)`);
+          });
           const report = await page.evaluate(() => window.__liquidCheck());
           for (const c of cs) {
             const r = report.find((x) => x.id === c.id);
-            if (!r) { results.push({ changeId: c.id, title: c.title, version: c.version, userId, url, status: 'skipped', reason: 'not active on this page' }); continue; }
+            if (!r) { results.push({ changeId: c.id, title: c.title, version: c.version, userId, url, status: why() ? 'error' : 'skipped', reason: why() || 'not active on this page' }); continue; }
             const missing = r.anchors.filter((a) => !a.found);
             const failed = r.checks.filter((k) => k.status === 'fail');
             const status = r.crashed || r.errors.length ? 'crashed' : missing.length ? 'broken' : failed.length ? 'warning' : 'ok';
@@ -92,7 +187,8 @@ export async function executeCheck({ plan, baseUrl, server, chromium, timeoutMs 
             results.push(out);
           }
         } catch (e) {
-          for (const c of cs) results.push({ changeId: c.id, title: c.title, version: c.version, userId, url, status: 'error', reason: String(e.message || e).split('\n')[0] });
+          const reason = why() || String(e.message || e).split('\n')[0];
+          for (const c of cs) results.push({ changeId: c.id, title: c.title, version: c.version, userId, url, status: 'error', reason });
         } finally { await page.close().catch(() => {}); }
       }
       await ctx.close().catch(() => {});

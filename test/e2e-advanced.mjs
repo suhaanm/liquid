@@ -1,7 +1,8 @@
 // Owner flows and resilience: apply for everyone (+ hide for me), liquid check (CI), auto-repair after
 // an app update (vanilla DEMO_VERSION=2), promote to code on a git repo, and the zero-setup proxy.
 // Needs: a mock Liquid server started from demos/ (default :4410; pass another as the first argument),
-// ADMIN_TOKEN for it, vanilla on :5101 and streamlit on :5110.
+// ADMIN_TOKEN for it, vanilla on :5101 and streamlit on :5110 (APP=http://localhost:<port> runs vanilla on another
+// port, STREAMLIT=<url> and PROXY_PORT=<port> move the proxy step).
 import { launchBrowser } from './helpers.mjs';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
@@ -16,6 +17,8 @@ const RUN = process.env.RUN_ID || Date.now().toString(36);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DEMOS = path.join(ROOT, 'demos');
 const ADMIN = process.env.ADMIN_TOKEN;
+const APP = (process.env.APP || 'http://localhost:5101').replace(/\/$/, '');
+const APP_PORT = Number(new URL(APP).port) || 80;
 let passed = 0; let failed = 0;
 async function step(name, fn) { const t0 = Date.now(); try { await fn(); passed++; console.log(`  ✓ ${name} (${Date.now() - t0}ms)`); } catch (e) { failed++; console.log(`  ✕ ${name}\n      ${String(e.message).split('\n').slice(0, 5).join('\n      ')}`); } }
 const admin = (p, project, opts = {}) => fetch(`${SERVER}${p}${p.includes('?') ? '&' : '?'}project=${project}`, { ...opts, headers: { Authorization: `Bearer ${ADMIN}`, 'Content-Type': 'application/json' } }).then(async (r) => { const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); return j; });
@@ -30,8 +33,9 @@ async function user(id, extra = {}) {
 async function askAndKeep(page, text, title) { await ask(page, text); await waitResult(page, title); await keep(page); }
 let vanilla = null;
 function startVanilla(v2) {
-  try { execFileSync('bash', ['-c', "lsof -ti tcp:5101 | xargs kill 2>/dev/null; true"]); } catch (_) {}
-  vanilla = spawn('node', ['server.mjs'], { cwd: path.join(DEMOS, 'vanilla'), env: { ...process.env, ...(v2 ? { DEMO_VERSION: '2' } : {}) }, stdio: 'ignore', detached: true });
+  // only the server listening on the port: in Firefox the browser's own process holds connections to it too
+  try { execFileSync('bash', ['-c', `lsof -ti tcp:${APP_PORT} -sTCP:LISTEN | xargs kill 2>/dev/null; true`]); } catch (_) {}
+  vanilla = spawn('node', ['server.mjs'], { cwd: path.join(DEMOS, 'vanilla'), env: { ...process.env, PORT: String(APP_PORT), ...(v2 ? { DEMO_VERSION: '2' } : {}) }, stdio: 'ignore', detached: true });
   vanilla.unref();
   return new Promise((r) => setTimeout(r, 1200));
 }
@@ -51,17 +55,19 @@ const owner = await user('owner');
 const jo = await user(`jo_adv_${RUN}`);
 
 await step('owner keeps a change and applies it for everyone', async () => {
-  await owner.page.goto('http://localhost:5101/orders'); await ready(owner.page);
+  await owner.page.goto(`${APP}/orders`); await ready(owner.page);
   assert.equal(await owner.page.evaluate(() => window.Liquid.core.owner), true, 'owner flag');
   await askAndKeep(owner.page, 'highlight big orders', 'Highlight big orders');
   await openChanges(owner.page);
   const row = W(owner.page, '[data-el=change-row]').first();
   await row.hover(); await row.locator('[data-el=act-global]').click();
+  // the owner first sees what the change does (pages, CSS, JavaScript), then confirms
+  await W(owner.page, '[data-el=publish]').waitFor(); await W(owner.page, '[data-el=publish-confirm]').click();
   await W(owner.page, '[data-el=toast]:has-text("Applied for everyone")').first().waitFor();
 });
 
 await step('everyone else gets it and can hide it just for themselves', async () => {
-  await jo.page.goto('http://localhost:5101/orders'); await ready(jo.page);
+  await jo.page.goto(`${APP}/orders`); await ready(jo.page);
   await jo.page.locator('tr.lq-big').first().waitFor({ timeout: 8000 });
   await openChanges(jo.page);
   await W(jo.page, '[data-el=owner-section]').waitFor();
@@ -75,14 +81,14 @@ await step('everyone else gets it and can hide it just for themselves', async ()
 });
 
 await step('liquid check passes against the current build', async () => {
-  const r = await admin('/v1/admin/check', 'vanilla', { method: 'POST', body: JSON.stringify({ url: 'http://localhost:5101' }) });
+  const r = await admin('/v1/admin/check', 'vanilla', { method: 'POST', body: JSON.stringify({ url: APP }) });
   assert.equal(r.ok, true, JSON.stringify(r.results));
   assert.ok(r.checked >= 1);
 });
 
 // The CLI as CI runs it: the browser runs on this machine, the server plans and records.
 const cliCheck = (...extra) => new Promise((resolve) => {
-  const p = spawn(process.execPath, [path.join(ROOT, 'src/cli/index.js'), 'check', '--url', 'http://localhost:5101', '--server', SERVER, '--project', 'vanilla', '--token', ADMIN, '--json', ...extra], { cwd: DEMOS });
+  const p = spawn(process.execPath, [path.join(ROOT, 'src/cli/index.js'), 'check', '--url', APP, '--server', SERVER, '--project', 'vanilla', '--token', ADMIN, '--json', ...extra], { cwd: DEMOS });
   let out = ''; let err = ''; p.stdout.on('data', (d) => { out += d; }); p.stderr.on('data', (d) => { err += d; });
   p.on('close', (code) => { let data = null; try { data = JSON.parse(out); } catch (_) {} resolve({ code, data, err, out }); });
 });
@@ -94,7 +100,7 @@ await step('liquid check from the CLI runs the browser here and the server recor
 });
 
 await step('liquid check on the server as a background job (no proxy timeout can cut it off)', async () => {
-  const res = await fetch(`${SERVER}/v1/admin/check?project=vanilla`, { method: 'POST', headers: { Authorization: `Bearer ${ADMIN}`, 'Content-Type': 'application/json', Prefer: 'respond-async' }, body: JSON.stringify({ url: 'http://localhost:5101' }) });
+  const res = await fetch(`${SERVER}/v1/admin/check?project=vanilla`, { method: 'POST', headers: { Authorization: `Bearer ${ADMIN}`, 'Content-Type': 'application/json', Prefer: 'respond-async' }, body: JSON.stringify({ url: APP }) });
   assert.equal(res.status, 202);
   const { jobId } = await res.json();
   let st;
@@ -105,7 +111,7 @@ await step('liquid check on the server as a background job (no proxy timeout can
 
 await step('liquid check flags changes an app update breaks (v2)', async () => {
   await startVanilla(true);
-  const r = await admin('/v1/admin/check', 'vanilla', { method: 'POST', body: JSON.stringify({ url: 'http://localhost:5101' }) });
+  const r = await admin('/v1/admin/check', 'vanilla', { method: 'POST', body: JSON.stringify({ url: APP }) });
   assert.equal(r.ok, false);
   assert.ok(r.results.some((x) => x.status === 'broken' && x.missing.length), JSON.stringify(r.results));
   const cli = await cliCheck();
@@ -114,7 +120,7 @@ await step('liquid check flags changes an app update breaks (v2)', async () => {
 });
 
 await step('the app updates; the change for everyone breaks; Liquid repairs it, and the repair waits for an owner', async () => {
-  await jo.page.goto('http://localhost:5101/orders'); await ready(jo.page);
+  await jo.page.goto(`${APP}/orders`); await ready(jo.page);
   assert.equal(await jo.page.locator('.sales-grid__table').count(), 1, 'running v2 markup');
   // jo is not an owner: the repaired version is saved for review, not applied to everyone behind the owners' backs
   let ch; let detail;
@@ -138,7 +144,7 @@ await step('the app updates; the change for everyone breaks; Liquid repairs it, 
 });
 
 await step('liquid check passes on v2 after the repair', async () => {
-  const r = await admin('/v1/admin/check', 'vanilla', { method: 'POST', body: JSON.stringify({ url: 'http://localhost:5101' }) });
+  const r = await admin('/v1/admin/check', 'vanilla', { method: 'POST', body: JSON.stringify({ url: APP }) });
   assert.equal(r.ok, true, JSON.stringify(r.results));
 });
 
@@ -150,7 +156,7 @@ await step('promote to code: the owner turns a change into a commit on a new bra
   git('init', '-q'); git('add', '-A'); git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init');
   await startVanilla(false);
   const promo = await user('owner', { project: 'promo' });
-  await promo.page.goto('http://localhost:5101/orders'); await ready(promo.page);
+  await promo.page.goto(`${APP}/orders`); await ready(promo.page);
   await askAndKeep(promo.page, 'highlight big orders', 'Highlight big orders');
   await openChanges(promo.page);
   const prow = W(promo.page, '[data-el=change-row]').first();
@@ -167,11 +173,12 @@ await step('promote to code: the owner turns a change into a commit on a new bra
 });
 
 await step('zero-setup proxy: Liquid inside a Streamlit app with no code changes', async () => {
-  const proxy = createProxy({ target: 'http://localhost:5110', liquidServer: SERVER, project: 'streamlit', port: 4402, host: '127.0.0.1' });
+  const proxyPort = Number(process.env.PROXY_PORT || 4402);
+  const proxy = createProxy({ target: process.env.STREAMLIT || 'http://localhost:5110', liquidServer: SERVER, project: 'streamlit', port: proxyPort, host: '127.0.0.1' });
   await proxy.listen();
   try {
     const s = await user(`st_user_${RUN}`);
-    await s.page.goto('http://127.0.0.1:4402/');
+    await s.page.goto(`http://127.0.0.1:${proxyPort}/`);
     await ready(s.page);
     await s.page.getByText('Ops Desk').first().waitFor({ timeout: 20000 }); // Streamlit rendered through the proxied websocket
     await askAndKeep(s.page, 'invalid code test', 'Good');

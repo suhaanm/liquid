@@ -4,19 +4,114 @@ import { Cron } from 'croner';
 import { runFunction } from './sandbox.js';
 import { signRequest } from './auth.js';
 import crypto from 'node:crypto';
+import net from 'node:net';
+import os from 'node:os';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { uid, now, j, pj } from './db.js';
 import { resolveRef } from './identity.js';
+import { brandName } from './policy.js';
 
-function hostAllowed(u, allowHosts) {
-  return allowHosts.some((h) => {
-    const rule = String(h).toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
-    const host = u.host.toLowerCase(); const name = u.hostname.toLowerCase();
-    if (rule.startsWith('*.')) return name.endsWith(rule.slice(1)) || name === rule.slice(2);
-    return rule === host || rule === name;
-  });
+// Response headers a function may read from ctx.fetch: content and caching details, paging and rate limits. Never
+// cookies or anything about authentication.
+const SAFE_RESPONSE_HEADER = /^(content-(type|length|language|disposition|range|encoding)|etag|last-modified|link|location|retry-after|date|age|cache-control|expires|vary|x-total(-count)?|x-total-pages|x-page|x-per-page|x-next-page|x-request-id|x-correlation-id|(x-)?ratelimit(-[\w]+)+|x-rate-limit(-[\w]+)+)$/i;
+
+// Reads a response body up to maxBytes (a 60 MB answer no longer becomes 800 MB of server memory).
+async function readCapped(res, maxBytes, what) {
+  const len = Number(res.headers.get('content-length'));
+  if (len > maxBytes) { try { await res.body?.cancel(); } catch (_) {} throw new Error(`${what} answered ${len} bytes; the limit is ${maxBytes} (functions.limits.maxFetchBytes)`); }
+  const reader = res.body ? res.body.getReader() : null;
+  let received = 0; const chunks = [];
+  if (reader) for (;;) { const { value, done } = await reader.read(); if (done) break; received += value.length; if (received > maxBytes) { reader.cancel().catch(() => {}); throw new Error(`${what} answered more than ${maxBytes} bytes (functions.limits.maxFetchBytes)`); } chunks.push(value); }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
 }
 
-export function createFunctions({ db, changes, cfgFor, pushUser, data = null, personOf = null, cluster = null, onRun = null, log = console }) {
+// Request headers a function may not set: identity assertions that sign-in proxies add and backends (Liquid included)
+// trust, client-address headers, and Liquid's own signature headers. A function forging X-Forwarded-User towards
+// Liquid's own /v1/session on loopback got an owner's session where trustedProxies included "loopback".
+const IDENTITY_HEADER = /^(x-forwarded-.*|forwarded|x-real-ip|x-client-ip|true-client-ip|cf-connecting-ip|remote-(user|email|name|groups)|x-auth-request-.*|x-amzn-oidc-.*|cf-access-jwt-assertion|x-goog-iap-jwt-assertion|x-goog-authenticated-.*|x-ms-client-principal.*|x-liquid-.*)$/i;
+const LOOPBACK_HOST = /^(localhost|.+\.localhost|127(\.\d{1,3}){3}|\[::1\]|\[::\]|0\.0\.0\.0|\[::ffff:(127(\.\d{1,3}){3}|7f[0-9a-f]{2}:[0-9a-f]{1,4})\]|\[0:0:0:0:0:0:0:1\])$/i;
+
+// functions.allowHosts entries: "api.example.com" (ports 80 and 443 only), "api.example.com:8443" (that port),
+// "api.example.com:*" (any port), "*.example.com" (subdomains, same port rules), "[2001:db8::1]:8080", "10.0.0.5:4400".
+// (An entry without a port used to allow every port: an allowed host's admin or database ports included.)
+const parseRule = (h) => {
+  const rule = String(h).toLowerCase().trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  const m = rule.match(/^(\[[0-9a-f:.]+\]|[^:[\]]+)(?::(\d{1,5}|\*))?$/);
+  return m ? { host: m[1], port: m[2] || null } : null;
+};
+function hostAllowed(u, allowHosts) {
+  const name = u.hostname.toLowerCase();
+  const port = u.port || (u.protocol === 'https:' ? '443' : '80');
+  return allowHosts.some((h) => {
+    const r = parseRule(h);
+    if (!r) return false;
+    if (!(r.port === '*' || (r.port ? Number(r.port) === Number(port) : port === '80' || port === '443'))) return false;
+    if (r.host.startsWith('*.')) return name.endsWith(r.host.slice(1)) || name === r.host.slice(2);
+    return r.host === name;
+  });
+}
+// The addresses this server answers on: loopback and the unspecified addresses always; every interface's address too
+// when it listens on all of them (host "::" or "0.0.0.0"), else the one it listens on.
+const bare = (a) => String(a || '').replace(/^\[|\]$/g, '').replace(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i, '$1').toLowerCase();
+function ownAddress(addr, cfg) {
+  const a = bare(addr);
+  if (/^127\./.test(a) || a === '::1' || a === '0.0.0.0' || a === '::' || a === '0:0:0:0:0:0:0:1') return true;
+  const host = bare(cfg && cfg.host);
+  if (!host || host === '::' || host === '0.0.0.0') {
+    for (const list of Object.values(os.networkInterfaces())) for (const i of list || []) if (bare(i.address) === a) return true;
+    return false;
+  }
+  return host === a;
+}
+// Outbound requests go through a proxy (HTTPS_PROXY, net.js): it resolves names itself, so nothing is pinned here.
+const proxied = () => !!(process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy) && process.env.LIQUID_PROXY !== 'off';
+let undiciMod = null;
+
+// ownPorts(): the ports this Liquid server listens on (app.js can pass the real ones; the configured port and PORT /
+// LIQUID_PORT otherwise), so functions can't call Liquid itself over loopback.
+// identities(): every project's identity settings (app.js passes them), so ctx.fetch strips every header name any
+// project trusts, not only the calling project's; without it, the names seen so far are used.
+// isPaused(project): true (or "all") while an admin has paused Liquid for the project completely; then no function runs
+// (called, scheduled, or tested) and one already running gets no more ctx.* access (data, store, fetch, app, email).
+export const PAUSED_TEXT = 'Liquid is paused for this app by an admin.';
+export function createFunctions({ db, changes, cfgFor, pushUser, data = null, personOf = null, cluster = null, onRun = null, log = console, ownPorts = null, identities = null, isPaused = () => false }) {
+  const pausedAll = (project) => { try { const v = isPaused(project); return v === true || v === 'all'; } catch (_) { return false; } };
+  const pausedError = () => Object.assign(new Error(PAUSED_TEXT), { status: 503, code: 'paused', expected: true });
+  const seenIdentityHeaders = new Set();
+  const identityHeaderNames = (cfg) => {
+    const names = new Set(seenIdentityHeaders);
+    const add = (id) => { if (!id || typeof id !== 'object') return; for (const h of [...Object.values((id.trustedHeaders && typeof id.trustedHeaders === 'object') ? id.trustedHeaders : {}), id.header]) if (h) { const n = String(h).toLowerCase(); names.add(n); if (seenIdentityHeaders.size < 500) seenIdentityHeaders.add(n); } };
+    add(cfg.identity);
+    try { for (const id of [].concat((identities && identities()) || [])) add(id); } catch (_) {}
+    return names;
+  };
+  const portsOf = (cfg) => { try { const own = ownPorts ? [].concat(ownPorts() || []) : []; return [...own, cfg.port, process.env.LIQUID_PORT, process.env.PORT].map(Number).filter((n) => Number.isInteger(n) && n > 0); } catch (_) { return []; } };
+  const isSelf = (cfg, u) => LOOPBACK_HOST.test(u.hostname) && portsOf(cfg).includes(Number(u.port || (u.protocol === 'https:' ? 443 : 80)));
+  // Each hop's host is resolved once and the request connects to that address (a name that resolves to something else
+  // a moment later, DNS rebinding, can't move it); an address this server listens on, on one of its ports, is refused
+  // unless allowHosts names that IP itself.
+  async function pinned(cfg, u, allow) {
+    const host = bare(u.hostname);
+    const port = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
+    let addrs;
+    if (net.isIP(host)) addrs = [{ address: host, family: net.isIP(host) }];
+    else { try { addrs = await dnsLookup(host, { all: true, verbatim: true }); } catch (e) { throw new Error(`could not resolve ${host} (${e.code || e.message})`); } }
+    if (!addrs || !addrs.length) throw new Error(`could not resolve ${host}`);
+    if (portsOf(cfg).includes(port)) {
+      const listed = (a) => allow.some((h) => { const r = parseRule(h); return r && bare(r.host) === bare(a) && (r.port === '*' || Number(r.port) === port || (!r.port && (port === 80 || port === 443))); });
+      for (const a of addrs) if (ownAddress(a.address, cfg) && !listed(a.address)) throw new Error('server functions cannot call this Liquid server itself');
+    }
+    return addrs.map((a) => ({ address: a.address, family: a.family }));
+  }
+  // fetch for one hop, connected only to the addresses checked above (each of them, IPv6 and IPv4, as the connection
+  // tries them); TLS still checks the host name
+  async function fetchPinned(target, addrs, init) {
+    if (proxied()) return { res: await fetch(target, init), close: () => {} };
+    undiciMod ||= await import('undici');
+    const agent = new undiciMod.Agent({ connect: { lookup: (_h, o, cb) => (o && o.all ? cb(null, addrs) : cb(null, addrs[0].address, addrs[0].family)) } });
+    try { return { res: await undiciMod.fetch(target, { ...init, dispatcher: agent }), close: () => { agent.close().catch(() => {}); } }; }
+    catch (e) { agent.close().catch(() => {}); throw e; }
+  }
   const jobs = new Map(); // `${changeId}:${fn}` -> { job, signature }
 
   function secretsFor(cfg, host) {
@@ -91,7 +186,16 @@ export function createFunctions({ db, changes, cfgFor, pushUser, data = null, pe
     return n;
   }
 
-  function makeHost({ project, user, person = null, owner = false, changeId, changeTitle, dryRun, captured }) {
+  // every ctx.* call first checks that the project isn't paused (a pause stops a function that is already running too)
+  const guarded = (project, obj) => {
+    for (const [k, v] of Object.entries(obj)) {
+      if (typeof v === 'function') obj[k] = (...a) => (pausedAll(project) ? Promise.reject(pausedError()) : v(...a));
+      else if (v && typeof v === 'object' && !Array.isArray(v)) guarded(project, v);
+    }
+    return obj;
+  };
+  function makeHost(opts) { return guarded(opts.project, hostFor(opts)); }
+  function hostFor({ project, user, person = null, owner = false, changeId, changeTitle, dryRun, captured }) {
     const cfg = cfgFor(project);
     const fcfg = cfg.functions || {};
     const overlay = new Map();
@@ -103,33 +207,62 @@ export function createFunctions({ db, changes, cfgFor, pushUser, data = null, pe
         if (!/^https?:$/.test(u.protocol)) throw new Error('only http and https URLs are allowed');
         const allow = fcfg.allowHosts || [];
         if (!hostAllowed(u, allow)) throw new Error(`host ${u.host} is not on this app's allowlist (${allow.join(', ') || 'empty'})`);
-        const method = String(opts.method || 'GET').toUpperCase();
+        if (isSelf(cfg, u)) throw new Error('server functions cannot call this Liquid server itself');
+        let method = String(opts.method || 'GET').toUpperCase();
         if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'].includes(method)) throw new Error(`method ${method} not allowed`);
-        const secrets = secretsFor(cfg, u.host);
-        const headers = {};
-        for (const [k, v] of Object.entries(opts.headers || {})) {
-          if (/^(host|cookie|connection|content-length|transfer-encoding)$/i.test(k)) continue;
-          headers[k] = String(v).replace(/\{\{secret:([A-Za-z0-9_]+)\}\}/g, (_, n) => { if (!(n in secrets)) throw new Error(`secret ${n} is not configured for ${u.host}`); return secrets[n]; });
-        }
+        // Header names the project's identity settings trust (identity.trustedHeaders, identity.header) are stripped too.
+        const trusted = identityHeaderNames(cfg);
+        const given = Object.entries(opts.headers || {}).filter(([k]) => !/^(host|cookie|connection|content-length|transfer-encoding)$/i.test(k) && !IDENTITY_HEADER.test(k) && !trusted.has(String(k).toLowerCase()));
         if (/\{\{secret:/.test(url) || /\{\{secret:/.test(String(opts.body || ''))) throw new Error('secrets can only be used in headers');
-        let body = opts.body;
-        if (body != null && typeof body !== 'string') { body = JSON.stringify(body); if (!Object.keys(headers).some((h) => h.toLowerCase() === 'content-type')) headers['Content-Type'] = 'application/json'; }
-        let current = u; let res;
-        for (let hop = 0; hop < 4; hop++) {
-          res = await fetch(current, { method, headers, body: method === 'GET' || method === 'HEAD' ? undefined : body, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
-          if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
-            const next = new URL(res.headers.get('location'), current);
-            if (!hostAllowed(next, allow)) throw new Error(`redirect to ${next.host} is not allowed`);
-            current = next; continue;
+        // Headers for one hop: secrets are filled in for that hop's host. Once a redirect leaves the first origin
+        // (scheme, host and port: https -> http on the same host would send them in clear), the secret-bearing headers
+        // and Authorization are left out for the rest of the chain, even if it comes back (A -> B -> A would otherwise
+        // send A's secret to a path B chose).
+        let leftOrigin = false;
+        const headersFor = (target) => {
+          const out = {};
+          if (target.origin !== u.origin) leftOrigin = true;
+          const secrets = secretsFor(cfg, target.host);
+          for (const [k, v] of given) {
+            const sv = String(v);
+            const usesSecret = /\{\{secret:/.test(sv);
+            if (leftOrigin && (usesSecret || /^(proxy-)?authorization$/i.test(k))) continue;
+            out[k] = sv.replace(/\{\{secret:([A-Za-z0-9_]+)\}\}/g, (_, n) => { if (!(n in secrets)) throw new Error(`secret ${n} is not configured for ${target.host}`); return secrets[n]; });
           }
-          break;
-        }
-        const reader = res.body ? res.body.getReader() : null;
-        let received = 0; const chunks = [];
-        if (reader) for (;;) { const { value, done } = await reader.read(); if (done) break; received += value.length; if (received > maxBytes) { reader.cancel(); throw new Error(`response larger than ${maxBytes} bytes`); } chunks.push(value); }
-        let text = Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
-        for (const s of allSecretValues(cfg)) text = text.split(s).join('[secret]');
-        return { ok: res.ok, status: res.status, url: String(current), headers: { 'content-type': res.headers.get('content-type') || '' }, body: text };
+          return out;
+        };
+        let body = opts.body;
+        const jsonBody = body != null && typeof body !== 'string';
+        if (jsonBody) body = JSON.stringify(body);
+        let current = u; let res; let closeHop = () => {};
+        const signal = AbortSignal.timeout(timeoutMs);
+        try {
+          for (let hop = 0; hop < 4; hop++) {
+            const headers = headersFor(current);
+            if (jsonBody && body !== undefined && !Object.keys(headers).some((h) => h.toLowerCase() === 'content-type')) headers['Content-Type'] = 'application/json';
+            const address = await pinned(cfg, current, allow);
+            const hopRes = await fetchPinned(current, address, { method, headers, body: method === 'GET' || method === 'HEAD' ? undefined : body, redirect: 'manual', signal });
+            res = hopRes.res; closeHop = hopRes.close;
+            if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
+              const next = new URL(res.headers.get('location'), current);
+              if (!/^https?:$/.test(next.protocol) || !hostAllowed(next, allow)) throw new Error(`redirect to ${next.host} is not allowed`);
+              if (isSelf(cfg, next)) throw new Error('server functions cannot call this Liquid server itself');
+              try { await res.body?.cancel(); } catch (_) {}
+              closeHop(); closeHop = () => {};
+              // As browsers do: 303, and 301/302 after a POST, continue as a GET without the body.
+              if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === 'POST')) { method = method === 'HEAD' ? 'HEAD' : 'GET'; body = undefined; }
+              current = next; continue;
+            }
+            break;
+          }
+        } catch (e) { closeHop(); throw e; }
+        let text;
+        try { text = await readCapped(res, maxBytes, current.host); } finally { closeHop(); }
+        const mask = (v) => { let x = v; for (const s of allSecretValues(cfg)) x = x.split(s).join('[secret]'); return x; };
+        text = mask(text);
+        const outHeaders = { 'content-type': res.headers.get('content-type') || '' };
+        for (const [k, v] of res.headers) if (SAFE_RESPONSE_HEADER.test(k)) outHeaders[k.toLowerCase()] = mask(String(v).slice(0, 2000));
+        return { ok: res.ok, status: res.status, url: String(current), headers: outHeaders, body: text };
       },
       store: {
         async get(k) {
@@ -162,10 +295,10 @@ export function createFunctions({ db, changes, cfgFor, pushUser, data = null, pe
       },
       app: {
         async list() { return (cfg.capabilities || []).map((c) => ({ name: c.name, method: c.method || 'GET', description: c.description || '' })); },
-        async get(name, params) { return callCapability(cfg, name, params, user, 'get'); },
-        async call(name, args) {
+        async get(name, params, opts) { return callCapability(cfg, name, params, user, 'get', opts); },
+        async call(name, args, opts) {
           if (dryRun) { captured.actions.push({ name, args }); return { dryRun: true, note: 'App actions are not performed in tests.' }; }
-          return callCapability(cfg, name, args, user, 'call');
+          return callCapability(cfg, name, args, user, 'call', opts);
         },
       },
       async db(name, op) {
@@ -199,7 +332,9 @@ export function createFunctions({ db, changes, cfgFor, pushUser, data = null, pe
     };
   }
 
-  async function callCapability(cfg, name, payload, user, kind) {
+  // opts (from the sandbox): maxBytes, the most of an answer to read; stretch(ms), which lets the function's own wall
+  // clock wait for this call's timeout.
+  async function callCapability(cfg, name, payload, user, kind, { maxBytes = 1_000_000, stretch = null, timeoutMs: overrideMs = null } = {}) {
     const cap = (cfg.capabilities || []).find((c) => c.name === name);
     if (!cap) throw new Error(`the app has no server capability "${name}". Available: ${(cfg.capabilities || []).map((c) => c.name).join(', ') || 'none'}`);
     // Signed with backendSecret (LIQUID_BACKEND_SECRET) when set: a secret your backend only uses to verify Liquid,
@@ -211,10 +346,28 @@ export function createFunctions({ db, changes, cfgFor, pushUser, data = null, pe
     let body = '';
     if (method === 'GET') { for (const [k, v] of Object.entries(payload || {})) url.searchParams.set(k, typeof v === 'string' ? v : JSON.stringify(v)); }
     else body = JSON.stringify(payload || {});
-    const headers = { ...signRequest(secret, { userId: user.id, body, method, path: url.pathname + url.search, email: user.email, tenant: user.tenant, name: user.name }), Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) };
-    const res = await fetch(url, { method, headers, body: body || undefined, signal: AbortSignal.timeout(Math.min(Number(cap.timeoutMs) || 8000, 60000)) });
-    const text = await res.text();
-    if (!res.ok) throw new Error(`${name} failed with ${res.status}: ${text.slice(0, 200)}`);
+    const timeoutMs = Math.min(Number(overrideMs) || Number(cap.timeoutMs) || 8000, 60000);
+    if (stretch) stretch(timeoutMs + 2000);
+    // X-Liquid-Request-Id (signed by v3) is unique per call: a backend can record it to recognise a repeat.
+    const requestId = `lq_${crypto.randomUUID()}`;
+    const headers = { ...signRequest(secret, { userId: user.id, body, method, path: url.pathname + url.search, email: user.email, tenant: user.tenant, name: user.name, requestId }), Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) };
+    let res;
+    try { res = await fetch(url, { method, headers, body: body || undefined, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) }); } catch (e) {
+      if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) throw new Error(`${name} did not answer within ${timeoutMs} ms (the capability's timeoutMs)${method === 'GET' ? '' : `; it may still have completed (request id ${requestId})`}`);
+      throw new Error(`${name} could not be reached: ${(e && e.cause && (e.cause.code || e.cause.message)) || (e && e.message) || e}`);
+    }
+    // Redirects are not followed: the signature covers the path Liquid called, and for a capability a redirect almost
+    // always means a sign-in page or a trailing-slash rewrite, which used to come back as a successful answer.
+    if (res.status >= 300 && res.status < 400) {
+      try { await res.body?.cancel(); } catch (_) {}
+      throw new Error(`${name} answered ${res.status}, a redirect${res.headers.get('location') ? ` to ${String(res.headers.get('location')).slice(0, 200)}` : ''}; Liquid does not follow redirects for capabilities: set the capability's url to the final address (check for a sign-in page or a trailing slash)`);
+    }
+    const text = await readCapped(res, maxBytes, name);
+    if (!res.ok) {
+      const ra = res.headers.get('retry-after');
+      const busy = res.status === 429 || res.status === 503 ? (ra ? ` (busy; try again in ${/^\d+$/.test(ra.trim()) ? `${ra.trim()} s` : ra.trim().slice(0, 40)})` : ' (busy or rate limited; try again later)') : '';
+      throw new Error(`${name} failed with ${res.status}${busy}: ${text.slice(0, 200)}`);
+    }
     try { return JSON.parse(text); } catch (_) { return text; }
   }
 
@@ -225,6 +378,7 @@ export function createFunctions({ db, changes, cfgFor, pushUser, data = null, pe
   async function invoke({ project, userId, changeId, name, input = null, trigger = 'call', version = null, code = null, dryRun = false }) {
     const cfg = cfgFor(project);
     if (!cfg.functions || cfg.functions.enabled === false) throw Object.assign(new Error('server functions are turned off for this project'), { status: 403 });
+    if (pausedAll(project)) throw pausedError();
     const c = changeId ? await changes.get(changeId) : null;
     let fnCode = code;
     if (!fnCode) {
@@ -237,11 +391,19 @@ export function createFunctions({ db, changes, cfgFor, pushUser, data = null, pe
     const u = await userRow(project, userId);
     const user = { id: u.id, name: u.name || u.id, email: u.email || null, tenant: u.tenant || null, timezone: u.timezone || cfg.functions.defaultTimezone || 'UTC' };
     const captured = { emails: [], notifications: [], store: [], actions: [] };
-    const owner = !!u.owner || ((cfg.identity && cfg.identity.owners) || []).includes(u.id);
+    // The owner role and token claims stored at the person's last sign-in can be out of date: a role removed in the
+    // sign-in provider, an account switched off. A scheduled run for someone who hasn't signed in for
+    // functions.staleAfterDays (30; 0 turns this off) runs without them: as a plain person, so owners-only connectors
+    // and claim-scoped rows are refused until they sign in again. Owners listed in the config stay owners.
+    const staleDays = cfg.functions.staleAfterDays == null ? 30 : Number(cfg.functions.staleAfterDays) || 0;
+    const stale = trigger === 'schedule' && staleDays > 0 && !(Number(u.last_seen) > now() - staleDays * 86400000);
+    const owner = (!stale && !!u.owner) || ((cfg.identity && cfg.identity.owners) || []).includes(u.id);
     // Previews (a version that is not live yet) never write real data either.
-    const person = personOf ? await personOf(project, userId) : null;
+    let person = personOf ? await personOf(project, userId) : null;
+    if (stale && person) person = { ...person, claims: null, owner: false };
     const host = makeHost({ project, user, person, owner, changeId: changeId || 'test', changeTitle: c ? c.title : 'Test', dryRun: dryRun || trigger === 'preview', captured });
     const r = await runFunction({ code: fnCode, name, input, user, change: { id: changeId, title: c ? c.title : '' }, host, limits: cfg.functions.limits || {} });
+    if (stale) r.logs = [{ level: 'warn', text: `ran without the owner role and token claims: ${user.name} has not signed in for ${staleDays} days (functions.staleAfterDays)`, at: 0 }, ...(r.logs || [])];
     if (onRun) { try { onRun({ trigger, ok: r.ok, ms: r.ms, dryRun: !!dryRun }); } catch (_) {} }
     if (!dryRun) {
       await db.run('INSERT INTO fn_runs (id, project, user_id, change_id, name, trigger, status, ms, logs, error, result, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -254,11 +416,54 @@ export function createFunctions({ db, changes, cfgFor, pushUser, data = null, pe
   // Every server keeps the jobs in memory, but each firing is claimed in the database first, so with several servers
   // a job runs once. Edits on one server reach the others over the cluster bus, and a periodic resync catches anything
   // missed.
-  const SCHEDULED_ROWS = "SELECT c.id, c.project, c.user_id, c.title, c.current_version, v.server FROM changes c JOIN versions v ON v.change_id = c.id AND v.version = c.current_version WHERE c.scope = 'user' AND c.enabled = 1 AND c.status IN ('active','broken','repairing') AND c.current_version IS NOT NULL";
+  const SCHEDULED_ROWS = "SELECT c.id, c.project, c.user_id, c.title, c.current_version, c.has_schedule, v.server FROM changes c JOIN versions v ON v.change_id = c.id AND v.version = c.current_version WHERE c.scope = 'user' AND c.enabled = 1 AND c.status IN ('active','broken','repairing') AND c.current_version IS NOT NULL";
   const MIN_INTERVAL_MS = 60000;
 
+  // One timer for every schedule on this server: each scheduled function's next firing sits in a min-heap, and only
+  // the parsed patterns are kept, one per distinct pattern and time zone (a croner object holds ~80 KB; one per job
+  // made 10,000 schedules cost 800 MB on every server; most people share a handful of patterns). Heap entries of
+  // stopped or re-planned jobs are skipped (gen).
+  const heap = []; let genSeq = 0; let timer = null; let timerAt = Infinity;
+  const patterns = new Map(); // `${pattern}|${timezone}` -> Cron without a callback (it only computes times)
+  const cronFor = (pattern, timezone) => {
+    const k = `${pattern}|${timezone}`; let c = patterns.get(k);
+    if (c) { patterns.delete(k); patterns.set(k, c); return c; }
+    c = new Cron(pattern, { timezone });
+    patterns.set(k, c); if (patterns.size > 500) patterns.delete(patterns.keys().next().value);
+    return c;
+  };
+  const up = (i) => { while (i > 0) { const p = (i - 1) >> 1; if (heap[p][0] <= heap[i][0]) break; [heap[p], heap[i]] = [heap[i], heap[p]]; i = p; } };
+  const down = (i) => { for (;;) { const l = 2 * i + 1; const r = l + 1; let m = i; if (l < heap.length && heap[l][0] < heap[m][0]) m = l; if (r < heap.length && heap[r][0] < heap[m][0]) m = r; if (m === i) return; [heap[m], heap[i]] = [heap[i], heap[m]]; i = m; } };
+  const heapPush = (e) => { heap.push(e); up(heap.length - 1); };
+  const heapPop = () => { const top = heap[0]; const last = heap.pop(); if (heap.length) { heap[0] = last; down(0); } return top; };
+  function arm() {
+    // stale entries pile up when schedules are re-planned often: rebuild from the live jobs now and then
+    if (heap.length > 2 * jobs.size + 256) { heap.length = 0; for (const [key, j2] of jobs) if (j2.next) heap.push([j2.next, key, j2.gen]); for (let i = (heap.length >> 1) - 1; i >= 0; i--) down(i); }
+    if (!heap.length) { if (timer) { clearTimeout(timer); timer = null; timerAt = Infinity; } return; }
+    const due = Math.min(heap[0][0], Date.now() + 60000); // at least once a minute: long timeouts and clock changes
+    if (timer && timerAt <= due) return;
+    if (timer) clearTimeout(timer);
+    timerAt = due; timer = setTimeout(tick, Math.max(0, due - Date.now())); timer.unref?.();
+  }
+  function tick() {
+    timer = null; timerAt = Infinity;
+    const t = Date.now();
+    while (heap.length && heap[0][0] <= t) {
+      const [at, key, gen] = heapPop();
+      const j2 = jobs.get(key);
+      if (!j2 || j2.gen !== gen) continue;
+      // the next one after this (or after now, if the server was asleep: missed firings are not caught up)
+      let n = null; try { n = cronFor(j2.pattern, j2.timezone).nextRun(new Date(Math.max(at, t) + 1000)); } catch (_) {}
+      j2.next = n ? n.getTime() : null;
+      if (j2.next) heapPush([j2.next, key, gen]);
+      if (j2.running) continue; // the previous firing of this function is still going
+      j2.running = true;
+      fire(j2.row, j2.fn).catch((e) => log.error('[liquid] schedule error', e)).finally(() => { j2.running = false; });
+    }
+    arm();
+  }
   function stopJobs(changeId) {
-    for (const [key, j2] of jobs) if (key.startsWith(`${changeId}:`)) { j2.job.stop(); jobs.delete(key); }
+    for (const key of Array.from(jobs.keys())) if (key.startsWith(`${changeId}:`)) jobs.delete(key);
   }
 
   // Scheduled functions share a few slots per server (limits.maxConcurrentScheduled), and each firing waits a random
@@ -270,11 +475,13 @@ export function createFunctions({ db, changes, cfgFor, pushUser, data = null, pe
   async function fire(c, fn) {
     // one firing per minute slot across every server sharing this database
     const slot = Math.floor(Date.now() / MIN_INTERVAL_MS);
+    // paused completely: this firing is skipped (the schedule stays; the next one checks again)
+    if (pausedAll(c.project)) return;
     const cfg0 = cfgFor(c.project) || {};
     const jv = cfg0.functions && cfg0.functions.scheduleJitterMs;
     const jitter = jv == null ? 15000 : Math.max(0, Number(jv) || 0);
     if (jitter) await new Promise((r) => { const tm = setTimeout(r, Math.floor(Math.random() * Math.min(jitter, 50000))); tm.unref?.(); });
-    if (!(await db.claim(`fire:${c.id}:${fn.name}:${slot}`, cluster ? cluster.id : null))) return;
+    if (pausedAll(c.project) || !(await db.claim(`fire:${c.id}:${fn.name}:${slot}`, cluster ? cluster.id : null))) return;
     await schedAcquire(Math.max(1, Number(cfg0.limits && cfg0.limits.maxConcurrentScheduled) || 8));
     try { await fireNow(c, fn); } finally { schedRelease(); }
   }
@@ -285,7 +492,7 @@ export function createFunctions({ db, changes, cfgFor, pushUser, data = null, pe
     if (!still) { await scheduleLocal(c.id); return; }
     try {
       const r = await invoke({ project: c.project, userId: c.user_id, changeId: c.id, name: fn.name, trigger: 'schedule' });
-      if (!r.ok) await notify(c.project, c.user_id, { title: `“${c.title}” could not run`, body: r.error, source: 'Liquid', changeId: c.id });
+      if (!r.ok) await notify(c.project, c.user_id, { title: `“${c.title}” could not run`, body: r.error, source: brandName(cfgFor(c.project)), changeId: c.id });
     } catch (e) { log.error('[liquid] scheduled function failed', e.message); }
   }
 
@@ -301,13 +508,15 @@ export function createFunctions({ db, changes, cfgFor, pushUser, data = null, pe
       const signature = `${row.current_version}|${fn.schedule}|${timezone}`;
       const key = `${row.id}:${fn.name}`;
       const have = jobs.get(key);
-      if (have && have.signature === signature) { out.push({ name: fn.name, schedule: fn.schedule, timezone, next: have.job.nextRun() ? have.job.nextRun().toISOString() : null }); continue; }
-      if (have) { have.job.stop(); jobs.delete(key); }
+      if (have && have.signature === signature) { out.push({ name: fn.name, schedule: fn.schedule, timezone, next: have.next ? new Date(have.next).toISOString() : null }); continue; }
+      if (have) jobs.delete(key);
       try {
-        const job = new Cron(fn.schedule, { timezone, protect: true, catch: (e) => log.error('[liquid] schedule error', e) }, () => fire(row, fn));
-        const a = job.nextRun(); const b = a && job.nextRuns(2)[1];
-        if (a && b && b - a < MIN_INTERVAL_MS) { job.stop(); log.warn(`[liquid] schedule "${fn.schedule}" runs more than once a minute; ignored`); continue; }
-        jobs.set(key, { job, signature, project: row.project, title: row.title, userId: row.user_id, changeId: row.id, name: fn.name });
+        const cron = cronFor(fn.schedule, timezone);
+        const a = cron.nextRun(); const b = a && cron.nextRuns(2)[1];
+        if (a && b && b - a < MIN_INTERVAL_MS) { log.warn(`[liquid] schedule "${fn.schedule}" runs more than once a minute; ignored`); continue; }
+        const job = { signature, pattern: fn.schedule, timezone, project: row.project, title: row.title, userId: row.user_id, changeId: row.id, name: fn.name, row, fn, next: a ? a.getTime() : null, gen: ++genSeq, running: false };
+        jobs.set(key, job);
+        if (job.next) { heapPush([job.next, key, job.gen]); arm(); }
         out.push({ name: fn.name, schedule: fn.schedule, timezone, next: a ? a.toISOString() : null });
       } catch (e) { log.error('[liquid] bad schedule', fn.schedule, e.message); }
     }
@@ -318,7 +527,10 @@ export function createFunctions({ db, changes, cfgFor, pushUser, data = null, pe
     const row = await db.get(`${SCHEDULED_ROWS} AND c.id = ?`, changeId);
     if (!row) { stopJobs(changeId); return []; }
     const keep = new Set((pj(row.server, []) || []).filter((f) => f && f.schedule).map((f) => `${changeId}:${f.name}`));
-    for (const [key, j2] of jobs) if (key.startsWith(`${changeId}:`) && !keep.has(key)) { j2.job.stop(); jobs.delete(key); }
+    for (const key of Array.from(jobs.keys())) if (key.startsWith(`${changeId}:`) && !keep.has(key)) jobs.delete(key);
+    // The periodic resync (scheduleAll) only reads changes flagged has_schedule. A change saved by an older server
+    // during a rolling upgrade has no flag (or 0), and its jobs would stop at the next resync: flag it when found.
+    if (keep.size && Number(row.has_schedule) !== 1) await db.run('UPDATE changes SET has_schedule = 1 WHERE id = ?', changeId).catch(() => {});
     return addJobs(row);
   }
 
@@ -337,7 +549,8 @@ export function createFunctions({ db, changes, cfgFor, pushUser, data = null, pe
     const rows = await db.all(`${SCHEDULED_ROWS} AND c.has_schedule = 1`);
     const seen = new Set();
     for (const r of rows) { seen.add(r.id); await addJobs(r); }
-    for (const [key, j2] of jobs) if (!seen.has(j2.changeId)) { j2.job.stop(); jobs.delete(key); }
+    for (const [key, j2] of Array.from(jobs)) if (!seen.has(j2.changeId)) jobs.delete(key);
+    arm();
     return jobs.size;
   }
 
@@ -345,12 +558,33 @@ export function createFunctions({ db, changes, cfgFor, pushUser, data = null, pe
     const out = [];
     for (const j2 of jobs.values()) {
       if (project && j2.project !== project) continue;
-      out.push({ changeId: j2.changeId, name: j2.name, title: j2.title, userId: j2.userId, pattern: j2.job.getPattern(), next: j2.job.nextRun() ? j2.job.nextRun().toISOString() : null });
+      out.push({ changeId: j2.changeId, name: j2.name, title: j2.title, userId: j2.userId, pattern: j2.pattern, next: j2.next ? new Date(j2.next).toISOString() : null });
     }
     return out;
   }
+  function countSchedules(project) { let n = 0; for (const j2 of jobs.values()) if (!project || j2.project === project) n++; return n; }
 
-  function stopAll() { for (const j2 of jobs.values()) j2.job.stop(); jobs.clear(); }
+  function stopAll() { jobs.clear(); heap.length = 0; if (timer) { clearTimeout(timer); timer = null; timerAt = Infinity; } }
 
-  return { invoke, schedule, unschedule, scheduleAll, listSchedules, stopAll, notify };
+  // A person removed from the app (left the company, account closed): their stored owner role and claims are dropped
+  // and their scheduled changes are switched off, on every server, so nothing keeps running with what they once had.
+  // Their changes and data stay (erasing them is a separate step); signing in again brings back a fresh role and
+  // claims, and they can switch the changes back on.
+  async function deprovision(project, userId) {
+    await db.run('UPDATE users SET owner = 0, claims = NULL WHERE project = ? AND id = ?', project, userId);
+    const rows = await db.all(`${SCHEDULED_ROWS} AND c.project = ? AND c.user_id = ?`, project, userId);
+    const scheduled = rows.filter((r) => (pj(r.server, []) || []).some((f) => f && f.schedule));
+    for (const r of scheduled) { await db.run('UPDATE changes SET enabled = 0, updated_at = ? WHERE id = ?', now(), r.id); await unschedule(r.id); }
+    return { schedulesStopped: scheduled.length, changes: scheduled.map((r) => r.id) };
+  }
+
+  // A capability called as one person (signed like ctx.app calls), outside any function: the context capability that
+  // adds instructions to a run, and the agent's app_* tools. timeoutMs overrides the capability's own.
+  async function callAs(project, name, payload, userId, { timeoutMs = null, maxBytes = 1_000_000 } = {}) {
+    const cfg = cfgFor(project);
+    const u = await userRow(project, userId);
+    return callCapability(cfg, name, payload, { id: u.id, name: u.name || u.id, email: u.email || null, tenant: u.tenant || null }, 'get', { maxBytes, timeoutMs });
+  }
+
+  return { invoke, schedule, unschedule, scheduleAll, listSchedules, countSchedules, stopAll, notify, deprovision, callAs };
 }

@@ -1,0 +1,33 @@
+# liquid check in GitLab CI: load the new build as each person who has changes, in Chromium in the job, and fail the
+# pipeline when a change no longer fits. Add this job to your .gitlab-ci.yml (or `include:` this file) and adjust the
+# build and preview commands.
+#
+# CI/CD variables (Settings → CI/CD → Variables; mask and protect the token):
+#   LIQUID_URL       your Liquid server as the browser reaches it, e.g. https://app.example.com/liquid
+#   LIQUID_CI_TOKEN  a "deployer" admin token: an adminTokens entry in the server's config,
+#                    { "name": "ci", "token": "env:LIQUID_CI_TOKEN", "role": "deployer" } (docs/configuration.md#admin-access)
+#
+# The build is served inside the job (http://localhost:4173); that origin doesn't need to be in the server's "origins":
+# the page's requests to Liquid go out from the job (Playwright's request API), not from the browser.
+# Your project needs `useliquid` and `playwright` as dev dependencies (npm i -D useliquid playwright).
+# Exit codes: 0 every change fits, 1 some don't, 2 it could not run (server, token), 3 the token's role is refused.
+liquid-check:
+  stage: test
+  # Chromium and the libraries it needs, with Node.js: use the tag of your Playwright version (Node.js 22.13 or newer)
+  image: mcr.microsoft.com/playwright:v1.65.2-noble
+  timeout: 20m
+  script:
+    - npm ci
+    - npm run build
+    # Serve the build as you preview it: vite preview, next start, astro preview, a static file server…
+    - npx vite preview --port 4173 --strictPort > preview.log 2>&1 &
+    - node -e "const t=Date.now();(async function w(){try{await fetch(process.argv[1]);}catch(_){if(Date.now()-t<60000)return setTimeout(w,1000);console.error('the app did not start');process.exit(1);}})()" http://localhost:4173
+    # (--project <id> when the repository has no liquid.config.json naming it; --repair to start repairs for what broke)
+    - npx liquid check --url http://localhost:4173 --server "$LIQUID_URL" --token "$LIQUID_CI_TOKEN" --json > liquid-check.json || (cat liquid-check.json; exit 1)
+    - cat liquid-check.json
+  artifacts:
+    when: always
+    paths: [liquid-check.json]
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH

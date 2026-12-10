@@ -53,7 +53,10 @@ key for Anthropic, OpenAI, Gemini, OpenRouter or another provider (or a local mo
 ```bash
 npm install -g useliquid    # the same package, with npm (on Windows, use this)
 npx useliquid init          # no install at all
-docker run -p 4400:4400 -v liquid-data:/data ghcr.io/suhaanm/liquid   # the server, for deployments
+# the server, for deployments: signed identity, its own secrets (see docs/production.md)
+docker run -p 4400:4400 -v liquid-data:/data -e LIQUID_IDENTITY=signed -e LIQUID_SECRET=$(openssl rand -hex 32) \
+  -e LIQUID_SESSION_SECRETS=$(openssl rand -hex 32) -e LIQUID_SETTINGS_KEY=$(openssl rand -hex 32) \
+  -e LIQUID_ADMIN_TOKEN=$(openssl rand -hex 24) -e LIQUID_ORIGINS=https://app.example.com ghcr.io/suhaanm/liquid:0.5.0
 ```
 
 The install script puts Liquid in `~/.useliquid` and leaves out the Claude Code binary that can ship with the Claude Agent
@@ -100,13 +103,15 @@ SDK (a 190 MB download you don't need when Claude Code is installed or you use a
 - **Owner dashboard.** What people changed and asked for, health and repair history, agent runs with full timelines and cost,
   and an AI summary of what people want built next. [More](docs/owner-tools.md)
 - **CI.** `liquid check --url …` loads your new build as each person, in a browser on the CI machine, and fails if a change
-  no longer fits.
+  no longer fits. Ready-made jobs for [GitHub Actions and GitLab CI](examples/ci); an [HTTP API](docs/api.md) and hooks
+  for everything else.
 - **Works with anything on the web.** A script tag, adapters for React, Next.js, Vue and Svelte, or a zero-setup proxy in front
   of any app (Rails, Django, Streamlit, Go, PHP…). Strict Content-Security-Policies and Trusted Types work, networks that
   block live updates fall back to polling, privacy markers you already use for session replay are respected, and the widget
   keeps working over modal dialogs, focus traps and fullscreen, in any language and right to left.
 - **Safe failure.** Every change is validated and linted before it reaches a browser, errors are contained per change, and
-  `?liquid=off` loads any page with no changes. [Safety model](docs/security.md)
+  `?liquid=off` loads any page with no changes, and `?liquid=disabled` without Liquid at all (end-to-end tests,
+  Lighthouse, screenshots). [Safety model](docs/security.md)
 
 ## Works with
 
@@ -141,12 +146,13 @@ Ready-made [Docker Compose and Kubernetes files](examples/deploy) are included. 
 |---|---|
 | [Getting started](docs/getting-started.md) | install, `liquid init`, your first change, framework adapters |
 | [AI providers](docs/ai-providers.md) | every supported model, switching live, keys and limits |
-| [Deploying](docs/deploying.md) | SQLite or PostgreSQL, several servers, Docker, Kubernetes, clouds, reverse proxies |
+| [Deploying](docs/deploying.md) | SQLite or PostgreSQL, several servers, Docker, Kubernetes, clouds, reverse proxies, the emergency pause |
+| [Production checklist](docs/production.md) · [Upgrading](docs/upgrading.md) | from `liquid init` to real users; moving between versions |
 | [Identity](docs/identity.md) | sign-in providers (JWKS), signed tokens, owners, tenants |
 | [What the AI can see](docs/agent-context.md) | the page, your API, your source code, what you expose |
 | [Data connectors](docs/data-connectors.md) · [Server functions](docs/server-functions.md) | real data and per-person server code |
-| [Configuration](docs/configuration.md) · [CLI](docs/cli.md) · [Browser API](docs/browser-api.md) · [`ctx` runtime](docs/change-runtime.md) | reference |
-| [Troubleshooting](docs/troubleshooting.md) | when something doesn't work |
+| [Configuration](docs/configuration.md) · [CLI](docs/cli.md) · [Browser API](docs/browser-api.md) · [HTTP API](docs/api.md) ([OpenAPI](docs/openapi.json)) · [`ctx` runtime](docs/change-runtime.md) | reference |
+| [Troubleshooting](docs/troubleshooting.md) · [Errors](docs/errors.md) | when something doesn't work; every error code and what to do |
 
 ## Status
 

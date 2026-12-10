@@ -16,7 +16,8 @@ for (const f of files) {
   if (found >= max) break;
   if (BINARY.test(f)) continue;
   let text;
-  try { const abs = path.join(root, f); if (fs.statSync(abs).size > 1_000_000) continue; text = fs.readFileSync(abs, 'utf8'); } catch (_) { continue; }
+  // symlinks are skipped (as ripgrep does): one could point at a secret outside the checks
+  try { const abs = path.join(root, f); const st = fs.lstatSync(abs); if (st.isSymbolicLink() || st.size > 1_000_000) continue; text = fs.readFileSync(abs, 'utf8'); } catch (_) { continue; }
   if (!whole.test(text)) continue; // ^ and $ per line, as in the line search below
   const lines = text.split('\n');
   for (let i = 0; i < lines.length && found < max; i++) {

@@ -1,6 +1,6 @@
 {
   "name": "useliquid",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Let each person reshape your web app by asking. A script tag adds an AI command bar; changes apply live, are tested in the browser, and stay personal until the owner ships them.",
   "keywords": [
     "ai",
@@ -44,7 +44,7 @@
       "default": "./dist/liquid.mjs"
     },
     "./browser": {
-      "types": "./types/client.d.ts",
+      "types": "./types/browser.d.ts",
       "default": "./dist/liquid.js"
     },
     "./react": {
@@ -67,7 +67,13 @@
       "types": "./types/node.d.ts",
       "default": "./src/adapters/node.js"
     },
+    "./edge": {
+      "types": "./types/edge.d.ts",
+      "default": "./src/adapters/edge.js"
+    },
     "./package.json": "./package.json",
+    "./config-schema": "./docs/liquid.config.schema.json",
+    "./integrity": "./dist/liquid.integrity.json",
     "./connectors": {
       "types": "./types/connectors.d.ts",
       "default": "./src/server/data/helpers.js"
@@ -78,11 +84,13 @@
     "dist/*.js",
     "dist/*.mjs",
     "dist/*.map",
+    "dist/liquid.integrity.json",
     "dist/fonts",
     "dashboard",
     "python",
     "examples",
     "CHANGELOG.md",
+    "docs/liquid.config.schema.json",
     "types"
   ],
   "engines": {
@@ -141,5 +149,39 @@
   "allowScripts": {
     "esbuild": true
   },
-  "types": "./types/server.d.ts"
+  "types": "./types/server.d.ts",
+  "typesVersions": {
+    "*": {
+      "server": [
+        "types/server.d.ts"
+      ],
+      "client": [
+        "types/client.d.ts"
+      ],
+      "browser": [
+        "types/browser.d.ts"
+      ],
+      "react": [
+        "types/react.d.ts"
+      ],
+      "vue": [
+        "types/vue.d.ts"
+      ],
+      "svelte": [
+        "types/svelte.d.ts"
+      ],
+      "next": [
+        "types/next.d.ts"
+      ],
+      "node": [
+        "types/node.d.ts"
+      ],
+      "edge": [
+        "types/edge.d.ts"
+      ],
+      "connectors": [
+        "types/connectors.d.ts"
+      ]
+    }
+  }
 }

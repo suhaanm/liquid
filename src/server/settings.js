@@ -5,18 +5,32 @@
 // old ones after (LIQUID_SETTINGS_KEYS=new,old): saved keys are re-encrypted with the new one on start.
 import crypto from 'node:crypto';
 
-const AI_FIELDS = ['provider', 'model', 'effort', 'baseUrl', 'authHeader', 'headers', 'extraBody', 'maxTokens', 'prices', 'maxConcurrent', 'budgetPerUserPerDayUsd', 'budgetPerProjectPerDayUsd', 'requestTimeoutMs', 'region', 'projectId', 'resource', 'apiVersion'];
+const AI_FIELDS = ['provider', 'model', 'effort', 'baseUrl', 'authHeader', 'headers', 'extraBody', 'maxTokens', 'prices', 'maxConcurrent', 'budgetPerUserPerDayUsd', 'budgetPerProjectPerDayUsd', 'requestTimeoutMs', 'region', 'projectId', 'resource', 'apiVersion',
+  // how Liquid talks to the model: context window, streaming, protocol details some endpoints need
+  'contextTokens', 'maxTurns', 'stream', 'streamIdleMs', 'systemRole', 'maxTokensParam', 'strictSchema', 'toolMessageName', 'eagerInputStreaming'];
 export const SERVER_SCOPE = '*';
 
-export async function createSettings({ db, secret, env = process.env, log = console, onChange = null }) {
-  const derive = (k) => crypto.createHash('sha256').update(`liquid-settings:${k}`).digest();
-  // LIQUID_SETTINGS_KEYS, when set, decides the order (its first key encrypts); a LIQUID_SETTINGS_KEY left beside it
-  // only helps decrypt, so a rotation is never undone by a variable nobody removed.
+const derive = (k) => crypto.createHash('sha256').update(`liquid-settings:${k}`).digest();
+// The keys a server can read saved API keys with, in order: LIQUID_SETTINGS_KEYS, when set, decides the order (its
+// first key encrypts); a LIQUID_SETTINGS_KEY left beside it only helps decrypt, so a rotation is never undone by a
+// variable nobody removed. Then the server secret (for keys saved before a settings key was set).
+function keysFrom(secret, env) {
   const given = String(env.LIQUID_SETTINGS_KEYS || '').split(',').map((k) => k.trim()).filter(Boolean);
   if (env.LIQUID_SETTINGS_KEY && !given.includes(env.LIQUID_SETTINGS_KEY)) { if (given.length) given.push(env.LIQUID_SETTINGS_KEY); else given.unshift(env.LIQUID_SETTINGS_KEY); }
+  return [...given, secret].filter(Boolean).map(derive);
+}
+// A short, one-way fingerprint of a settings key (instances.skeys records which keys each server can read).
+const fingerprint = (k) => crypto.createHash('sha256').update(`liquid-skey:${k.toString('hex')}`).digest('hex').slice(0, 16);
+export const settingsKeyFingerprints = (secret, env = process.env) => keysFrom(secret, env).map(fingerprint);
+
+export async function createSettings({ db, secret, env = process.env, log = console, onChange = null }) {
   // The first key encrypts; every key (and the server secret, for keys saved before one was set) can decrypt.
-  const keys = [...given, secret].filter(Boolean).map(derive);
-  const key = keys[0];
+  const keys = keysFrom(secret, env);
+  const envKeys = keys.length - (secret ? 1 : 0); // (keys[0 .. envKeys-1] come from the environment)
+  // In a fleet the key that encrypts is one every live server can read (app.js picks it from the fingerprints each
+  // server records: useKey). Servers of older versions record none; they read with the server secret's key.
+  const fps = keys.map(fingerprint);
+  let encIndex = 0;
   let version = 0;
   // The settings table is tiny: it is read once into memory and re-read whenever any server changes it, so every
   // lookup on the request path is synchronous.
@@ -30,7 +44,7 @@ export async function createSettings({ db, secret, env = process.env, log = cons
 
   const encrypt = (text) => {
     const iv = crypto.randomBytes(12);
-    const c = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const c = crypto.createCipheriv('aes-256-gcm', keys[encIndex], iv);
     const enc = Buffer.concat([c.update(String(text), 'utf8'), c.final()]);
     return `enc:v1:${Buffer.concat([iv, c.getAuthTag(), enc]).toString('base64')}`;
   };
@@ -52,14 +66,16 @@ export async function createSettings({ db, secret, env = process.env, log = cons
     if (!o) { log.warn('[liquid] a saved API key could not be decrypted (did LIQUID_SETTINGS_KEY change? list the old one in LIQUID_SETTINGS_KEYS); enter it again in Settings'); return null; }
     return o.text;
   };
-  // Saved keys still under an older settings key move to the current one.
-  async function rekey() {
+  // Saved keys still under an older settings key move to the current one. weakOnly: only those under the server
+  // secret's key while a key from the environment encrypts (saved during a rolling deploy, or before the key was set).
+  async function rekey({ weakOnly = false } = {}) {
+    if (weakOnly && (!envKeys || encIndex >= envKeys)) return 0;
     let moved = 0;
     for (const r of await db.all('SELECT scope, key, value FROM settings')) {
       let v; try { v = JSON.parse(r.value); } catch (_) { continue; }
       if (!v || !v.apiKeyEnc || !String(v.apiKeyEnc).startsWith('enc:v1:')) continue;
       const o = open(v.apiKeyEnc);
-      if (!o || o.index === 0) continue;
+      if (!o || o.index === encIndex || (weakOnly && o.index < envKeys)) continue;
       v.apiKeyEnc = encrypt(o.text);
       await db.run('UPDATE settings SET value = ? WHERE scope = ? AND key = ?', JSON.stringify(v), r.scope, r.key);
       moved++;
@@ -81,6 +97,12 @@ export async function createSettings({ db, secret, env = process.env, log = cons
   return {
     get version() { return version; },
     reload, rekey,
+    // fingerprints of the keys this server can read, in order (the first encrypts unless useKey picked another), and
+    // the server secret's (what older servers read with)
+    fingerprints: () => fps.slice(), secretFingerprint: secret ? fingerprint(derive(secret)) : null,
+    envFingerprints: () => fps.slice(0, envKeys),
+    get keyInUse() { return fps[encIndex]; },
+    useKey(fp) { const i = fps.indexOf(fp); encIndex = i >= 0 ? i : 0; return fps[encIndex]; },
     // Saved AI settings for a project, merged with the server-wide ones, key decrypted. null when nothing is saved.
     ai(project) {
       const server = storedAi(SERVER_SCOPE); const own = storedAi(project);

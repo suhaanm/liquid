@@ -1,7 +1,7 @@
 // Browser hardening, in real Chromium: a strict Content-Security-Policy with Trusted Types, Liquid under a path on
 // the app's own domain, a network that holds back event streams (polling takes over), session renewal, privacy
 // markers, edits that leave framework-owned DOM in place, and the owner's script-tag options.
-import { launchBrowser } from './helpers.mjs';
+import { launchBrowser, sessionToken } from './helpers.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -42,6 +42,11 @@ const app = http.createServer((req, res) => {
     res.end(page('Strict', `<script nonce="n0nce" src="${LIQ}/liquid/liquid.js" data-project="hard" ${user} data-widget="false"></script>`));
     return;
   }
+  // Trusted Types the page sets up without Liquid's policy, a custom policy name, and a page that declares its strict CSP
+  const ttPage = (title, tt, attrs) => { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': `default-src 'self'; script-src 'nonce-n0nce' ${LIQ}; style-src 'self'; connect-src 'self' ${LIQ}; require-trusted-types-for 'script'; trusted-types ${tt}` }); res.end(page(title, `<script nonce="n0nce" src="${LIQ}/liquid/liquid.js" data-project="hard" ${user} data-widget="false" ${attrs}></script>`)); };
+  if (u.pathname === '/tt-refused') return ttPage('Refused', 'app-policy', '');
+  if (u.pathname === '/tt-custom') return ttPage('Custom', 'lq-custom', 'data-trusted-types="lq-custom"');
+  if (u.pathname === '/strict-declared') return ttPage('Declared', 'liquid', 'data-csp="strict" data-trusted-types="liquid"');
   if (u.pathname === '/same-origin') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(page('Same origin', `<script src="/liquid/liquid.js" data-project="hard" ${user}></script>`, '<div data-liquid-ignore>secret ignored text</div><div class="fs-mask">Jane Doe</div><p id="fw">old <b>bold</b></p>')); return; }
   if (u.pathname === '/blocked-streams') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(page('Blocked', `<script src="/blocked/liquid.js" data-project="hard" ${user} data-widget="false"></script>`)); return; }
   if (u.pathname.startsWith('/options')) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(page('Options', `<script src="/liquid/liquid.js" data-project="hard" ${user} data-exclude="/options/private/**" data-accent="#4f46e5" data-labels='{"Change this app":"Ändern"}'></script>`)); return; }
@@ -119,11 +124,11 @@ await t('editing an element a framework renders keeps its nodes (hidden), so the
 await t('an expired or revoked session is renewed by itself; requests carry on', async () => {
   const p = await ctx.newPage();
   await p.goto(`${APP}/same-origin`); await ready(p);
-  const before = await p.evaluate(() => window.Liquid.core.api.token);
+  const before = await sessionToken(p);
   await p.waitForTimeout(1100); // a new session token differs from the old one only once a second has passed
-  const ok = await p.evaluate(async () => { window.Liquid.core.api.token = 'not-a-valid-session'; await window.Liquid.core.refresh(); return true; });
+  const ok = await p.evaluate(async () => { window.Liquid.core.api.useToken('not-a-valid-session'); await window.Liquid.core.refresh(); return true; });
   assert.ok(ok);
-  const after = await p.evaluate(() => window.Liquid.core.api.token);
+  const after = await sessionToken(p);
   assert.notEqual(after, 'not-a-valid-session'); assert.ok(after && after !== before);
   await p.close();
 });
@@ -159,6 +164,8 @@ await t('a network that holds back event streams: Liquid notices and polls; a re
 await t('owner options: excluded routes hide Liquid; labels and the accent colour apply', async () => {
   const p = await ctx.newPage();
   await p.goto(`${APP}/options/public`); await ready(p);
+  // (the widget is built when the browser is idle, which can come after a reused session is ready)
+  await p.waitForFunction(() => document.querySelector('liquid-widget') && document.querySelector('liquid-widget').shadowRoot.querySelector('[data-el=launcher]'));
   assert.equal(await p.evaluate(() => document.querySelector('liquid-widget').shadowRoot.querySelector('[data-el=launcher]').getAttribute('aria-label')), 'Ändern');
   assert.equal(await p.evaluate(() => document.querySelector('liquid-widget').shadowRoot.querySelector('.lq').style.getPropertyValue('--accent')), '#4f46e5');
   assert.equal(await p.evaluate(() => window.Liquid.core.excluded), false);
@@ -181,6 +188,58 @@ await t('an adapter that passes server: undefined keeps the script tag\'s server
   await p.keyboard.press('Alt+L'); await p.waitForTimeout(1300);
   assert.equal(await p.evaluate(() => !!document.querySelector('liquid-widget')), false, 'it stays gone');
   await p.close();
+});
+
+await t('a page whose Trusted Types policy leaves Liquid out: an environment problem, reported as such, never a crash', async () => {
+  const p = await ctx.newPage();
+  await p.goto(`${APP}/tt-refused`); await ready(p);
+  const tt = await p.evaluate(() => !!window.trustedTypes);
+  const report = await preview(p, 'ttr', "ctx.patch(ctx.$('h1'), { html: '<b>Bold</b>' });");
+  assert.equal(report.crashed, false, JSON.stringify(report));
+  if (tt) {
+    assert.equal(report.environment && report.environment[0].kind, 'trusted-types', JSON.stringify(report));
+    assert.match(report.errors[0].message, /Trusted Types/, 'the preview says why (the agent can use text instead)');
+  }
+  await p.evaluate(() => window.Liquid.core.runtime.discard('ttr'));
+  // the same change kept: it stays on (nothing to repair), and its health says what the page refused
+  await p.evaluate(() => { const rt = window.Liquid.core.runtime; window.__health = []; const emit = rt.emit; rt.emit = (type, data) => { if (type === 'health') window.__health.push(data); return emit(type, data); }; setTimeout(() => rt.setChanges([{ id: 'ttk', title: 'ttk', enabled: true, status: 'active', version: { version: 1, routes: ['**'], css: '', js: "ctx.patch(ctx.$('h1'), { html: '<b>Bold</b>' });", anchors: [{ selector: 'h1' }], checks: [] } }]), 0); });
+  await p.waitForFunction(() => window.__health.some((h) => h.id === 'ttk'), null, { timeout: 15000 });
+  const h = await p.evaluate(() => window.__health.find((x) => x.id === 'ttk'));
+  assert.equal(h.status, 'ok', JSON.stringify(h));
+  if (tt) assert.equal(h.environment[0].kind, 'trusted-types', JSON.stringify(h));
+  assert.notEqual(await p.evaluate(() => window.Liquid.core.runtime.list().find((c) => c.id === 'ttk').state), 'crashed');
+  await p.close();
+});
+
+await t('a custom Trusted Types policy survives destroy() and init() (created once per page, never twice)', async () => {
+  const p = await ctx.newPage();
+  const errs = []; p.on('console', (m) => { if (m.type() === 'error' && /already exists|policy/i.test(m.text())) errs.push(m.text()); });
+  await p.goto(`${APP}/tt-custom`); await ready(p);
+  const r1 = await preview(p, 'c1', "ctx.inject('h1', 'after', ctx.create('div', { class: 'c1', html: '<b>one</b>' }));");
+  assert.equal(r1.ok, true, JSON.stringify(r1));
+  await p.evaluate(() => window.Liquid.destroy());
+  await p.evaluate(() => window.Liquid.init({ project: 'hard', user: { id: 'pat', name: 'Pat' }, widget: false, trustedTypesPolicy: 'lq-custom' }));
+  await ready(p);
+  const r2 = await preview(p, 'c2', "ctx.inject('h1', 'after', ctx.create('div', { class: 'c2', html: '<b>two</b>' }));");
+  assert.equal(r2.ok, true, JSON.stringify(r2));
+  assert.equal(await p.locator('.c2 b').count(), 1);
+  assert.deepEqual(errs, []);
+  await p.close();
+});
+
+await t('a page that declares its strict CSP (data-csp="strict", data-trusted-types) gets no eval or Trusted Types probe (no violation reports for them)', async () => {
+  const fresh = await browser.newContext();
+  const p = await fresh.newPage();
+  const violations = [];
+  p.on('console', (m) => { if (m.type() === 'error') violations.push(m.text()); });
+  await p.addInitScript(() => { window.__spv = []; document.addEventListener('securitypolicyviolation', (e) => window.__spv.push(`${e.violatedDirective} ${e.blockedURI}`)); });
+  await p.goto(`${APP}/strict-declared`); await ready(p);
+  const report = await preview(p, 'sd', "ctx.inject('h1', 'after', ctx.create('div', { class: 'sd', html: '<b>quiet</b>' }));");
+  assert.equal(report.ok, true, JSON.stringify(report));
+  assert.ok(['blob', 'server'].includes(await p.evaluate(() => window.Liquid.core.execUsed.last)));
+  assert.deepEqual(await p.evaluate(() => window.__spv.filter((v) => !/^script-src(-elem)? blob/.test(v))), [], 'no eval or Trusted Types probe');
+  assert.deepEqual(violations.filter((v) => /evaluate|unsafe-eval|TrustedHTML|Trusted(Script|HTML)|sink type/i.test(v)), []);
+  await fresh.close();
 });
 
 await browser.close();

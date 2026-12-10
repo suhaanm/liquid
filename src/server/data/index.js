@@ -5,15 +5,19 @@
 // A connector plugin is a module whose default export is (options, env) => connector, where connector has
 //   tables()                         → [{ name, columns: [{ name, type, nullable }], references?, rowEstimate?, view? }]
 //   select(query, { timeoutMs })     → { rows }   query = { table, columns, where, orderBy, limit, offset, groupBy, aggregates }
-//   sql?(text, params, opts)         → { rows, truncated }   (set `dialect` to 'postgres' | 'mysql' | 'sqlite' to enable)
+//   sql?(text, params, opts)         → { rows, truncated }   (set `dialect` to enable: 'postgres', 'mysql', 'mariadb',
+//                                      'sqlite', 'mssql', 'snowflake', 'bigquery', 'redshift', 'trino' or 'db2')
 //   insert?(table, rows, opts)       → { count, rows? }       opts = { dryRun, maxChanged }
 //   update?(table, where, patch, opts) → { count }
 //   delete?(table, where, opts)      → { count }
 //   close?()
 // Liquid validates every table, column and condition before calling the plugin and filters what comes back.
+// useliquid/connectors exports compileSelect/compileWhere/binder (postgres, mysql, sqlite, mssql, oracle, or your own
+// dialect object) for plugins that turn the structured query into SQL, and applyQuery for in-memory rows.
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { normalizeConnector, resolveTable, personValue, DataError } from './policy.js';
+import { normalizeConnector, resolveTable, personValue, isBinaryType, DataError } from './policy.js';
+import { cut } from '../../shared/text.js';
 import { checkRawSql } from './sql.js';
 import { postgresDriver, mysqlDriver, sqliteDriver, sqlConnector } from './drivers.js';
 
@@ -24,6 +28,38 @@ const SCHEMA_TTL = 5 * 60 * 1000;
 const AGG = new Set(['count', 'sum', 'avg', 'min', 'max', 'count_distinct']);
 const ALIAS = /^[A-Za-z_][A-Za-z0-9_]{0,40}$/;
 const WRITE_OPS = new Set(['insert', 'update', 'delete']);
+// A plugin given by path: ./x.js, ../x.js, /abs/x.js, and on Windows .\x.js, ..\x.js, C:\dir\x.js or \\server\share.
+const PLUGIN_PATH = /^(\.{1,2}[\\/]|[\\/]|[A-Za-z]:[\\/])/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// A scope value as compared after the fact: UUIDs in any letter case are the same (a uuid column returns lower case
+// while the person's id may arrive in upper case); everything else must match exactly.
+const scopeKey = (v) => { const s = String(v); return UUID.test(s) ? s.toLowerCase() : s; };
+
+// What a result may hold: binary values as { bytes: n } (a Buffer serialises to a JSON array four times its size),
+// text cut at maxCellChars, JSON values that big replaced by a note, and no more rows once the result passes
+// maxResultBytes (the caller reports it as truncated). A 20 MB blob in a sample row no longer means a 250 MB response.
+export function shapeRows(rows, { maxCellChars = 50_000, maxResultBytes = 4_000_000 } = {}) {
+  const out = []; let total = 2; let cells = 0; let truncated = false;
+  for (const row of rows || []) {
+    if (!row || typeof row !== 'object') { out.push(row); continue; }
+    const o = {}; let size = 2;
+    for (const [k, v0] of Object.entries(row)) {
+      let v = v0;
+      if (v instanceof Uint8Array) v = { bytes: v.byteLength };
+      else if (v && typeof v === 'object' && v.type === 'Buffer' && Array.isArray(v.data)) v = { bytes: v.data.length };
+      if (typeof v === 'string') { if (v.length > maxCellChars) { v = `${cut(v, maxCellChars)}…`; cells++; } size += v.length + 2; }
+      else if (v && typeof v === 'object' && !(v instanceof Date)) {
+        let n = 0; try { n = JSON.stringify(v).length; } catch (_) { n = Infinity; }
+        if (n > maxCellChars) { v = { truncated: true, chars: Number.isFinite(n) ? n : null }; cells++; n = 40; }
+        size += n;
+      } else size += 12;
+      o[k] = v; size += k.length + 4;
+    }
+    if (out.length && total + size > maxResultBytes) { truncated = true; break; }
+    total += size; out.push(o);
+  }
+  return { rows: out, truncated, cellsCut: cells };
+}
 
 export function createData({ cfgFor, db, log = console, env = process.env, isLoopback = () => false }) {
   const live = new Map();
@@ -44,7 +80,10 @@ export function createData({ cfgFor, db, log = console, env = process.env, isLoo
     if (!conn.type) throw new DataError(`connector "${conn.name}" needs a "type" or a database "url"`);
     const builtin = BUILTIN[String(conn.type).toLowerCase()];
     if (builtin) return sqlConnector(await builtin(conn, { root: pc.cwd }));
-    const spec = /^(\.{1,2}\/|\/)/.test(conn.type) ? pathToFileURL(path.resolve(pc.cwd || process.cwd(), conn.type)).href : conn.type;
+    // A path becomes a file: URL (a bare C:\… or /… path is not a valid import specifier on Windows).
+    // A Windows-style relative path in a config moved to Linux or macOS (.\connectors\x.mjs) means the same file there.
+    const rel = process.platform === 'win32' ? conn.type : String(conn.type).replace(/^(\.{1,2})\\/, '$1/').replace(/\\/g, '/');
+    const spec = PLUGIN_PATH.test(conn.type) ? pathToFileURL(path.resolve(pc.cwd || process.cwd(), rel)).href : conn.type;
     let mod;
     try { mod = await import(spec); } catch (e) { throw new DataError(`could not load connector plugin "${conn.type}": ${e.message.split('\n')[0]}`, 500); }
     const factory = mod.default || mod.createConnector;
@@ -71,7 +110,7 @@ export function createData({ cfgFor, db, log = console, env = process.env, isLoo
       if (!e.loading) e.loading = Promise.resolve(e.connector.tables()).finally(() => { e.loading = null; });
       const tables = await e.loading;
       if (!Array.isArray(tables)) throw new DataError(`connector "${name}" returned no table list`, 500);
-      e.tables = tables; e.at = Date.now();
+      e.tables = tables; e.at = Date.now(); e.twins = null;
     }
     return e;
   }
@@ -91,11 +130,17 @@ export function createData({ cfgFor, db, log = console, env = process.env, isLoo
     } catch (_) {}
   }
 
+  // A table by name: the exact name, then the lower-case one (what Postgres makes of an unquoted name), then any case.
   function view(e, req) {
     return (name) => {
-      const info = e.tables.find((t) => t.name === name) || e.tables.find((t) => t.name.toLowerCase() === String(name).toLowerCase());
+      const lc = String(name).toLowerCase();
+      const info = e.tables.find((t) => t.name === name) || e.tables.find((t) => t.name === lc) || e.tables.find((t) => t.name.toLowerCase() === lc);
       return info ? resolveTable(e.conn, info, req) : null;
     };
+  }
+  function twinsOf(e) {
+    if (!e.twins) { const seen = new Set(); e.twins = new Set(); for (const t of e.tables) { const lc = t.name.toLowerCase(); if (seen.has(lc)) e.twins.add(lc); seen.add(lc); } }
+    return e.twins;
   }
 
   const colOf = (t, c, { any = false } = {}) => {
@@ -152,7 +197,10 @@ export function createData({ cfgFor, db, log = console, env = process.env, isLoo
     }
     const groupBy = (q.groupBy ? [].concat(q.groupBy) : []).map((c) => colOf(t, c));
     const isAgg = groupBy.length > 0 || Object.keys(aggregates).length > 0;
-    const columns = (q.columns && q.columns.length ? [].concat(q.columns) : t.allowed).map((c) => colOf(t, c));
+    // No columns named: every allowed column except binary ones (a photo or a PDF in a sample row is megabytes).
+    const binary = new Set(t.info.columns.filter((c) => isBinaryType(c.type)).map((c) => c.name));
+    const defaults = t.allowed.filter((c) => !binary.has(c));
+    const columns = (q.columns && q.columns.length ? [].concat(q.columns) : defaults.length ? defaults : t.allowed).map((c) => colOf(t, c));
     const where = scopeWhere(t, req, checkWhere(t, q.where));
     const orderBy = normOrder(t, q.orderBy, new Set(Object.keys(aggregates)));
     const max = e.conn.maxRows;
@@ -164,8 +212,8 @@ export function createData({ cfgFor, db, log = console, env = process.env, isLoo
     const r = await e.connector.select({ table: t.info.name, columns: fetchCols, where, orderBy, limit: lim, offset, groupBy, aggregates }, { timeoutMs: e.conn.timeoutMs });
     let rows = Array.isArray(r && r.rows) ? r.rows.slice(0, lim) : [];
     if (!isAgg) {
-      const want = scopeCol ? personValue(t.scope.value, req.user) : undefined;
-      if (scopeCol) rows = rows.filter((row) => String(row[scopeCol]) === String(want));
+      const want = scopeCol ? scopeKey(personValue(t.scope.value, req.user)) : undefined;
+      if (scopeCol) rows = rows.filter((row) => row[scopeCol] != null && scopeKey(row[scopeCol]) === want);
       rows = rows.map((row) => Object.fromEntries(columns.map((c) => [c, row[c] === undefined ? null : row[c]])));
     }
     return { table: t.name, tables: [t.name], rows, count: rows.length, truncated: rows.length === lim };
@@ -174,7 +222,7 @@ export function createData({ cfgFor, db, log = console, env = process.env, isLoo
   async function doSql(e, req, op) {
     const c = e.connector;
     if (!e.conn.sql || typeof c.sql !== 'function' || !c.dialect) throw new DataError(`raw SQL is not available on "${e.conn.name}"; use select()`, 400);
-    const { text, tables } = checkRawSql(c.dialect, op.sql, view(e, req), { schema: e.conn.schema });
+    const { text, tables } = checkRawSql(String(c.dialect).toLowerCase(), op.sql, view(e, req), { schema: e.conn.schema || (c.dialect === 'postgres' && e.connector.schema) || undefined, twins: twinsOf(e), allowFunctions: e.conn.allowFunctions || [] });
     const maxRows = Math.max(1, Math.min(Number(op.limit) || e.conn.maxRows, e.conn.maxRows));
     const r = await c.sql(text, Array.isArray(op.params) ? op.params : [], { maxRows, timeoutMs: e.conn.timeoutMs });
     return { tables: tables.map((t) => t.name), rows: r.rows, count: r.rows.length, truncated: !!r.truncated };
@@ -245,8 +293,20 @@ export function createData({ cfgFor, db, log = console, env = process.env, isLoo
       const e = await load(project, name);
       let result;
       if (kind === 'tables') {
+        // search (a word in the table's name, description or column names), offset and limit page through big
+        // schemas; without them every table comes back, as before.
         const v = view(e, req);
-        result = { tables: e.tables.map((info) => v(info.name)).filter(Boolean).map(tableSummary) };
+        let list = e.tables.map((info) => v(info.name)).filter(Boolean);
+        const total = list.length;
+        if (op.search) {
+          const words = String(op.search).toLowerCase().split(/[\s,]+/).filter(Boolean);
+          const hay = (t) => `${t.name} ${t.rule.description || ''} ${t.allowed.join(' ')}`.toLowerCase();
+          list = list.filter((t) => words.every((w) => hay(t).includes(w)));
+        }
+        const matched = list.length;
+        const offset = Math.max(0, Math.floor(Number(op.offset) || 0));
+        if (op.offset || op.limit) list = list.slice(offset, offset + Math.max(1, Math.min(Math.floor(Number(op.limit) || 100), 1000)));
+        result = { tables: list.map(tableSummary), total, ...(op.search || op.offset || op.limit ? { matched, offset } : {}) };
       } else if (kind === 'describe') {
         const t = view(e, req)(op.table);
         if (!t) throw new DataError(`table ${op.table} is not available${req.owner ? '' : ' to this person'}`, 403);
@@ -257,7 +317,15 @@ export function createData({ cfgFor, db, log = console, env = process.env, isLoo
       else if (kind === 'sql') result = await doSql(e, req, op);
       else if (WRITE_OPS.has(kind)) result = await doWrite(e, req, { ...op, kind });
       else throw new DataError(`unknown data operation "${kind}"`);
-      if (result.tables) tables = result.tables;
+      if (result.tables && kind !== 'tables') tables = result.tables;
+      const caps = { maxCellChars: e.conn.maxCellChars, maxResultBytes: e.conn.maxResultBytes };
+      if (Array.isArray(result.rows)) {
+        const shaped = shapeRows(result.rows, caps);
+        result.rows = shaped.rows;
+        if (shaped.truncated) { result.count = shaped.rows.length; result.truncated = true; }
+        if (shaped.cellsCut) result.cellsCut = shaped.cellsCut;
+      }
+      if (Array.isArray(result.sample)) result.sample = shapeRows(result.sample, { ...caps, maxCellChars: Math.min(caps.maxCellChars, 2000) }).rows;
       rows = result.count || (result.rows ? result.rows.length : 0);
       if (kind !== 'tables') audit(project, req, name, kind, tables, rows, Date.now() - t0, null);
       return result;

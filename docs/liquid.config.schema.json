@@ -1,0 +1,3830 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Liquid configuration (liquid.config.json)",
+  "description": "Every option Liquid reads. Generated from src/server/config-schema.js; see docs/configuration.md.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "The JSON Schema for this file, for editors: \"./node_modules/useliquid/docs/liquid.config.schema.json\" (ignored by Liquid)."
+    },
+    "project": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The default project id; pages pick theirs with data-project. Default: the folder's name."
+    },
+    "port": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        {
+          "type": "string",
+          "pattern": "^\\s*\\d+\\s*$",
+          "$comment": "numeric-string"
+        }
+      ],
+      "description": "Where the server listens (LIQUID_PORT, else a platform's PORT / WEBSITES_PORT).",
+      "default": 4400
+    },
+    "host": {
+      "type": "string",
+      "description": "The interface: 127.0.0.1 (this machine only), :: (every interface, IPv4 and IPv6) or 0.0.0.0 (LIQUID_HOST).",
+      "default": "127.0.0.1"
+    },
+    "dataDir": {
+      "type": "string",
+      "description": "Where the SQLite database and the generated admin token file live (LIQUID_DATA_DIR).",
+      "default": ".liquid"
+    },
+    "dataFile": {
+      "type": "string",
+      "description": "The SQLite file itself. Default: <dataDir>/liquid.db."
+    },
+    "publicUrl": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "How browsers reach Liquid when that differs from its own address, e.g. https://app.example.com/liquid; its path becomes basePath (LIQUID_PUBLIC_URL).",
+      "pattern": "^[A-Za-z][A-Za-z0-9+.-]*://"
+    },
+    "basePath": {
+      "type": "string",
+      "description": "Serve everything under a prefix such as /liquid (LIQUID_BASE_PATH).",
+      "default": ""
+    },
+    "origins": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ],
+      "description": "Sites allowed to embed Liquid: exact origins, \"*\", or patterns (\"http://localhost:*\", \"https://*.example.com\") (LIQUID_ORIGINS). A comma-separated text works too.",
+      "default": [
+        "http://localhost:*",
+        "http://127.0.0.1:*",
+        "http://[::1]:*"
+      ]
+    },
+    "allowAnyProject": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "Whether a page may use a project id that isn't configured. Default: false when \"projects\" is set and identity is signed, true otherwise (LIQUID_ALLOW_ANY_PROJECT)."
+    },
+    "backendSecret": {
+      "type": "string",
+      "description": "Signs Liquid's calls to your backend (capabilities, ctx.app). Default: identity.secret. \"env:NAME\" / \"file:/path\" (LIQUID_BACKEND_SECRET)."
+    },
+    "adminToken": {
+      "type": "string",
+      "description": "One admin token (named \"admin\"), the older form of adminTokens. \"env:NAME\" / \"file:/path\"."
+    },
+    "adminTokens": {
+      "type": "array",
+      "description": "Admin tokens: strings (named token-1, token-2…) or objects with a name, role, projects and client addresses (LIQUID_ADMIN_TOKENS).",
+      "items": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "object",
+            "required": [
+              "token"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Names the token in the audit log and hooks (admin:<name>): 1-64 letters, digits, \".\", \"_\", \"-\", \"@\".",
+                "pattern": "^[A-Za-z0-9_.@-]{1,64}$"
+              },
+              "token": {
+                "type": "string",
+                "description": "The token, or \"env:NAME\" / \"file:/path\"."
+              },
+              "role": {
+                "enum": [
+                  "admin",
+                  "deployer",
+                  "auditor"
+                ],
+                "description": "admin (everything, the default), deployer (read, export/import/check, promote, audit), auditor (read only)."
+              },
+              "projects": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Only these projects (default: all)."
+              },
+              "from": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^(((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(/(3[0-2]|[12]?\\d))?|[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f.]{0,4}){2,8}(/(12[0-8]|1[01]\\d|[1-9]?\\d))?)$"
+                },
+                "description": "Only from these client addresses (IP addresses or CIDR ranges)."
+              }
+            }
+          }
+        ]
+      }
+    },
+    "trustProxy": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        }
+      ],
+      "description": "How many proxies are in front: true/1, 2 for a CDN plus a load balancer, false when browsers connect directly (LIQUID_TRUST_PROXY).",
+      "default": true
+    },
+    "trustProxyFrom": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ],
+      "description": "Where such a proxy may connect from (CIDRs, \"loopback\", \"private\", \"any\"); X-Forwarded-* from anywhere else is ignored (LIQUID_TRUST_PROXY_FROM). A comma-separated text works too."
+    },
+    "capabilities": {
+      "type": "array",
+      "description": "Your backend endpoints server functions may call, signed; \"agent\": true (GET only) also gives the AI a read-only tool.",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "url"
+        ],
+        "additionalProperties": false,
+        "if": {
+          "properties": {
+            "agent": {
+              "const": true
+            }
+          },
+          "required": [
+            "agent"
+          ]
+        },
+        "then": {
+          "properties": {
+            "method": {
+              "type": "string",
+              "pattern": "^([gG][eE][tT])$"
+            }
+          }
+        },
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The name functions call it by (ctx.app.get / ctx.app.call)."
+          },
+          "url": {
+            "type": "string",
+            "description": "The endpoint (http or https)."
+          },
+          "method": {
+            "type": "string",
+            "pattern": "^([gG][eE][tT]|[pP][oO][sS][tT]|[pP][uU][tT]|[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE])$",
+            "description": "The HTTP method (default GET)."
+          },
+          "description": {
+            "type": "string",
+            "description": "What it returns or does (the AI reads this)."
+          },
+          "timeoutMs": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0
+              },
+              {
+                "type": "string",
+                "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                "$comment": "numeric-string"
+              }
+            ],
+            "description": "How long a call may take, in milliseconds (default 8000, at most 60000)."
+          },
+          "agent": {
+            "type": "boolean",
+            "description": "Also a read-only tool for the AI, called as the person who asked (GET only)."
+          },
+          "args": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "For an agent tool: argument name -> \"type: description\" (string, number, integer, boolean; \"?\" after the type for optional)."
+          }
+        }
+      },
+      "default": []
+    },
+    "hooks": {
+      "type": "array",
+      "description": "Lifecycle webhooks (LIQUID_HOOKS as JSON). See docs/governance.md.",
+      "items": {
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "A stable name for this receiver: queued deliveries follow it when its URL changes (default: the URL). 1-64 letters, digits, \".\", \"_\", \"-\", \":\"; unique.",
+            "pattern": "^[A-Za-z0-9_.:-]{1,64}$"
+          },
+          "url": {
+            "type": "string",
+            "description": "Where events are sent: an http(s) URL, or \"env:NAME\".",
+            "pattern": "^([Hh][Tt][Tt][Pp][Ss]?://|env:|file:)"
+          },
+          "secret": {
+            "type": "string",
+            "description": "Signs each delivery (X-Liquid-Signature); \"env:NAME\" / \"file:/path\"."
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "change.kept",
+                    "change.global",
+                    "change.updated",
+                    "change.deleted",
+                    "change.repaired",
+                    "change.broken",
+                    "repair.held",
+                    "change.approval_requested",
+                    "change.approved",
+                    "change.rejected",
+                    "change.rollout",
+                    "change.suggested",
+                    "request.created",
+                    "person.deprovisioned",
+                    "person.erased",
+                    "project.paused",
+                    "project.resumed",
+                    "audit",
+                    "audit.*"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^audit\\.[A-Za-z][\\w.-]{0,80}$"
+                }
+              ]
+            },
+            "description": "The events to send (default: every lifecycle event; \"audit\", \"audit.*\" or \"audit.<action>\" for the audit stream, opt-in)."
+          }
+        }
+      },
+      "default": []
+    },
+    "dataAccess": {
+      "enum": [
+        "app-api-only"
+      ],
+      "description": "\"app-api-only\" turns direct database connectors off: changes use your API and server functions only."
+    },
+    "envFiles": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Extra .env files to read, relative to the config's folder (default .env, .env.local)."
+    },
+    "proxy": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "Always run the zero-setup proxy with `liquid dev`.",
+      "properties": {
+        "target": {
+          "type": "string",
+          "description": "The app to put Liquid in front of, e.g. http://localhost:3000."
+        },
+        "port": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Where the proxy listens (default 4401)."
+        }
+      }
+    },
+    "connectors": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "url": {
+                "type": "string",
+                "description": "The database: a postgres://, mysql://, mariadb://, sqlite: or mssql:// URL, or \"env:NAME\"."
+              },
+              "description": {
+                "type": "string",
+                "description": "What is in it (the AI reads this)."
+              },
+              "who": {
+                "enum": [
+                  "owners",
+                  "everyone"
+                ],
+                "description": "Who may use it: owners (default) or everyone (then only public or scoped tables)."
+              },
+              "access": {
+                "enum": [
+                  "read",
+                  "write"
+                ],
+                "description": "read (default), or write for tables marked \"write\": true."
+              },
+              "tables": {
+                "type": "object",
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": true
+                    }
+                  ]
+                },
+                "description": "Per table (\"*\" for the rest): true / false (listed or hidden), { \"public\": true }, { \"scope\": \"user_id\" | { \"column\", \"value\" } }, { \"write\": true }."
+              },
+              "schema": {
+                "type": "string",
+                "description": "A PostgreSQL schema to read."
+              },
+              "role": {
+                "type": "string",
+                "description": "A database role every query switches to (SET LOCAL ROLE)."
+              },
+              "allowFunctions": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "SQL functions raw queries may call besides the built-in safe list."
+              },
+              "options": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "Driver options: ssl (\"require\", \"verify\", false or { \"ca\": \"file:…\" }), poolSize, connectTimeoutMs."
+              }
+            }
+          }
+        ]
+      },
+      "description": "Data connectors by name: a URL, or { url, description, who, tables, access, … }. See docs/data-connectors.md."
+    },
+    "database": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "url": {
+              "type": "string",
+              "description": "A postgres:// URL (or \"env:NAME\") (LIQUID_DATABASE_URL)."
+            },
+            "directUrl": {
+              "type": "string",
+              "description": "A direct (unpooled) postgres:// URL to the same database, for LISTEN, schema changes and index builds when url goes through a transaction pooler (Supabase :6543, Neon -pooler, PgBouncer); \"env:NAME\" (LIQUID_DATABASE_DIRECT_URL)."
+            },
+            "schema": {
+              "type": "string",
+              "description": "The PostgreSQL schema for Liquid's tables (LIQUID_DATABASE_SCHEMA)."
+            },
+            "poolSize": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 1
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\s*0*[1-9]\\d*(\\.\\d+)?\\s*$",
+                  "$comment": "numeric-string"
+                }
+              ],
+              "description": "Connections per server (default 10) (LIQUID_DATABASE_POOL)."
+            },
+            "ssl": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^([oO][fF][fF]|[dD][iI][sS][aA][bB][lL][eE]|[fF][aA][lL][sS][eE]|0|[rR][eE][qQ][uU][iI][rR][eE]|[pP][rR][eE][fF][eE][rR]|[nN][oO]-[vV][eE][rR][iI][fF][yY]|[tT][rR][uU][eE]|1|[vV][eE][rR][iI][fF][yY]|[vV][eE][rR][iI][fF][yY]-[cC][aA]|[vV][eE][rR][iI][fF][yY]-[fF][uU][lL][lL]|[aA][uU][tT][oO])$"
+                }
+              ],
+              "description": "TLS to the database: \"off\", \"disable\", \"false\", \"0\", \"require\", \"prefer\", \"no-verify\", \"true\", \"1\", \"verify\", \"verify-ca\", \"verify-full\", \"auto\", or true / false; the server's CA goes in \"ca\" (LIQUID_DATABASE_SSL)."
+            },
+            "ca": {
+              "type": "string",
+              "description": "The server's CA certificate (PEM, or \"file:/path\") (LIQUID_DATABASE_CA)."
+            },
+            "migrate": {
+              "type": "boolean",
+              "description": "false: this server never changes the schema; run `liquid db migrate` with an owner role (LIQUID_DB_MIGRATE=off)."
+            },
+            "connectTimeoutMs": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                  "$comment": "numeric-string"
+                }
+              ],
+              "description": "Connecting, in milliseconds (default 10000)"
+            },
+            "startupWaitMs": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                  "$comment": "numeric-string"
+                }
+              ],
+              "description": "How long to wait for the database at start, in milliseconds (default 60000)"
+            },
+            "queryTimeoutMs": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                  "$comment": "numeric-string"
+                }
+              ],
+              "description": "One query, client side, in milliseconds (default 60000) (LIQUID_DB_QUERY_TIMEOUT_MS)"
+            },
+            "statementTimeoutMs": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                  "$comment": "numeric-string"
+                }
+              ],
+              "description": "One statement, server side, in milliseconds (LIQUID_DB_STATEMENT_TIMEOUT_MS)"
+            },
+            "maxLifetimeSeconds": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                  "$comment": "numeric-string"
+                }
+              ],
+              "description": "Connections are replaced after this many seconds (default 300) (LIQUID_DB_MAX_LIFETIME_S)."
+            }
+          }
+        }
+      ],
+      "description": "Liquid's own storage: none (one SQLite file in dataDir), a PostgreSQL URL, or { url, schema, poolSize, ssl, ca, migrate, … }."
+    },
+    "identity": {
+      "$ref": "#/definitions/identity"
+    },
+    "ai": {
+      "$ref": "#/definitions/ai"
+    },
+    "source": {
+      "$ref": "#/definitions/source"
+    },
+    "runtime": {
+      "$ref": "#/definitions/runtime"
+    },
+    "functions": {
+      "$ref": "#/definitions/functions"
+    },
+    "email": {
+      "$ref": "#/definitions/email"
+    },
+    "repair": {
+      "$ref": "#/definitions/repair"
+    },
+    "retention": {
+      "$ref": "#/definitions/retention"
+    },
+    "limits": {
+      "$ref": "#/definitions/limits"
+    },
+    "promote": {
+      "$ref": "#/definitions/promote"
+    },
+    "alerts": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/alerts"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "policy": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/policy"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "owners": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/owners"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "ready": {
+      "$ref": "#/definitions/ready"
+    },
+    "brand": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/brand"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "dashboard": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/dashboard"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "cors": {
+      "$ref": "#/definitions/cors"
+    },
+    "context": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/context"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "privacy": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/privacy"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "metrics": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/metrics"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "admin": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/admin"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "client": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/client"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "projects": {
+      "type": "object",
+      "description": "Per-project overrides, keyed by project id.",
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/project"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "claimRule": {
+      "type": "object",
+      "required": [
+        "claim"
+      ],
+      "additionalProperties": false,
+      "description": "A rule on the person's verified claims, e.g. { \"claim\": \"groups\", \"includes\": \"support\" }.",
+      "properties": {
+        "claim": {
+          "type": "string",
+          "description": "The claim to look at (dots reach into objects: \"org.role\")."
+        },
+        "equals": {
+          "description": "The claim equals this value."
+        },
+        "includes": {
+          "description": "The claim (a list, or text) includes this value."
+        },
+        "in": {
+          "type": "array",
+          "description": "The claim is one of these values."
+        },
+        "endsWith": {
+          "type": "string",
+          "description": "The claim (text) ends with this, e.g. \"@example.com\"."
+        },
+        "matches": {
+          "type": "string",
+          "description": "The claim (text) matches this regular expression."
+        },
+        "truthy": {
+          "type": "boolean",
+          "description": "The claim is present and truthy."
+        },
+        "exists": {
+          "type": "boolean",
+          "description": "The claim is present (or, with false, absent)."
+        }
+      }
+    },
+    "claimRules": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/claimRule"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/claimRule"
+          }
+        }
+      ],
+      "description": "One claim rule, or a list (any of them matching is enough)."
+    },
+    "routes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Page paths: \"/orders/*\" (one segment), \"/orders/**\" (any depth, the base path too), \"/about\"."
+    },
+    "identity": {
+      "type": "object",
+      "description": "Who people are: open (pages say) or signed (tokens prove it). See docs/identity.md.",
+      "properties": {
+        "mode": {
+          "enum": [
+            "open",
+            "signed"
+          ],
+          "description": "open (pages say who the person is) or signed (a token proves it) (LIQUID_IDENTITY).",
+          "default": "open"
+        },
+        "secret": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The shared HMAC secret your backend signs tokens with; \"env:NAME\" / \"file:/path\" (LIQUID_SECRET)."
+        },
+        "secrets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Several secrets, for rotation: sign with the new one, all are accepted (LIQUID_SECRETS)."
+        },
+        "publicKey": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "description": "Verify tokens with this PEM public key (LIQUID_PUBLIC_KEY)."
+        },
+        "jwksUrl": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "description": "Verify tokens with your sign-in provider's JWKS URL(s) (LIQUID_JWKS_URL)."
+        },
+        "jwksMinRefetchMs": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "How soon an unknown key id may make Liquid fetch the JWKS again, in milliseconds (default 10000)"
+        },
+        "algorithms": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Accepted signature algorithms (default: by key type), e.g. [\"RS256\"]."
+        },
+        "issuer": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "description": "Required iss (may contain {tenantid} for Entra multi-tenant apps); a list accepts any (LIQUID_ISSUER)."
+        },
+        "audience": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "description": "Required aud; a list accepts any (LIQUID_AUDIENCE)."
+        },
+        "claims": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Which claim holds what: { \"id\": \"sub\", \"name\": \"name\", \"email\": \"email\", \"tenant\": \"org_id\" } (a tenant claim makes the tenant required unless tenantOptional)."
+        },
+        "tenantClaim": {
+          "type": "string",
+          "description": "The older spelling of claims.tenant."
+        },
+        "tenantOptional": {
+          "type": "boolean",
+          "description": "Allow people without a tenant when a tenant claim is set (LIQUID_TENANT_OPTIONAL)."
+        },
+        "owners": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Owner ids (LIQUID_OWNERS).",
+          "default": []
+        },
+        "ownerEmails": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Owner emails (LIQUID_OWNER_EMAILS)."
+        },
+        "ownerDomains": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Owner email domains (LIQUID_OWNER_DOMAINS)."
+        },
+        "ownerRules": {
+          "$ref": "#/definitions/claimRules",
+          "description": "Owners by claim rule, e.g. { \"claim\": \"roles\", \"includes\": \"admin\" } (LIQUID_OWNER_RULES as JSON)."
+        },
+        "requiredClaims": {
+          "$ref": "#/definitions/claimRules",
+          "description": "Claim rules every token must match (LIQUID_REQUIRED_CLAIMS as JSON)."
+        },
+        "emailVerified": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "enum": [
+                "required"
+              ]
+            }
+          ],
+          "description": "By default an email counts for owner rules unless the token says email_verified: false; \"required\": only when it says true."
+        },
+        "anonymous": {
+          "type": "boolean",
+          "description": "Let signed-out visitors use Liquid as guests (LIQUID_ANONYMOUS)."
+        },
+        "sessionHours": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "How long a Liquid session lasts before the page renews it (0: the default, 12; at least 0.25, at most 168).",
+          "default": 12
+        },
+        "clockSkewSec": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Allowed clock difference for exp / nbf (default 60)."
+        },
+        "requireExp": {
+          "type": "boolean",
+          "description": "Refuse tokens without an expiry (default: true for provider tokens)."
+        },
+        "header": {
+          "type": "string",
+          "description": "A sign-in proxy's header to read the token from (LIQUID_IDENTITY_HEADER)."
+        },
+        "checkIssuerForSecretTokens": {
+          "type": "boolean",
+          "description": "Also check issuer / audience on tokens signed with the shared secret."
+        },
+        "keyUrl": {
+          "type": "string",
+          "description": "Keys looked up per token ({kid} in the URL), for AWS ALB's x-amzn-oidc-data."
+        },
+        "signer": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "description": "With keyUrl: the load balancer ARN(s) allowed to sign."
+        },
+        "introspectionUrl": {
+          "type": "string",
+          "description": "Opaque tokens: the provider's RFC 7662 introspection endpoint."
+        },
+        "userinfoUrl": {
+          "type": "string",
+          "description": "Opaque tokens: the provider's OpenID Connect userinfo endpoint."
+        },
+        "clientId": {
+          "type": "string",
+          "description": "The client id for introspection."
+        },
+        "clientSecret": {
+          "type": "string",
+          "description": "The client secret for introspection; \"env:NAME\" / \"file:/path\"."
+        },
+        "tokenCacheSec": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "How long an introspection answer is reused (default 60)."
+        },
+        "trustedHeaders": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "A sign-in proxy (oauth2-proxy, Cloudflare Access, IAP) that sets headers: { \"id\": \"X-Forwarded-User\", \"email\": …, \"groups\": … }; honoured only from trustedProxies."
+        },
+        "trustedProxies": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "description": "Where trustedHeaders may come from: CIDRs, \"loopback\", \"private\"."
+        }
+      },
+      "additionalProperties": false
+    },
+    "ai": {
+      "type": "object",
+      "description": "The AI provider, model, limits and daily budgets. See docs/ai-providers.md.",
+      "properties": {
+        "provider": {
+          "enum": [
+            "auto",
+            "mock",
+            "agent-sdk",
+            "anthropic",
+            "bedrock",
+            "vertex",
+            "foundry",
+            "claude-aws",
+            "anthropic-compatible",
+            "openai",
+            "gemini",
+            "openrouter",
+            "mistral",
+            "groq",
+            "deepseek",
+            "xai",
+            "azure-openai",
+            "together",
+            "ollama",
+            "lmstudio",
+            "custom"
+          ],
+          "description": "auto (Claude Code on this machine, else the first API key found) or a provider id; see docs/ai-providers.md (LIQUID_PROVIDER).",
+          "default": "auto"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The model id (default: the provider's) (LIQUID_MODEL)."
+        },
+        "effort": {
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "none"
+          ],
+          "description": "How hard the agent tries, and how much it spends (LIQUID_EFFORT).",
+          "default": "medium"
+        },
+        "maxTurns": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 1
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*0*[1-9]\\d*(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Agent steps per request (LIQUID_AI_MAX_TURNS).",
+          "default": 40
+        },
+        "maxConcurrent": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Requests running at once on this server, all projects together; 0: the default, 3 (LIQUID_MAX_CONCURRENT).",
+          "default": 3
+        },
+        "maxConcurrentTotal": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Requests running at once across every server (LIQUID_MAX_CONCURRENT_TOTAL)."
+        },
+        "budgetPerUserPerDayUsd": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Each person's daily AI spend in dollars, across the projects that share a sign-in; 0 or null means no limit (LIQUID_BUDGET_PER_USER).",
+          "default": 10
+        },
+        "budgetPerProjectPerDayUsd": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The project's daily AI spend; 0 or null means no limit (LIQUID_BUDGET_PER_PROJECT)."
+        },
+        "budgetGuestsPerDayUsd": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "All signed-out guests of a project together; 0 means nothing is allowed; null (or leaving it out) means no limit (LIQUID_BUDGET_GUESTS).",
+          "default": 5
+        },
+        "budgetPerTenantPerDayUsd": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Each tenant, all its people together; 0 means nothing is allowed; null (or leaving it out) means no limit (LIQUID_BUDGET_PER_TENANT)."
+        },
+        "budgetPerOwnerPerDayUsd": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Each owner (owners skip the per-person limit); 0 means nothing is allowed; null (or leaving it out) means no limit (LIQUID_BUDGET_PER_OWNER)."
+        },
+        "budgetPerDayUsd": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The whole server, every project; 0 means nothing is allowed; null (or leaving it out) means no limit (LIQUID_BUDGET_PER_DAY)."
+        },
+        "maxCostPerRequestUsd": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "One request stops when it would cost more; 0 or null means no cap.",
+          "default": 10
+        },
+        "maxQueued": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Requests waiting per project.",
+          "default": 200
+        },
+        "verifyTimeoutMs": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "How long a change's test in the browser may take, in milliseconds",
+          "default": 60000
+        },
+        "replyTimeoutMs": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "How long a person's answer to the agent's question may take, in milliseconds",
+          "default": 900000
+        },
+        "requestTimeoutMs": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 1000
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*0*[1-9]\\d{3,}(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "One call to the model, body included (milliseconds, at least 1000) (LIQUID_AI_TIMEOUT_MS)."
+        },
+        "streamIdleMs": {
+          "anyOf": [
+            {
+              "const": 0
+            },
+            {
+              "type": "number",
+              "minimum": 1000
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*(0|0*[1-9]\\d{3,}(\\.\\d+)?)\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "A streamed reply that sends nothing for this long counts as timed out and is retried once (milliseconds); 0 turns the watchdog off (LIQUID_AI_STREAM_IDLE_MS).",
+          "default": 120000
+        },
+        "baseUrl": {
+          "type": "string",
+          "description": "An OpenAI-compatible or gateway endpoint (LIQUID_AI_BASE_URL)."
+        },
+        "apiKey": {
+          "type": "string",
+          "description": "The provider's key; \"env:NAME\" / \"file:/path\" (LIQUID_AI_API_KEY, or the provider's own variable)."
+        },
+        "authHeader": {
+          "type": "string",
+          "description": "The header the key goes in, when not Authorization: Bearer (e.g. \"api-key\")."
+        },
+        "apiVersion": {
+          "type": "string",
+          "description": "An API version query parameter (Azure OpenAI)."
+        },
+        "contextTokens": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "The model's context window in tokens; 0: the provider's (LIQUID_AI_CONTEXT_TOKENS)."
+        },
+        "maxTokens": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "The most tokens one reply may have; 0: the default (LIQUID_AI_MAX_TOKENS)."
+        },
+        "maxTokensParam": {
+          "type": "string",
+          "description": "The request field for maxTokens (max_tokens or max_completion_tokens)."
+        },
+        "stream": {
+          "type": "boolean",
+          "description": "Stream replies (LIQUID_AI_STREAM)."
+        },
+        "systemRole": {
+          "enum": [
+            "system",
+            "developer",
+            "user"
+          ],
+          "description": "The role the instructions are sent with (LIQUID_AI_SYSTEM_ROLE)."
+        },
+        "strictSchema": {
+          "type": "boolean",
+          "description": "Send tool schemas in the strict subset some endpoints need."
+        },
+        "toolMessageName": {
+          "type": "boolean",
+          "description": "Add the tool's name to tool result messages (some endpoints need it)."
+        },
+        "eagerInputStreaming": {
+          "type": "boolean",
+          "description": "Claude: stream tool input as it is written (fine-grained tool streaming)."
+        },
+        "locked": {
+          "type": "boolean",
+          "description": "Only configuration sets the provider; the dashboard shows it and can test it, nothing more (LIQUID_SETTINGS_LOCKED)."
+        },
+        "mock": {
+          "type": "string",
+          "description": "A scripted agent module, for tests and demos (LIQUID_MOCK)."
+        },
+        "region": {
+          "type": "string",
+          "description": "Claude on Amazon Bedrock or Vertex AI: the region."
+        },
+        "projectId": {
+          "type": "string",
+          "description": "Claude on Vertex AI: the Google Cloud project."
+        },
+        "resource": {
+          "type": "string",
+          "description": "Claude on Microsoft Foundry: the resource name."
+        },
+        "models": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Models for particular tasks, e.g. { \"insights\": \"a-cheaper-model\" }."
+        },
+        "fallback": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "A second provider for when the first fails: { \"provider\": \"openai\", \"model\": \"…\", … } (LIQUID_AI_FALLBACK as JSON).",
+          "properties": {
+            "provider": {
+              "enum": [
+                "auto",
+                "mock",
+                "agent-sdk",
+                "anthropic",
+                "bedrock",
+                "vertex",
+                "foundry",
+                "claude-aws",
+                "anthropic-compatible",
+                "openai",
+                "gemini",
+                "openrouter",
+                "mistral",
+                "groq",
+                "deepseek",
+                "xai",
+                "azure-openai",
+                "together",
+                "ollama",
+                "lmstudio",
+                "custom"
+              ],
+              "description": "The fallback provider."
+            },
+            "model": {
+              "type": "string",
+              "description": "Its model."
+            }
+          }
+        },
+        "aiSource": {
+          "enum": [
+            "config",
+            "dashboard"
+          ],
+          "description": "Set by Liquid: where the AI settings came from."
+        },
+        "breaker": {
+          "anyOf": [
+            {
+              "const": false
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "failures": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^\\s*0*[1-9]\\d*(\\.\\d+)?\\s*$",
+                      "$comment": "numeric-string"
+                    }
+                  ],
+                  "description": "Passing failures (5xx, 429, 529, timeouts, connection errors) within windowMs that open it (default 3)."
+                },
+                "windowMs": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 1000
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^\\s*0*[1-9]\\d{3,}(\\.\\d+)?\\s*$",
+                      "$comment": "numeric-string"
+                    }
+                  ],
+                  "description": "The window failures are counted in, in milliseconds (default 60000)"
+                },
+                "maxOpenMs": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 1000
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^\\s*0*[1-9]\\d{3,}(\\.\\d+)?\\s*$",
+                      "$comment": "numeric-string"
+                    }
+                  ],
+                  "description": "The longest it stays open before one request tries the provider again, in milliseconds (default 300000)"
+                }
+              }
+            }
+          ],
+          "description": "The circuit breaker per provider, base URL and model: while open, requests go straight to the fallback, or fail at once with ai-unavailable (503 + Retry-After). false turns it off (LIQUID_AI_BREAKER=off)."
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Extra request headers for the endpoint (LIQUID_AI_HEADERS as JSON)."
+        },
+        "extraBody": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Extra fields merged into every request body (LIQUID_AI_EXTRA_BODY as JSON)."
+        },
+        "prices": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "input": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                      "$comment": "numeric-string"
+                    },
+                    {
+                      "const": ""
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Dollars per million input tokens (with output; without both, a model Liquid has no prices for is unpriced)."
+                },
+                "output": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                      "$comment": "numeric-string"
+                    },
+                    {
+                      "const": ""
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Dollars per million output tokens."
+                },
+                "cacheRead": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                      "$comment": "numeric-string"
+                    },
+                    {
+                      "const": ""
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Dollars per million prompt-cache reads (default: the model's own ratio to its input price; 0.1x for other models)."
+                },
+                "cacheWrite": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                      "$comment": "numeric-string"
+                    },
+                    {
+                      "const": ""
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Dollars per million prompt-cache writes (default: 1.25x the input price)."
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "source": {
+      "type": "object",
+      "description": "The app's code the AI may read.",
+      "properties": {
+        "root": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The app's code the AI may read (never secret files) and Promote works in, relative to this file."
+        },
+        "agentAccess": {
+          "enum": [
+            "owners",
+            "everyone",
+            "none"
+          ],
+          "description": "Whose requests may read the code.",
+          "default": "owners"
+        },
+        "repository": {
+          "type": "string",
+          "description": "A repository Liquid clones and keeps fresh itself, instead of root."
+        },
+        "token": {
+          "type": "string",
+          "description": "A token for the repository; \"env:NAME\" / \"file:/path\"."
+        },
+        "branch": {
+          "type": "string",
+          "description": "The branch to read (default: the repository's)."
+        },
+        "path": {
+          "type": "string",
+          "description": "A folder inside the repository."
+        },
+        "depth": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Clone depth (default 50)."
+        },
+        "username": {
+          "type": "string",
+          "description": "The user name sent with the token (default: what the host expects)."
+        },
+        "forge": {
+          "enum": [
+            "github",
+            "gitlab"
+          ],
+          "description": "For pull requests, when the host doesn't say."
+        },
+        "draft": {
+          "type": "boolean",
+          "description": "Open pull requests as drafts."
+        }
+      },
+      "additionalProperties": false
+    },
+    "runtime": {
+      "type": "object",
+      "description": "Changes in the browser.",
+      "properties": {
+        "allowHosts": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "description": "Sites besides the app's own that changes may load images, fonts and styles from. A comma-separated text works too.",
+          "default": []
+        }
+      },
+      "additionalProperties": false
+    },
+    "functions": {
+      "type": "object",
+      "description": "Server functions. See docs/server-functions.md.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "false turns server functions off.",
+          "default": true
+        },
+        "allowHosts": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "description": "Hosts ctx.fetch may reach. A comma-separated text works too.",
+          "default": []
+        },
+        "defaultTimezone": {
+          "type": "string",
+          "description": "The time zone schedules use when the person's isn't known.",
+          "default": "UTC"
+        },
+        "maxEmailsPerDay": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Emails per person per day.",
+          "default": 20
+        },
+        "scheduleJitterMs": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Spreads scheduled runs within their minute, in milliseconds",
+          "default": 15000
+        },
+        "staleAfterDays": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "A scheduled run for someone not seen in this long runs without their owner role and claims (0: off)."
+        },
+        "secrets": {
+          "type": "object",
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "value"
+                ],
+                "properties": {
+                  "value": {
+                    "type": "string",
+                    "description": "The secret, or \"env:NAME\" / \"file:/path\"."
+                  },
+                  "hosts": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Only sent to these hosts."
+                  }
+                }
+              }
+            ]
+          },
+          "description": "Named secrets functions use as {{secret:NAME}}: a value (\"env:NAME\" / \"file:/path\") or { value, hosts }."
+        },
+        "limits": {
+          "type": "object",
+          "properties": {
+            "memoryMB": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                  "$comment": "numeric-string"
+                }
+              ],
+              "description": "Memory per function run (default 32)."
+            },
+            "timeoutMs": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                  "$comment": "numeric-string"
+                }
+              ],
+              "description": "Wall time per run, in milliseconds (default 5000)"
+            },
+            "cpuMs": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                  "$comment": "numeric-string"
+                }
+              ],
+              "description": "CPU time per run, in milliseconds (default 2000)"
+            },
+            "maxFetches": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                  "$comment": "numeric-string"
+                }
+              ],
+              "description": "ctx.fetch calls per run (default 8)."
+            },
+            "maxFetchBytes": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                  "$comment": "numeric-string"
+                }
+              ],
+              "description": "Bytes per fetched answer (default 1 MB)."
+            },
+            "fetchTimeoutMs": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                  "$comment": "numeric-string"
+                }
+              ],
+              "description": "One ctx.fetch, in milliseconds (default 8000)"
+            },
+            "maxResultBytes": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                  "$comment": "numeric-string"
+                }
+              ],
+              "description": "Bytes of a run's result (default 200 KB)."
+            },
+            "maxLogLines": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                  "$comment": "numeric-string"
+                }
+              ],
+              "description": "Log lines kept per run (default 100)."
+            },
+            "maxQueries": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                  "$comment": "numeric-string"
+                }
+              ],
+              "description": "ctx.db queries per run (default 25)."
+            },
+            "maxAppCalls": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                  "$comment": "numeric-string"
+                }
+              ],
+              "description": "ctx.app calls per run (default 25)."
+            },
+            "maxQueueMs": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                  "$comment": "numeric-string"
+                }
+              ],
+              "description": "How long a run may wait for a free sandbox, in milliseconds (default 30000)"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "email": {
+      "type": "object",
+      "description": "Email from server functions.",
+      "properties": {
+        "provider": {
+          "enum": [
+            "outbox",
+            "resend",
+            "smtp",
+            "webhook"
+          ],
+          "description": "How functions send email: outbox (kept in the dashboard), resend, smtp or webhook.",
+          "default": "outbox"
+        },
+        "from": {
+          "type": "string",
+          "description": "The sender, e.g. \"Acme <hello@acme.com>\".",
+          "default": "Liquid <liquid@localhost>"
+        },
+        "resendApiKey": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Resend's API key; \"env:NAME\" (RESEND_API_KEY)."
+        },
+        "webhook": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "additionalProperties": true
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Your endpoint that sends the email (signed with X-Liquid-Signature)."
+        },
+        "webhookSecret": {
+          "type": "string",
+          "description": "Signs the email webhook (default: identity.secret)."
+        },
+        "smtp": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "additionalProperties": true
+            }
+          ],
+          "description": "An SMTP URL, or nodemailer options { host, port, secure, auth: { user, pass } }."
+        }
+      },
+      "additionalProperties": false
+    },
+    "repair": {
+      "type": "object",
+      "description": "Repairing changes an app update broke.",
+      "properties": {
+        "auto": {
+          "type": "boolean",
+          "description": "Repair a change an app update broke.",
+          "default": true
+        },
+        "maxAttempts": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Attempts per repair.",
+          "default": 2
+        },
+        "maxPerChangePerDay": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Repairs per change per day.",
+          "default": 6
+        },
+        "applyGlobal": {
+          "enum": [
+            "review",
+            "auto"
+          ],
+          "description": "A repaired change for everyone waits for an owner (review) or is used at once (auto).",
+          "default": "review"
+        }
+      },
+      "additionalProperties": false
+    },
+    "retention": {
+      "type": "object",
+      "description": "How long records are kept.",
+      "properties": {
+        "runsDays": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Requests and their steps (days; 0 or null keeps them forever)",
+          "default": 180
+        },
+        "healthDays": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Health reports (days; 0 or null keeps them forever)",
+          "default": 14
+        },
+        "logsDays": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Server function logs (days; 0 or null keeps them forever)",
+          "default": 30
+        },
+        "outboxDays": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Sent emails (days; 0 or null keeps them forever)",
+          "default": 30
+        },
+        "notificationsDays": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Notifications (days; 0 or null keeps them forever)",
+          "default": 90
+        },
+        "requestsDays": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Requests to developers (days; 0 or null keeps them forever)",
+          "default": 365
+        },
+        "promotionsDays": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Promotions (days; 0 or null keeps them forever)",
+          "default": 180
+        },
+        "jobsDays": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Background jobs (days; 0 or null keeps them forever)",
+          "default": 7
+        },
+        "snapshotsDays": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Page snapshots (days; 0 or null keeps them forever)",
+          "default": 30
+        },
+        "guestsDays": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Signed-out visitors and their data (days; 0 or null keeps them forever)",
+          "default": 180
+        },
+        "auditDays": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The audit log (days; 0 or null keeps them forever)",
+          "default": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "limits": {
+      "type": "object",
+      "description": "Per-server safety limits.",
+      "properties": {
+        "sessionsPerMinutePerIp": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "New sessions from one address (per minute, per server)",
+          "default": 1200
+        },
+        "sessionsPerMinutePerUser": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "New sessions for one person (per minute, per server)",
+          "default": 60
+        },
+        "writesPerMinutePerUser": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Writes by one person (per minute, per server)",
+          "default": 240
+        },
+        "functionCallsPerMinutePerUser": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Server function calls by one person (per minute, per server)",
+          "default": 120
+        },
+        "maxConcurrentFunctions": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Server functions running at once on this server.",
+          "default": 16
+        },
+        "maxConcurrentScheduled": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Scheduled functions running at once on this server.",
+          "default": 8
+        },
+        "healthReportsPerMinutePerUser": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Health reports from one person (per minute, per server)",
+          "default": 120
+        },
+        "requestTimeoutMs": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Receiving one request, headers and body; event streams aren't affected, in milliseconds (LIQUID_REQUEST_TIMEOUT_MS)",
+          "default": 300000
+        },
+        "maxConnections": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "A cap on open connections; 0 means none (LIQUID_MAX_CONNECTIONS).",
+          "default": 0
+        },
+        "runContextKb": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 16
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*0*[1-9]\\d*(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "The most page context one AI request may carry, in KB; larger requests get 413 context-too-large.",
+          "default": 512
+        },
+        "queuedMb": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 1
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*0*[1-9]\\d*(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "The page contexts of the requests waiting on this server, together, in MB; past it new requests get 503 overloaded.",
+          "default": 256
+        },
+        "guestQueued": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Signed-out guests' requests waiting per project on this server (0: no cap); past it guests get 429 too-many-guest-runs.",
+          "default": 10
+        },
+        "guestPerAddress": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Signed-out guests' requests in progress per project from one client address (as trustProxy reads it) on this server (0: no cap; raise it for offices behind one NAT address); past it 429 too-many-guest-runs.",
+          "default": 3
+        }
+      },
+      "additionalProperties": false
+    },
+    "promote": {
+      "type": "object",
+      "description": "Turning changes into code.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Turn changes into branches and pull requests in your code.",
+          "default": true
+        },
+        "branchPrefix": {
+          "type": "string",
+          "description": "Branch name prefix.",
+          "default": "liquid/"
+        },
+        "maxTurns": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Agent steps per promotion.",
+          "default": 60
+        },
+        "push": {
+          "type": "boolean",
+          "description": "Push the branch (repository sources)."
+        },
+        "pullRequest": {
+          "type": "boolean",
+          "description": "Open a pull request."
+        }
+      },
+      "additionalProperties": false
+    },
+    "alerts": {
+      "type": "object",
+      "description": "Owner alerts to a webhook.",
+      "properties": {
+        "webhook": {
+          "type": "string",
+          "description": "A Slack, Teams, Discord, Google Chat or own endpoint; \"env:NAME\" (LIQUID_ALERT_WEBHOOK)."
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "needs-attention",
+              "request",
+              "suggestion",
+              "budget",
+              "budget-warning",
+              "repair-failed",
+              "repair-ready",
+              "environment"
+            ]
+          },
+          "description": "The events to send (default: all)."
+        },
+        "secret": {
+          "type": "string",
+          "description": "Signs each alert (X-Liquid-Signature); \"env:NAME\" / \"file:/path\"."
+        }
+      },
+      "additionalProperties": false
+    },
+    "policy": {
+      "type": "object",
+      "description": "Governance: who may ask where, approvals, budgets by group. See docs/governance.md.",
+      "properties": {
+        "ask": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "who": {
+                  "anyOf": [
+                    {
+                      "const": "owners"
+                    },
+                    {
+                      "$ref": "#/definitions/claimRule"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/definitions/claimRule"
+                      },
+                      "minItems": 1
+                    }
+                  ],
+                  "description": "Who may ask (owners always may): claim rules, or \"owners\" for owners only. An empty list is refused."
+                },
+                "routes": {
+                  "$ref": "#/definitions/routes",
+                  "description": "On which pages people may ask."
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "everyone": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "approvals": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 10
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^\\s*(10|\\d)\\s*$",
+                      "$comment": "numeric-string"
+                    }
+                  ],
+                  "description": "How many other owners must approve a change (or a new version) before it reaches everyone (LIQUID_APPROVALS)."
+                },
+                "approvers": {
+                  "enum": [
+                    "any",
+                    "owners"
+                  ],
+                  "description": "owners: only signed-in owners count as approvers (never admin tokens, never the person who asked)."
+                },
+                "approveRollouts": {
+                  "type": "boolean",
+                  "description": "Widening who sees a change for everyone also needs approval."
+                },
+                "publishFrom": {
+                  "enum": [
+                    "anywhere",
+                    "dashboard",
+                    "admin"
+                  ],
+                  "description": "Where changes for everyone are published from: anywhere (default), dashboard (applying for everyone, approving, keeping/restoring/activating a version of a change for everyone and importing need the dashboard's own origin or an admin token) or admin (only with an admin token: an owner session never can): the strong controls for apps with user-written content (LIQUID_PUBLISH_FROM)."
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "budgets": {
+          "type": "array",
+          "description": "Daily budgets by group: the first rule whose \"when\" matches sets the person's limit.",
+          "items": {
+            "type": "object",
+            "required": [
+              "perUserPerDayUsd"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "when": {
+                "$ref": "#/definitions/claimRules"
+              },
+              "perUserPerDayUsd": {
+                "anyOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "string",
+                    "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                    "$comment": "numeric-string"
+                  }
+                ],
+                "description": "Dollars per person per day (0: nothing allowed)."
+              }
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "owners": {
+      "type": "object",
+      "description": "Where owner sessions may use owner powers.",
+      "properties": {
+        "from": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(/(3[0-2]|[12]?\\d))?|[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f.]{0,4}){2,8}(/(12[0-8]|1[01]\\d|[1-9]?\\d))?)$"
+          },
+          "description": "Addresses (IP addresses or CIDR ranges) owner sessions may use owner powers from (dashboard, approvals, changes for everyone); from anywhere else an owner's session works as a plain person's (LIQUID_OWNERS_FROM)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "ready": {
+      "type": "object",
+      "description": "The readiness check (/ready).",
+      "properties": {
+        "strict": {
+          "type": "boolean",
+          "description": "Fail /ready while the database is unavailable too (by default /ready stays 200 and lists it under \"degraded\", so pages keep loading Liquid) (LIQUID_READY_STRICT=1).",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "brand": {
+      "type": "object",
+      "description": "White-labelling.",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "What people see instead of \"Liquid\" (plain text, up to 60 characters) (LIQUID_BRAND_NAME).",
+          "maxLength": 60
+        },
+        "icon": {
+          "type": "string",
+          "description": "An https:// or data:image/… icon (LIQUID_BRAND_ICON)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "dashboard": {
+      "type": "object",
+      "description": "Embedding the dashboard.",
+      "properties": {
+        "frameAncestors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Origins that may frame the dashboard (LIQUID_FRAME_ANCESTORS)."
+        },
+        "signInUrl": {
+          "type": "string",
+          "description": "Where a signed-out owner is sent to sign in (LIQUID_SIGNIN_URL)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "cors": {
+      "type": "object",
+      "description": "Cross-origin requests.",
+      "properties": {
+        "credentials": {
+          "type": "boolean",
+          "description": "Let Liquid's requests carry cookies, for apps behind a sign-in proxy (LIQUID_CORS_CREDENTIALS).",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "context": {
+      "type": "object",
+      "description": "What the AI reads.",
+      "properties": {
+        "instructions": {
+          "type": "string",
+          "description": "Text (or \"file:…\") the AI always reads: conventions, components, what to leave alone."
+        },
+        "files": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "description": "A file, or files, the AI always reads, relative to source.root."
+        },
+        "rules": {
+          "type": "array",
+          "description": "Instructions for some people or pages.",
+          "items": {
+            "type": "object",
+            "required": [
+              "instructions"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "when": {
+                "$ref": "#/definitions/claimRules"
+              },
+              "routes": {
+                "$ref": "#/definitions/routes"
+              },
+              "instructions": {
+                "type": "string",
+                "description": "What the AI should know."
+              }
+            }
+          }
+        },
+        "capability": {
+          "type": "string",
+          "description": "A capability called as the person before each request, whose answer the AI reads."
+        }
+      },
+      "additionalProperties": false
+    },
+    "privacy": {
+      "type": "object",
+      "description": "Redaction of what the AI sees.",
+      "properties": {
+        "redact": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "emails",
+                      "phones",
+                      "cards",
+                      "ssns",
+                      "ibans",
+                      "ips",
+                      "tokens",
+                      "!tokens",
+                      "all"
+                    ]
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "pattern"
+                    ],
+                    "properties": {
+                      "pattern": {
+                        "type": "string"
+                      },
+                      "replace": {
+                        "type": "string"
+                      },
+                      "flags": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "description": "What to blank out of everything the AI sees (LIQUID_REDACT); a comma-separated text works too."
+        },
+        "custom": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "pattern"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "pattern": {
+                "type": "string",
+                "description": "A regular expression."
+              },
+              "replace": {
+                "type": "string",
+                "description": "What to put instead."
+              },
+              "flags": {
+                "type": "string",
+                "description": "Regular expression flags (default g)."
+              }
+            }
+          },
+          "description": "Your own patterns: [{ \"pattern\": \"ACCT-\\\\d+\", \"replace\": \"[account]\" }]."
+        }
+      },
+      "additionalProperties": false
+    },
+    "metrics": {
+      "type": "object",
+      "description": "Prometheus metrics at /metrics.",
+      "properties": {
+        "token": {
+          "type": "string",
+          "description": "A scrape token for /metrics (LIQUID_METRICS_TOKEN)."
+        },
+        "public": {
+          "type": "boolean",
+          "description": "No token needed (LIQUID_METRICS_PUBLIC)."
+        },
+        "port": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Serve /metrics on a port of its own."
+        },
+        "from": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(/(3[0-2]|[12]?\\d))?|[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f.]{0,4}){2,8}(/(12[0-8]|1[01]\\d|[1-9]?\\d))?)$"
+          },
+          "description": "Client addresses allowed (IP addresses or CIDR ranges) (LIQUID_METRICS_FROM)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "admin": {
+      "type": "object",
+      "description": "The admin plane.",
+      "properties": {
+        "from": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(/(3[0-2]|[12]?\\d))?|[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f.]{0,4}){2,8}(/(12[0-8]|1[01]\\d|[1-9]?\\d))?)$"
+          },
+          "description": "Client addresses (IP addresses or CIDR ranges) every admin request must come from (LIQUID_ADMIN_FROM)."
+        },
+        "rules": {
+          "type": "array",
+          "description": "Sign-in as admin (dashboard SSO): a person whose verified sign-in matches gets that role, e.g. { \"claim\": \"groups\", \"includes\": \"liquid-admins\", \"role\": \"admin\" }.",
+          "items": {
+            "type": "object",
+            "required": [
+              "claim"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "claim": {
+                "type": "string",
+                "description": "The claim to look at (dots reach into objects: \"org.role\")."
+              },
+              "equals": {
+                "description": "The claim equals this value."
+              },
+              "includes": {
+                "description": "The claim (a list, or text) includes this value."
+              },
+              "in": {
+                "type": "array",
+                "description": "The claim is one of these values."
+              },
+              "endsWith": {
+                "type": "string",
+                "description": "The claim (text) ends with this, e.g. \"@example.com\"."
+              },
+              "matches": {
+                "type": "string",
+                "description": "The claim (text) matches this regular expression."
+              },
+              "truthy": {
+                "type": "boolean",
+                "description": "The claim is present and truthy."
+              },
+              "exists": {
+                "type": "boolean",
+                "description": "The claim is present (or, with false, absent)."
+              },
+              "role": {
+                "enum": [
+                  "admin",
+                  "deployer",
+                  "auditor"
+                ],
+                "description": "The role (default admin)."
+              },
+              "projects": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Only these projects (default: all)."
+              }
+            }
+          }
+        },
+        "origins": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(\\*|https?:\\/\\/(\\*|\\*\\.)?[A-Za-z0-9.\\-[\\]:*]+)$"
+          },
+          "description": "Pages (origins) allowed to call /v1/admin/* from a browser: \"*\", or scheme://host[:port] with no path. Default: the same as \"origins\". [] lets no page but the dashboard (LIQUID_ADMIN_ORIGINS, \"none\" for []). Top level only."
+        }
+      },
+      "additionalProperties": false
+    },
+    "client": {
+      "type": "object",
+      "description": "The browser script.",
+      "properties": {
+        "minVersion": {
+          "type": "string",
+          "description": "Retire older copies of the browser script: their requests get 426 and they reload (LIQUID_MIN_CLIENT_VERSION)."
+        },
+        "signedCode": {
+          "type": "boolean",
+          "description": "true (default): a change's versions that aren't live are served only at their signed codeUrl; false serves every version at its plain /v1/code address (for browser copies older than 0.5)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "projectAdmin": {
+      "type": "object",
+      "description": "The admin plane.",
+      "properties": {
+        "from": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(/(3[0-2]|[12]?\\d))?|[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f.]{0,4}){2,8}(/(12[0-8]|1[01]\\d|[1-9]?\\d))?)$"
+          },
+          "description": "Client addresses (IP addresses or CIDR ranges) every admin request must come from (LIQUID_ADMIN_FROM)."
+        },
+        "rules": {
+          "type": "array",
+          "description": "Sign-in as admin (dashboard SSO): a person whose verified sign-in matches gets that role, e.g. { \"claim\": \"groups\", \"includes\": \"liquid-admins\", \"role\": \"admin\" }.",
+          "items": {
+            "type": "object",
+            "required": [
+              "claim"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "claim": {
+                "type": "string",
+                "description": "The claim to look at (dots reach into objects: \"org.role\")."
+              },
+              "equals": {
+                "description": "The claim equals this value."
+              },
+              "includes": {
+                "description": "The claim (a list, or text) includes this value."
+              },
+              "in": {
+                "type": "array",
+                "description": "The claim is one of these values."
+              },
+              "endsWith": {
+                "type": "string",
+                "description": "The claim (text) ends with this, e.g. \"@example.com\"."
+              },
+              "matches": {
+                "type": "string",
+                "description": "The claim (text) matches this regular expression."
+              },
+              "truthy": {
+                "type": "boolean",
+                "description": "The claim is present and truthy."
+              },
+              "exists": {
+                "type": "boolean",
+                "description": "The claim is present (or, with false, absent)."
+              },
+              "role": {
+                "enum": [
+                  "admin",
+                  "deployer",
+                  "auditor"
+                ],
+                "description": "The role (default admin)."
+              },
+              "projects": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Only these projects (default: all)."
+              }
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "project": {
+      "type": "object",
+      "description": "A project's own settings: it takes every server-wide setting it doesn't override.",
+      "properties": {
+        "$schema": {
+          "type": "string",
+          "description": "The JSON Schema for this file, for editors: \"./node_modules/useliquid/docs/liquid.config.schema.json\" (ignored by Liquid)."
+        },
+        "project": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The default project id; pages pick theirs with data-project. Default: the folder's name."
+        },
+        "port": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\d+\\s*$",
+              "$comment": "numeric-string"
+            }
+          ],
+          "description": "Where the server listens (LIQUID_PORT, else a platform's PORT / WEBSITES_PORT).",
+          "default": 4400
+        },
+        "host": {
+          "type": "string",
+          "description": "The interface: 127.0.0.1 (this machine only), :: (every interface, IPv4 and IPv6) or 0.0.0.0 (LIQUID_HOST).",
+          "default": "127.0.0.1"
+        },
+        "dataDir": {
+          "type": "string",
+          "description": "Where the SQLite database and the generated admin token file live (LIQUID_DATA_DIR).",
+          "default": ".liquid"
+        },
+        "dataFile": {
+          "type": "string",
+          "description": "The SQLite file itself. Default: <dataDir>/liquid.db."
+        },
+        "publicUrl": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "How browsers reach Liquid when that differs from its own address, e.g. https://app.example.com/liquid; its path becomes basePath (LIQUID_PUBLIC_URL).",
+          "pattern": "^[A-Za-z][A-Za-z0-9+.-]*://"
+        },
+        "basePath": {
+          "type": "string",
+          "description": "Serve everything under a prefix such as /liquid (LIQUID_BASE_PATH).",
+          "default": ""
+        },
+        "origins": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "description": "Sites allowed to embed Liquid: exact origins, \"*\", or patterns (\"http://localhost:*\", \"https://*.example.com\") (LIQUID_ORIGINS). A comma-separated text works too.",
+          "default": [
+            "http://localhost:*",
+            "http://127.0.0.1:*",
+            "http://[::1]:*"
+          ]
+        },
+        "allowAnyProject": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Whether a page may use a project id that isn't configured. Default: false when \"projects\" is set and identity is signed, true otherwise (LIQUID_ALLOW_ANY_PROJECT)."
+        },
+        "backendSecret": {
+          "type": "string",
+          "description": "Signs Liquid's calls to your backend (capabilities, ctx.app). Default: identity.secret. \"env:NAME\" / \"file:/path\" (LIQUID_BACKEND_SECRET)."
+        },
+        "adminToken": {
+          "type": "string",
+          "description": "One admin token (named \"admin\"), the older form of adminTokens. \"env:NAME\" / \"file:/path\"."
+        },
+        "adminTokens": {
+          "type": "array",
+          "description": "Admin tokens: strings (named token-1, token-2…) or objects with a name, role, projects and client addresses (LIQUID_ADMIN_TOKENS).",
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "token"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "Names the token in the audit log and hooks (admin:<name>): 1-64 letters, digits, \".\", \"_\", \"-\", \"@\".",
+                    "pattern": "^[A-Za-z0-9_.@-]{1,64}$"
+                  },
+                  "token": {
+                    "type": "string",
+                    "description": "The token, or \"env:NAME\" / \"file:/path\"."
+                  },
+                  "role": {
+                    "enum": [
+                      "admin",
+                      "deployer",
+                      "auditor"
+                    ],
+                    "description": "admin (everything, the default), deployer (read, export/import/check, promote, audit), auditor (read only)."
+                  },
+                  "projects": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Only these projects (default: all)."
+                  },
+                  "from": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^(((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(/(3[0-2]|[12]?\\d))?|[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f.]{0,4}){2,8}(/(12[0-8]|1[01]\\d|[1-9]?\\d))?)$"
+                    },
+                    "description": "Only from these client addresses (IP addresses or CIDR ranges)."
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "trustProxy": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "integer",
+              "minimum": 0
+            }
+          ],
+          "description": "How many proxies are in front: true/1, 2 for a CDN plus a load balancer, false when browsers connect directly (LIQUID_TRUST_PROXY).",
+          "default": true
+        },
+        "trustProxyFrom": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "description": "Where such a proxy may connect from (CIDRs, \"loopback\", \"private\", \"any\"); X-Forwarded-* from anywhere else is ignored (LIQUID_TRUST_PROXY_FROM). A comma-separated text works too."
+        },
+        "capabilities": {
+          "type": "array",
+          "description": "Your backend endpoints server functions may call, signed; \"agent\": true (GET only) also gives the AI a read-only tool.",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "url"
+            ],
+            "additionalProperties": false,
+            "if": {
+              "properties": {
+                "agent": {
+                  "const": true
+                }
+              },
+              "required": [
+                "agent"
+              ]
+            },
+            "then": {
+              "properties": {
+                "method": {
+                  "type": "string",
+                  "pattern": "^([gG][eE][tT])$"
+                }
+              }
+            },
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "The name functions call it by (ctx.app.get / ctx.app.call)."
+              },
+              "url": {
+                "type": "string",
+                "description": "The endpoint (http or https)."
+              },
+              "method": {
+                "type": "string",
+                "pattern": "^([gG][eE][tT]|[pP][oO][sS][tT]|[pP][uU][tT]|[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE])$",
+                "description": "The HTTP method (default GET)."
+              },
+              "description": {
+                "type": "string",
+                "description": "What it returns or does (the AI reads this)."
+              },
+              "timeoutMs": {
+                "anyOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "string",
+                    "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                    "$comment": "numeric-string"
+                  }
+                ],
+                "description": "How long a call may take, in milliseconds (default 8000, at most 60000)."
+              },
+              "agent": {
+                "type": "boolean",
+                "description": "Also a read-only tool for the AI, called as the person who asked (GET only)."
+              },
+              "args": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "For an agent tool: argument name -> \"type: description\" (string, number, integer, boolean; \"?\" after the type for optional)."
+              }
+            }
+          },
+          "default": []
+        },
+        "hooks": {
+          "type": "array",
+          "description": "Lifecycle webhooks (LIQUID_HOOKS as JSON). See docs/governance.md.",
+          "items": {
+            "type": "object",
+            "required": [
+              "url"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "A stable name for this receiver: queued deliveries follow it when its URL changes (default: the URL). 1-64 letters, digits, \".\", \"_\", \"-\", \":\"; unique.",
+                "pattern": "^[A-Za-z0-9_.:-]{1,64}$"
+              },
+              "url": {
+                "type": "string",
+                "description": "Where events are sent: an http(s) URL, or \"env:NAME\".",
+                "pattern": "^([Hh][Tt][Tt][Pp][Ss]?://|env:|file:)"
+              },
+              "secret": {
+                "type": "string",
+                "description": "Signs each delivery (X-Liquid-Signature); \"env:NAME\" / \"file:/path\"."
+              },
+              "events": {
+                "type": "array",
+                "items": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "change.kept",
+                        "change.global",
+                        "change.updated",
+                        "change.deleted",
+                        "change.repaired",
+                        "change.broken",
+                        "repair.held",
+                        "change.approval_requested",
+                        "change.approved",
+                        "change.rejected",
+                        "change.rollout",
+                        "change.suggested",
+                        "request.created",
+                        "person.deprovisioned",
+                        "person.erased",
+                        "project.paused",
+                        "project.resumed",
+                        "audit",
+                        "audit.*"
+                      ]
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^audit\\.[A-Za-z][\\w.-]{0,80}$"
+                    }
+                  ]
+                },
+                "description": "The events to send (default: every lifecycle event; \"audit\", \"audit.*\" or \"audit.<action>\" for the audit stream, opt-in)."
+              }
+            }
+          },
+          "default": []
+        },
+        "dataAccess": {
+          "enum": [
+            "app-api-only"
+          ],
+          "description": "\"app-api-only\" turns direct database connectors off: changes use your API and server functions only."
+        },
+        "envFiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Extra .env files to read, relative to the config's folder (default .env, .env.local)."
+        },
+        "proxy": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "description": "Always run the zero-setup proxy with `liquid dev`.",
+          "properties": {
+            "target": {
+              "type": "string",
+              "description": "The app to put Liquid in front of, e.g. http://localhost:3000."
+            },
+            "port": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 65535
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\s*\\d+\\s*$",
+                  "$comment": "numeric-string"
+                }
+              ],
+              "description": "Where the proxy listens (default 4401)."
+            }
+          }
+        },
+        "connectors": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "additionalProperties": true,
+                "properties": {
+                  "url": {
+                    "type": "string",
+                    "description": "The database: a postgres://, mysql://, mariadb://, sqlite: or mssql:// URL, or \"env:NAME\"."
+                  },
+                  "description": {
+                    "type": "string",
+                    "description": "What is in it (the AI reads this)."
+                  },
+                  "who": {
+                    "enum": [
+                      "owners",
+                      "everyone"
+                    ],
+                    "description": "Who may use it: owners (default) or everyone (then only public or scoped tables)."
+                  },
+                  "access": {
+                    "enum": [
+                      "read",
+                      "write"
+                    ],
+                    "description": "read (default), or write for tables marked \"write\": true."
+                  },
+                  "tables": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": true
+                        }
+                      ]
+                    },
+                    "description": "Per table (\"*\" for the rest): true / false (listed or hidden), { \"public\": true }, { \"scope\": \"user_id\" | { \"column\", \"value\" } }, { \"write\": true }."
+                  },
+                  "schema": {
+                    "type": "string",
+                    "description": "A PostgreSQL schema to read."
+                  },
+                  "role": {
+                    "type": "string",
+                    "description": "A database role every query switches to (SET LOCAL ROLE)."
+                  },
+                  "allowFunctions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "SQL functions raw queries may call besides the built-in safe list."
+                  },
+                  "options": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "Driver options: ssl (\"require\", \"verify\", false or { \"ca\": \"file:…\" }), poolSize, connectTimeoutMs."
+                  }
+                }
+              }
+            ]
+          },
+          "description": "Data connectors by name: a URL, or { url, description, who, tables, access, … }. See docs/data-connectors.md."
+        },
+        "database": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "url": {
+                  "type": "string",
+                  "description": "A postgres:// URL (or \"env:NAME\") (LIQUID_DATABASE_URL)."
+                },
+                "directUrl": {
+                  "type": "string",
+                  "description": "A direct (unpooled) postgres:// URL to the same database, for LISTEN, schema changes and index builds when url goes through a transaction pooler (Supabase :6543, Neon -pooler, PgBouncer); \"env:NAME\" (LIQUID_DATABASE_DIRECT_URL)."
+                },
+                "schema": {
+                  "type": "string",
+                  "description": "The PostgreSQL schema for Liquid's tables (LIQUID_DATABASE_SCHEMA)."
+                },
+                "poolSize": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 1
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^\\s*0*[1-9]\\d*(\\.\\d+)?\\s*$",
+                      "$comment": "numeric-string"
+                    }
+                  ],
+                  "description": "Connections per server (default 10) (LIQUID_DATABASE_POOL)."
+                },
+                "ssl": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^([oO][fF][fF]|[dD][iI][sS][aA][bB][lL][eE]|[fF][aA][lL][sS][eE]|0|[rR][eE][qQ][uU][iI][rR][eE]|[pP][rR][eE][fF][eE][rR]|[nN][oO]-[vV][eE][rR][iI][fF][yY]|[tT][rR][uU][eE]|1|[vV][eE][rR][iI][fF][yY]|[vV][eE][rR][iI][fF][yY]-[cC][aA]|[vV][eE][rR][iI][fF][yY]-[fF][uU][lL][lL]|[aA][uU][tT][oO])$"
+                    }
+                  ],
+                  "description": "TLS to the database: \"off\", \"disable\", \"false\", \"0\", \"require\", \"prefer\", \"no-verify\", \"true\", \"1\", \"verify\", \"verify-ca\", \"verify-full\", \"auto\", or true / false; the server's CA goes in \"ca\" (LIQUID_DATABASE_SSL)."
+                },
+                "ca": {
+                  "type": "string",
+                  "description": "The server's CA certificate (PEM, or \"file:/path\") (LIQUID_DATABASE_CA)."
+                },
+                "migrate": {
+                  "type": "boolean",
+                  "description": "false: this server never changes the schema; run `liquid db migrate` with an owner role (LIQUID_DB_MIGRATE=off)."
+                },
+                "connectTimeoutMs": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                      "$comment": "numeric-string"
+                    }
+                  ],
+                  "description": "Connecting, in milliseconds (default 10000)"
+                },
+                "startupWaitMs": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                      "$comment": "numeric-string"
+                    }
+                  ],
+                  "description": "How long to wait for the database at start, in milliseconds (default 60000)"
+                },
+                "queryTimeoutMs": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                      "$comment": "numeric-string"
+                    }
+                  ],
+                  "description": "One query, client side, in milliseconds (default 60000) (LIQUID_DB_QUERY_TIMEOUT_MS)"
+                },
+                "statementTimeoutMs": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                      "$comment": "numeric-string"
+                    }
+                  ],
+                  "description": "One statement, server side, in milliseconds (LIQUID_DB_STATEMENT_TIMEOUT_MS)"
+                },
+                "maxLifetimeSeconds": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^\\s*\\d+(\\.\\d+)?\\s*$",
+                      "$comment": "numeric-string"
+                    }
+                  ],
+                  "description": "Connections are replaced after this many seconds (default 300) (LIQUID_DB_MAX_LIFETIME_S)."
+                }
+              }
+            }
+          ],
+          "description": "Liquid's own storage: none (one SQLite file in dataDir), a PostgreSQL URL, or { url, schema, poolSize, ssl, ca, migrate, … }."
+        },
+        "identity": {
+          "$ref": "#/definitions/identity"
+        },
+        "ai": {
+          "$ref": "#/definitions/ai"
+        },
+        "source": {
+          "$ref": "#/definitions/source"
+        },
+        "runtime": {
+          "$ref": "#/definitions/runtime"
+        },
+        "functions": {
+          "$ref": "#/definitions/functions"
+        },
+        "email": {
+          "$ref": "#/definitions/email"
+        },
+        "repair": {
+          "$ref": "#/definitions/repair"
+        },
+        "retention": {
+          "$ref": "#/definitions/retention"
+        },
+        "limits": {
+          "$ref": "#/definitions/limits"
+        },
+        "promote": {
+          "$ref": "#/definitions/promote"
+        },
+        "alerts": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/alerts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/policy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "owners": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/owners"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ready": {
+          "$ref": "#/definitions/ready"
+        },
+        "brand": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/brand"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dashboard": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/dashboard"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cors": {
+          "$ref": "#/definitions/cors"
+        },
+        "context": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/context"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "privacy": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/privacy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "metrics": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/metrics"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "admin": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/projectAdmin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "client": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/client"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

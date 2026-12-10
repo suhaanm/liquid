@@ -27,8 +27,20 @@ console.log('package');
 const packed = JSON.parse(execFileSync('npm', ['pack', '--json', '--pack-destination', tmp], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }))[0];
 const tarball = path.join(tmp, packed.filename);
 const files = packed.files.map((f) => f.path);
-for (const need of ['package.json', 'README.md', 'LICENSE', 'CHANGELOG.md', 'src/cli/index.js', 'src/version.js', 'src/server/app.js', 'dist/liquid.js', 'dist/liquid.mjs', 'dist/dashboard.js', 'dist/fonts/geist.woff2', 'dist/fonts/geist-mono.woff2', 'dashboard/index.html', 'python/liquid_software.py']) assert.ok(files.includes(need), `the tarball should contain ${need}`);
-for (const f of files) assert.ok(!/^(test|demos|docs|website|scripts|\.github)\/|\.liquid\/|node_modules\/|\.db$|\.env/.test(f), `the tarball should not contain ${f}`);
+for (const need of ['package.json', 'README.md', 'LICENSE', 'CHANGELOG.md', 'src/cli/index.js', 'src/version.js', 'src/server/app.js', 'dist/liquid.js', 'dist/liquid.panel.js', 'dist/liquid.mjs', 'dist/dashboard.js', 'dist/fonts/geist.woff2', 'dist/fonts/geist-mono.woff2', 'dashboard/index.html', 'python/liquid_software.py', 'dist/liquid.integrity.json', 'docs/liquid.config.schema.json']) assert.ok(files.includes(need), `the tarball should contain ${need}`);
+// (the config's JSON Schema is the one file of docs/ in the package: "$schema": "./node_modules/useliquid/docs/liquid.config.schema.json")
+for (const f of files) assert.ok(f === 'docs/liquid.config.schema.json' || !/^(test|demos|docs|website|scripts|\.github)\/|\.liquid\/|node_modules\/|\.db$|\.env/.test(f), `the tarball should not contain ${f}`);
+// the SRI hash the build wrote is the hash of the script tag's file, for this version
+{
+  const { createHash } = await import('node:crypto');
+  const sri = JSON.parse(fs.readFileSync(path.join(root, 'dist/liquid.integrity.json'), 'utf8'));
+  assert.equal(sri.version, pkg.version);
+  assert.equal(sri.integrity, `sha384-${createHash('sha384').update(fs.readFileSync(path.join(root, 'dist/liquid.js'))).digest('base64')}`);
+  // and the widget's panel's, which liquid.js carries (so a self-hosted copy of dist/ needs both files, side by side)
+  const panel = fs.readFileSync(path.join(root, 'dist/liquid.panel.js'));
+  assert.equal(sri.panel.integrity, `sha384-${createHash('sha384').update(panel).digest('base64')}`);
+  assert.ok(fs.readFileSync(path.join(root, 'dist/liquid.js'), 'utf8').includes(sri.panel.integrity));
+}
 assert.ok(packed.size < 2_000_000, `tarball is ${packed.size} bytes`);
 step(`npm pack: ${files.length} files, ${(packed.size / 1024).toFixed(0)} KB`);
 
@@ -113,14 +125,17 @@ const who = verifyLiquidRequest(new Headers(), '', ['a', 'b']);
 if (who) console.log(who.userId);
 void [LiquidProvider, useLiquidExpose, LiquidPlugin, initLiquid, LiquidScript, signLiquidToken, liquidCapability, off, t, createLiquidServer, resolveConfig];
 `);
-    for (const [module, moduleResolution] of [['esnext', 'bundler'], ['node16', 'node16']]) {
-      fs.writeFileSync(path.join(tsDir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true, noEmit: true, module, moduleResolution, target: 'es2022', lib: ['es2022', 'dom'], types: [] }, files: ['app.ts'] }));
+    // node10 ("moduleResolution": "node", and "module": "commonjs" without one) reads subpath types from typesVersions;
+    // TypeScript 6 deprecates it (still supported).
+    const legacy = /^6\./.test(JSON.parse(fs.readFileSync(path.join(path.dirname(tscPath), '..', 'package.json'), 'utf8')).version) ? { ignoreDeprecations: '6.0' } : {};
+    for (const [module, moduleResolution] of [['esnext', 'bundler'], ['node16', 'node16'], ['commonjs', 'node'], ['commonjs', undefined]]) {
+      fs.writeFileSync(path.join(tsDir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true, noEmit: true, module, ...(moduleResolution ? { moduleResolution } : {}), ...(module === 'commonjs' ? legacy : {}), target: 'es2022', lib: ['es2022', 'dom'], types: [] }, files: ['app.ts'] }));
       const tc = spawnSync(process.execPath, [tscPath, '-p', tsDir], { encoding: 'utf8' });
-      assert.equal(tc.status, 0, `${moduleResolution}: ${tc.stdout}${tc.stderr}`);
+      assert.equal(tc.status, 0, `${module}/${moduleResolution || "default"}: ${tc.stdout}${tc.stderr}`);
     }
   }
 }
-step('TypeScript: every entry point has types (strict; bundler and node16 resolution)');
+step('TypeScript: every entry point has types (strict; bundler, node16 and node10 resolution)');
 
 // 4. Old Node: a clear message, nothing installed.
 const fakeBin = path.join(tmp, 'fake-bin'); fs.mkdirSync(fakeBin);
@@ -134,7 +149,7 @@ const app = path.join(tmp, 'shop'); fs.mkdirSync(app);
 fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify({ name: 'shop', private: true }));
 fs.writeFileSync(path.join(app, 'index.html'), '<!doctype html>\n<html>\n  <head>\n    <title>Shop</title>\n  </head>\n  <body>\n    <h1>Orders</h1>\n  </body>\n</html>\n');
 fs.writeFileSync(path.join(app, '.gitignore'), 'node_modules/\n');
-const port = 4600 + Math.floor(Math.random() * 300);
+const port = Number(process.env.LIQUID_TEST_PORT) || 4600 + Math.floor(Math.random() * 300); // LIQUID_TEST_PORT: a port of your choosing (and the next one)
 const init = spawnSync(liquid, ['init', '--yes', '--server', `http://localhost:${port}`], { cwd: app, env: env({}), encoding: 'utf8' });
 assert.equal(init.status, 0, init.stdout + init.stderr);
 assert.match(fs.readFileSync(path.join(app, 'index.html'), 'utf8'), new RegExp(`<script src="http://localhost:${port}/liquid.js" data-project="shop"`));
@@ -171,10 +186,11 @@ step(`liquid dev serves health (v${health.version}), liquid.js, the dashboard, i
 
 // 7. A full request in a real browser, against the app's own page.
 const site = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end(fs.readFileSync(path.join(app, 'index.html'))); });
-await new Promise((res) => site.listen(0, '127.0.0.1', res));
+await new Promise((res) => site.listen(process.env.LIQUID_TEST_PORT ? port + 1 : 0, '127.0.0.1', res));
 const { chromium } = await import('playwright');
-const { ready, ask, waitResult, keep } = await import('./helpers.mjs');
-const browser = await chromium.launch();
+const { ready, ask, waitResult, keep, withLiquidDebug } = await import('./helpers.mjs');
+// (Liquid.core, which the helpers read, exists only with debugging on: withLiquidDebug turns it on for every page)
+const browser = withLiquidDebug(await chromium.launch());
 try {
   const page = await browser.newPage();
   const errors = []; page.on('pageerror', (e) => errors.push(e.message));

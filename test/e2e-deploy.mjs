@@ -137,10 +137,12 @@ try {
     await ask(page, 'add a note alpha');
     await W(page, '[data-el=error]').waitFor({ timeout: 90000 });
     const shown = await W(page, '[data-el=error]').textContent();
-    assert.match(shown, /AI service/); assert.doesNotMatch(shown, /claude|login|api key/i, 'no internals shown to people');
-    const runs = (await admin('/v1/admin/runs')).runs;
-    assert.equal(runs[0].status, 'error'); assert.ok(runs[0].error && runs[0].error.length > 5, 'the owner gets the real reason');
-    assert.match(runs[0].error, /Settings → AI provider/, `the owner is told where to fix it: ${runs[0].error}`);
+    // refused before anything is queued (503 ai-not-set-up): a person who isn't an owner reads who must act, no internals
+    assert.match(shown, /isn['’]t ready yet: the app['’]s owner still has to choose an AI model/); assert.doesNotMatch(shown, /claude|login|api key/i, 'no internals shown to people');
+    const runs = (await admin('/v1/admin/runs')).runs || [];
+    assert.ok(!runs.some((r) => /alpha/.test(r.prompt || '')), 'nothing was queued');
+    const cfgView = await admin('/v1/admin/config');
+    assert.ok(cfgView.aiProblem && cfgView.aiProblem.length > 5, `the owner gets the real reason: ${JSON.stringify(cfgView.aiProblem)}`);
   });
 
   await step('the owner sets the provider in the dashboard: load models, test, save', async () => {

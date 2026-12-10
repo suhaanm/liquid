@@ -33,6 +33,16 @@ await t('async waits do not count as cpu', { code: 'for (let i = 0; i < 3; i++) 
   clearInterval(tick);
   try { assert.ok(worst < 700, `the event loop was blocked for ${worst}ms`); console.log('PASS the event loop stays responsive', `${worst}ms`); } catch (e) { console.log('FAIL the event loop stays responsive', e.message); process.exitCode = 1; }
 }
+// A capability call may stretch the wall clock to its own timeout, but only while it is in flight.
+{
+  const capHost = (delay) => ({ ...host, app: { ...host.app, get: async (n, p, o) => { o.stretch(5000); await new Promise((r) => setTimeout(r, delay)); return { ok: 1 }; } } });
+  const quick = await runFunction({ host: capHost(10), code: "await ctx.app.get('quick'); for (let i = 0; i < 10; i++) await ctx.sleep(400); return 1;", limits: { timeoutMs: 1200 } });
+  try { assert.equal(quick.ok, false); assert.match(quick.error, /timed out after 1200 ms/); assert.ok(quick.ms < 1800, `ran ${quick.ms}ms`); console.log('PASS a quick capability call does not stretch the clock for the rest of the run', `${quick.ms}ms`); } catch (e) { console.log('FAIL a quick capability call does not stretch the clock', JSON.stringify(quick)); process.exitCode = 1; }
+  const slow = await runFunction({ host: capHost(1500), code: "const a = await ctx.app.get('slow'); return a.ok;", limits: { timeoutMs: 600 } });
+  try { assert.equal(slow.result, 1); console.log('PASS a slow capability call is waited for past timeoutMs', `${slow.ms}ms`); } catch (e) { console.log('FAIL a slow capability call is waited for', JSON.stringify(slow)); process.exitCode = 1; }
+  const after = await runFunction({ host: capHost(1500), code: "await ctx.app.get('slow'); await ctx.sleep(2000); await ctx.sleep(2000); return 1;", limits: { timeoutMs: 600 } });
+  try { assert.equal(after.ok, false); assert.ok(after.ms < 2800, `ran ${after.ms}ms`); console.log('PASS after a slow call, only a moment is left', `${after.ms}ms`); } catch (e) { console.log('FAIL after a slow call, only a moment is left', JSON.stringify(after)); process.exitCode = 1; }
+}
 await t('date works', { code: 'return typeof ctx.now() === "string" && new Date().getFullYear() > 2000;' }, (r) => assert.equal(r.result, true));
 const many = await Promise.all(Array.from({ length: 8 }, (_, i) => runFunction({ host, code: `return ${i} * 2;` })));
 assert.deepEqual(many.map((r) => r.result), [0, 2, 4, 6, 8, 10, 12, 14]); console.log('PASS concurrent runs');

@@ -1,10 +1,12 @@
 # Liquid server image (published as ghcr.io/suhaanm/liquid).
 #
 #   docker run -p 4400:4400 -v liquid-data:/data \
-#     -e LIQUID_SECRET=… -e LIQUID_SETTINGS_KEY=… -e LIQUID_ADMIN_TOKEN=… \
-#     -v "$PWD/liquid.config.json:/app/liquid.config.json:ro" ghcr.io/suhaanm/liquid
+#     -e LIQUID_IDENTITY=signed -e LIQUID_SECRET=… -e LIQUID_SESSION_SECRETS=… -e LIQUID_SETTINGS_KEY=… -e LIQUID_ADMIN_TOKEN=… \
+#     -v "$PWD/liquid.config.json:/app/liquid.config.json:ro" ghcr.io/suhaanm/liquid:0.5.0
 #
-# Several replicas: give them one PostgreSQL database (LIQUID_DATABASE_URL) instead of the /data volume.
+# It listens on port 4400, or on the PORT a platform assigns (Cloud Run, Heroku, Render, Railway, Fly.io, App Service),
+# on every interface, IPv4 and IPv6. Several replicas: give them one PostgreSQL database (LIQUID_DATABASE_URL) instead
+# of the /data volume.
 # Then open http://<host>:4400/dashboard#token=<LIQUID_ADMIN_TOKEN>, go to Settings → AI provider and paste an
 # API key. The config file is optional. See docs/deploying.md.
 
@@ -28,7 +30,10 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends tini git ca-certificates ripgrep \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-ENV NODE_ENV=production LIQUID_HOST=0.0.0.0 LIQUID_PORT=4400 LIQUID_DATA_DIR=/data
+# No LIQUID_PORT here: it would hide the PORT a platform sets (4400 is the default anyway). "::" is every interface,
+# IPv6 included (Fly.io's private network, IPv6-only clusters), and IPv4 through the same socket; where the container
+# has no IPv6 at all, Liquid falls back to 0.0.0.0 by itself.
+ENV NODE_ENV=production LIQUID_HOST=:: LIQUID_DATA_DIR=/data
 COPY package.json package-lock.json ./
 # Servers use an API key, so the Claude Code binary the Agent SDK can bundle (an optional dependency) is left out,
 # and so are the framework peers the adapters work with (Next.js, React, Vue). The clients for Claude on Amazon
@@ -48,7 +53,9 @@ ENV HOME=/home/node
 USER node
 VOLUME /data
 EXPOSE 4400
-# Readiness (database reachable, not shutting down). Liveness alone is /health.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s CMD node -e "fetch('http://127.0.0.1:' + (process.env.LIQUID_PORT || process.env.PORT || 4400) + (process.env.LIQUID_BASE_PATH || '') + '/ready').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+# Readiness: started (the database answered once) and not shutting down. Database trouble later keeps it healthy
+# ("degraded" in the answer; LIQUID_READY_STRICT=1 fails it instead). Liveness alone is /health.
+# (LIQUID_PORT=tcp://… is what Kubernetes service links put there, not a port)
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s CMD node -e "const e = process.env; fetch('http://127.0.0.1:' + (/^\\d+$/.test(e.LIQUID_PORT || '') ? e.LIQUID_PORT : e.PORT || e.WEBSITES_PORT || 4400) + (e.LIQUID_BASE_PATH || '') + '/ready').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["node", "src/cli/index.js", "start"]

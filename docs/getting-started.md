@@ -42,17 +42,30 @@ liquid init
 
 `liquid init` looks at the folder and shows a plan before it writes anything:
 
-- **Every app in it**, monorepos included (npm/yarn workspaces, `pnpm-workspace.yaml`, Turborepo, Nx), each as its own project.
-- **The exact edit for each stack**: the Next.js root layout (`next/script`), `index.html` for Vite / CRA / Angular / Lit / plain
-  HTML, `src/app.html` for SvelteKit, `app/root.tsx` for Remix and React Router, the shared head component for Astro, the Django
-  base template (passing the signed-in user), Wagtail admin hooks, a Medusa admin Vite plugin, and Rails, Laravel (with `@auth`)
-  and Phoenix layouts. Nuxt, Docusaurus, Gatsby and Streamlit get one precise manual step. Edits match the file's indentation, and
-  running it again changes nothing.
+- **Every app in it**, monorepos included (npm/yarn workspaces, nested `pnpm-workspace.yaml` globs, Turborepo, Nx, a
+  `frontend/` + `backend/` pair), each as its own project. API-only apps (Node, Nest) are left alone.
+- **The exact edit for each stack**:
+  - JavaScript: the Next.js root layout (`next/script`, reusing an existing import and a middleware CSP nonce) or
+    `pages/_document` (created if missing), `index.html` for Vite (every page of a multi-page app) / CRA / Angular / Lit /
+    Ember / plain HTML, `src/app.html` for SvelteKit (with `%sveltekit.nonce%` under a CSP), `app/root.tsx` for Remix and
+    React Router, the root route of TanStack Start and SolidStart, the shared head component for Astro, the base layout of
+    Eleventy, a Medusa admin Vite plugin.
+  - Server-rendered apps, even when they also have a `package.json` for Vite or Tailwind: Rails (`Current.user` or
+    `current_user`, and the CSP nonce), Laravel and Inertia (`@auth`), the Django or Flask base template (the one the others
+    extend), Wagtail admin hooks, Phoenix's `root.html.heex`, ASP.NET `_Layout.cshtml` / Blazor `App.razor`, Spring Thymeleaf
+    layouts, a WordPress theme's `functions.php` (or a must-use plugin), a Shopify theme's `layout/theme.liquid` (passing the
+    signed-in customer).
+  - Static sites: Hugo and Jekyll layouts or head partials, a Hexo injector script; never the generated `public/` or
+    `_site/`, nor anything else your `.gitignore` lists.
+  - Nuxt, Docusaurus, Gatsby and Streamlit get one precise manual step, and an app that sets a Content-Security-Policy is
+    reminded to allow Liquid's server. Edits match the file's indentation and line endings, and running it again changes
+    nothing.
 - **Your database**: if `.env` has `DATABASE_URL` (or a SQLite file is present) it offers a read-only, owners-only connector that
   names the variable (`"env:DATABASE_URL"`), so the URL never lands in the config. See [Data connectors](data-connectors.md).
 
-It writes `liquid.config.json` and adds `.liquid/` (Liquid's local data) to your `.gitignore`. Flags: `--yes` (no prompt),
-`--dry-run` (only show the plan), `--server URL` (also sets the port), `--no-db`.
+It writes `liquid.config.json` and adds `.liquid/` (Liquid's local data) to your `.gitignore`. An existing configuration
+(`liquid.config.json`, `.mjs` or `.js`) is kept as it is, and the project ids in it are used in the tags. Flags: `--yes` (no
+prompt), `--dry-run` (only show the plan), `--server URL` (`localhost:5000` works too; also sets the port), `--no-db`.
 
 The edit itself is a single script tag, so you can also add it by hand to any HTML page:
 
@@ -95,6 +108,9 @@ Put Liquid in front of any app that is already running and open the proxy URL in
 liquid dev --proxy http://localhost:3000     # your app with Liquid injected, at http://localhost:4401
 ```
 
+Pages that stream keep streaming (the tag goes in as soon as the `<head>` has arrived), and the app's cookies keep their
+`Secure` flag, which browsers accept on `localhost`.
+
 ## Framework adapters
 
 The script tag is all most apps need. For tighter integration (passing the signed-in user, exposing app state to changes) install
@@ -105,7 +121,9 @@ npm install useliquid
 ```
 
 In a front-end project, `npm install useliquid --omit=optional` leaves out the Claude Code binary the server can use
-(the largest part of the package's dependencies). Every entry point ships TypeScript types.
+(the largest part of the package's dependencies). Every entry point ships TypeScript types, for every `moduleResolution`
+(`node10`, `node16`/`nodenext`, `bundler`), and works outside a bundler too (plain Node, webpack 5, rspack). `useliquid/browser`
+is the classic script: import it for its side effect (it defines `window.Liquid`); `useliquid/client` is the module.
 
 ```jsx
 // React (Vite, CRA, Remix…)
@@ -140,8 +158,9 @@ was a 10-line route telling Liquid which storefront customer is signed in.
 - [Identity](identity.md): tell Liquid who each person is, and who the owners are.
 - [What the AI can see and use](agent-context.md): your page, your API traffic, your source code, and what you expose.
 - [Owner tools](owner-tools.md): the dashboard, Apply for everyone, Promote to code, and `liquid check` in CI.
-- [Deploying](deploying.md): run Liquid next to your production app.
-- [Troubleshooting](troubleshooting.md) if something doesn't work.
+- [From your machine to production](production.md): signed identity, owners, secrets and a smoke test, the checklist
+  for real users; then [Deploying](deploying.md) to run Liquid next to your production app.
+- [Troubleshooting](troubleshooting.md) and [Errors](errors.md) if something doesn't work.
 
 ---
 [Docs home](README.md) · [Getting started](getting-started.md) · [AI providers](ai-providers.md) · [Deploying](deploying.md) · [Configuration](configuration.md) · [CLI](cli.md)

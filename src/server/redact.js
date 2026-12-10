@@ -36,7 +36,9 @@ const KEEP = new Set(['url', 'route', 'viewport', 'language', 'frameworks']);
 const MAX_STRING = 2_000_000;
 
 export function createRedactor(privacy = {}) {
-  const names = Array.isArray(privacy.redact) ? privacy.redact : DEFAULT_REDACT;
+  // Tokens and keys are always redacted, whatever else is chosen ("!tokens" in the list turns that off explicitly).
+  const listed = Array.isArray(privacy.redact) ? privacy.redact : DEFAULT_REDACT;
+  const names = listed.includes('!tokens') ? listed.filter((n) => n !== '!tokens') : Array.from(new Set([...listed, 'tokens']));
   const rules = [];
   for (const n of names) {
     if (typeof n === 'string') { if (BUILTIN[n]) rules.push(BUILTIN[n]); else if (n === 'all') rules.push(...Object.values(BUILTIN)); continue; }

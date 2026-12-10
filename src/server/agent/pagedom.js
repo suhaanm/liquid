@@ -1,7 +1,7 @@
 // The page snapshot as a queryable DOM on the server, so the agent can zoom in and test selectors.
 import { parseHTML } from 'linkedom';
-
-const UNSTABLE = [/^css-[a-z0-9]+$/i, /^sc-[a-z0-9]+$/i, /^jsx-\d+$/, /^svelte-[a-z0-9]+$/i, /^_[a-zA-Z0-9]+_[a-z0-9]{5}(_\d+)?$/, /^[a-z0-9]{6,}$/i];
+import { isUnstableClass, isUnstableId } from '../../shared/selectors.js';
+import { cut } from '../../shared/text.js';
 
 export function pageDom(snapshotHtml) {
   const html = String(snapshotHtml || '').trim();
@@ -21,26 +21,33 @@ export function pageDom(snapshotHtml) {
     try { return Array.from(doc.querySelectorAll(t)); } catch (e) { throw new Error(`invalid selector: ${sel}`); }
   };
 
+  // A path to an element the agent can start a selector from: ids and test ids the app keeps, stable classes; not
+  // generated class names or ids (CSS-in-JS hashes, CSS Modules, React useId, component-library counters), and words
+  // a person reads (aria-label changes with the language) only where a step has nothing else.
+  const q = (v) => String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   const pathOf = (el) => {
     const chain = [];
     let cur = el;
     while (cur && cur.tagName && cur.tagName.toLowerCase() !== 'body' && chain.length < 6) {
       const tag = cur.tagName.toLowerCase();
       if (tag === 'l-shadow-root') { chain.unshift('>>>'); cur = cur.parentElement; continue; }
+      if (cur.id && !isUnstableId(cur.id)) { chain.unshift(`${tag}#${cur.id}`); break; }
+      const testid = ['data-testid', 'data-test', 'data-cy', 'data-qa'].map((a) => [a, cur.getAttribute(a)]).find(([, v]) => v);
+      if (testid) { chain.unshift(`${tag}[${testid[0]}="${q(testid[1])}"]`); break; }
       let part = tag;
-      if (cur.id) { chain.unshift(`${tag}#${cur.id}`); break; }
-      const aria = cur.getAttribute('aria-label'); const testid = cur.getAttribute('data-testid');
-      if (testid) { chain.unshift(`${tag}[data-testid="${testid}"]`); break; }
-      if (aria && aria.length < 40) part += `[aria-label="${aria}"]`;
-      const cls = (cur.getAttribute('class') || '').split(/\s+/).filter((c) => c && !UNSTABLE.some((r) => r.test(c))).slice(0, 2);
+      const name = cur.getAttribute('name');
+      if (name && name.length < 40) part += `[name="${q(name)}"]`;
+      const cls = (cur.getAttribute('class') || '').split(/\s+/).filter((c) => c && !isUnstableClass(c)).slice(0, 2);
       if (cls.length) part += '.' + cls.join('.');
+      const aria = cur.getAttribute('aria-label');
+      if (part === tag && aria && aria.length < 40) part += `[aria-label="${q(aria)}"]`;
       chain.unshift(part);
       cur = cur.parentElement;
     }
     return chain.join(' ').replace(/ >>> /g, ' >>> ').replace(/^>>> /, '>>> ');
   };
 
-  const outer = (el, max) => { const s = el.outerHTML || ''; return s.length > max ? s.slice(0, max) + `\n<!-- …${s.length - max} more chars -->` : s; };
+  const outer = (el, max) => { const s = el.outerHTML || ''; return s.length > max ? cut(s, max) + `\n<!-- …${s.length - max} more chars -->` : s; };
 
   return {
     inspect(selector, { limit = 3, maxChars = 7000 } = {}) {

@@ -1,10 +1,20 @@
 # Liquid on Kubernetes: several replicas sharing PostgreSQL, rolling updates without dropping anyone.
 #   kubectl create secret generic liquid \
 #     --from-literal=database-url='postgres://liquid:PASSWORD@postgres:5432/liquid?sslmode=require' \
-#     --from-literal=secret="$(openssl rand -hex 32)" --from-literal=settings-key="$(openssl rand -hex 32)" \
+#     --from-literal=secret="$(openssl rand -hex 32)" --from-literal=session-secrets="$(openssl rand -hex 32)" \
+#     --from-literal=settings-key="$(openssl rand -hex 32)" \
 #     --from-literal=admin-token="$(openssl rand -hex 24)"
 #   kubectl apply -f kubernetes.yaml
 # Options without an environment variable go in the ConfigMap below (liquid.config.json); see docs/configuration.md.
+# Upgrading: change the image tag in both places below (the migrate init container and the server) and apply again.
+# Each new pod brings the schema up to date (`liquid db migrate`, indexes included) before its server starts, so no
+# server builds indexes in the background while older ones still run, and a rollback never meets a half-built index.
+# Finish a rollout before changing settings that older servers ignore (docs/upgrading.md, "Rolling deploys").
+# Rolling back to 0.4.x: 0.4 has no `liquid db migrate`, so delete the initContainers block as you change the tags
+# (LIQUID_DB_MIGRATE can stay: 0.4 ignores it), and read docs/upgrading.md, "Before rolling back", first.
+# SQLite instead of PostgreSQL? Then replicas: 1, strategy: { type: Recreate }, a PersistentVolumeClaim for /data, and
+# no migrate init container and no LIQUID_DB_MIGRATE (a server on SQLite brings its own file up to date at start):
+# SQLite takes one server, and a second one on the same file refuses to start (LIQUID_ALLOW_SHARED_SQLITE overrides).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -32,18 +42,42 @@ spec:
   template:
     metadata: { labels: { app: liquid } }
     spec:
-      # shutdown delay (5 s) + requests in flight + AI requests finishing (LIQUID_RUN_DRAIN_MS, 20 s) must fit in here
+      # shutdown delay (5 s) + AI requests finishing (20 s) + requests in flight: LIQUID_SHUTDOWN_GRACE_MS below fits
+      # them into this, so keep the two equal
       terminationGracePeriodSeconds: 45
+      # no LIQUID_PORT=tcp://… variables from the Service named "liquid" (Liquid ignores them, but nothing needs them)
+      enableServiceLinks: false
       # (on OpenShift, drop runAsUser/fsGroup: the image also runs as the random user it assigns, in group 0)
       securityContext: { runAsNonRoot: true, runAsUser: 1000, fsGroup: 1000 }
+      # Before the server starts: create or update Liquid's tables, columns and indexes, then exit. Several pods starting
+      # at once are fine (one migrates, the others find nothing to do). Where the servers' database role may only read and
+      # write rows, give this container a URL whose role owns the tables (another key of the secret) and keep
+      # LIQUID_DB_MIGRATE=off on the server. A pipeline with pre-deploy steps (a Helm pre-upgrade hook, an Argo CD
+      # PreSync Job, a CI step) can run the same command once instead: `liquid db migrate --database-url <owner URL>`.
+      initContainers:
+        - name: migrate
+          image: ghcr.io/suhaanm/liquid:0.5.0   # the same version as the server
+          args: ["node", "src/cli/index.js", "db", "migrate"]
+          # the same storage settings as the server (database URL, and the config file for database.schema, ssl, ca or
+          # directUrl), so it migrates exactly the database the servers will check; no sign-in secrets needed
+          env:
+            - { name: LIQUID_DATABASE_URL, valueFrom: { secretKeyRef: { name: liquid, key: database-url } } }
+            - { name: LIQUID_CONFIG, value: "/config/liquid.config.json" }
+            # behind a transaction pooler (PgBouncer, Supabase :6543, Neon -pooler): the direct address, used for
+            # migrations, index builds and LISTEN (add it to the server's env too)
+            # - { name: LIQUID_DATABASE_DIRECT_URL, valueFrom: { secretKeyRef: { name: liquid, key: database-direct-url } } }
+          securityContext: { readOnlyRootFilesystem: true, allowPrivilegeEscalation: false }
+          volumeMounts: [{ name: tmp, mountPath: /tmp }, { name: config, mountPath: /config, readOnly: true }]
       containers:
         - name: liquid
           # pin a version (or a digest) so every replica runs the same Liquid; :slim leaves out the cloud AI SDKs
-          image: ghcr.io/suhaanm/liquid:0.4.1
+          image: ghcr.io/suhaanm/liquid:0.5.0
           ports: [{ containerPort: 4400, name: http }, { containerPort: 9464, name: metrics }]
           env:
             - { name: LIQUID_DATABASE_URL, valueFrom: { secretKeyRef: { name: liquid, key: database-url } } }
             - { name: LIQUID_SECRET, valueFrom: { secretKeyRef: { name: liquid, key: secret } } }
+            # signs Liquid's own sessions (new,old while rotating); without it the database alone could sign them
+            - { name: LIQUID_SESSION_SECRETS, valueFrom: { secretKeyRef: { name: liquid, key: session-secrets } } }
             - { name: LIQUID_SETTINGS_KEY, valueFrom: { secretKeyRef: { name: liquid, key: settings-key } } }
             - { name: LIQUID_ADMIN_TOKEN, valueFrom: { secretKeyRef: { name: liquid, key: admin-token } } }
             - { name: LIQUID_PUBLIC_URL, value: "https://app.example.com/liquid" }
@@ -52,6 +86,7 @@ spec:
             - { name: LIQUID_PROJECT, value: "my-app" }
             # not-ready first, then 5 s for the load balancer to notice, then drain
             - { name: LIQUID_SHUTDOWN_DELAY_MS, value: "5000" }
+            - { name: LIQUID_SHUTDOWN_GRACE_MS, value: "45000" }
             - { name: LIQUID_LOG_FORMAT, value: "json" }
             # Prometheus metrics on a port the Ingress never routes to
             - { name: LIQUID_METRICS_PORT, value: "9464" }
@@ -60,8 +95,15 @@ spec:
             # one load balancer hop in front (the Ingress): the client's address is the entry it appends
             - { name: LIQUID_TRUST_PROXY, value: "1" }
             - { name: LIQUID_CONFIG, value: "/config/liquid.config.json" }
-          # the first start may set up tables (and, with source.repository, clone the code in the background)
+            # the migrate init container above has brought the schema up to date: this server only checks it (and
+            # refuses to start if it is out of date) and never builds indexes in the background
+            - { name: LIQUID_DB_MIGRATE, value: "off" }
+          # (with source.repository, the code is cloned in the background after the server listens)
           startupProbe: { httpGet: { path: /liquid/health, port: http }, periodSeconds: 2, failureThreshold: 60 }
+          # Not ready while starting (until the database first answers) and while shutting down. A database outage or
+          # failover later does NOT take pods out of the Service: /ready stays 200 with "degraded" in its answer, so
+          # pages keep loading liquid.js and applying their cached changes while the database is away (alert on
+          # liquid_database_up instead). LIQUID_READY_STRICT=1 makes it 503 on database trouble, as before 0.5.
           readinessProbe: { httpGet: { path: /liquid/ready, port: http }, periodSeconds: 5, failureThreshold: 2 }
           livenessProbe: { httpGet: { path: /liquid/health, port: http }, periodSeconds: 20, failureThreshold: 3 }
           resources:

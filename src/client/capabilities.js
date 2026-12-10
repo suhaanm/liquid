@@ -22,17 +22,17 @@ export function expose(name, def) {
 export function onCapabilitiesChanged(fn) { listeners.add(fn); return () => listeners.delete(fn); }
 
 export const appApi = {
-  list: () => Array.from(caps.keys()),
+  list: () => [...caps.keys()],
   has: (name) => caps.has(name),
   async get(name, args) {
     const c = caps.get(name);
-    if (!c) throw new Error(`The app does not expose "${name}". Available: ${Array.from(caps.keys()).join(', ') || 'none'}`);
+    if (!c) throw new Error(`The app does not expose "${name}". Available: ${[...caps.keys()].join(', ') || 'none'}`);
     if (!c.get) throw new Error(`"${name}" is an action; use ctx.app.call("${name}", args)`);
     return await c.get(args);
   },
   async call(name, args) {
     const c = caps.get(name);
-    if (!c) throw new Error(`The app does not expose "${name}". Available: ${Array.from(caps.keys()).join(', ') || 'none'}`);
+    if (!c) throw new Error(`The app does not expose "${name}". Available: ${[...caps.keys()].join(', ') || 'none'}`);
     if (!c.call) throw new Error(`"${name}" is data; use ctx.app.get("${name}")`);
     return await c.call(args);
   },

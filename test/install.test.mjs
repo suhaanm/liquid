@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { detectApps, detectApp, planApp, detectDatabase, applyEdits } from '../src/cli/install.js';
+import { detectApps, detectApp, planApp, detectDatabase, applyEdits, eolOf, configPath, importsEnd, normaliseServer, loadsLiquid } from '../src/cli/install.js';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'cli', 'index.js');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'liquid-install-'));
@@ -89,7 +89,7 @@ t('Medusa: an admin Vite plugin in medusa-config, never touching an existing adm
 
 t('Rails, Laravel and Phoenix layouts', () => {
   const rails = planFor(mk('rails', { Gemfile: "gem 'rails'", 'app/views/layouts/application.html.erb': '<html>\n  <head>\n    <%= csrf_meta_tags %>\n  </head>\n</html>' }), 'r');
-  assert.match(applyAndRead(rails, 'app/views/layouts/application.html.erb'), /current_user\.id/);
+  assert.match(applyAndRead(rails, 'app/views/layouts/application.html.erb'), /Current\.user if defined\?\(Current\).*current_user if defined\?\(current_user\).*data-user-id="<%= liquid_user\.id %>"/);
   const lara = planFor(mk('laravel', { artisan: '', 'resources/views/layouts/app.blade.php': '<html>\n  <head>\n    @vite([])\n  </head>\n</html>' }), 'l');
   assert.match(applyAndRead(lara, 'resources/views/layouts/app.blade.php'), /@auth data-user-id="\{\{ auth\(\)->id\(\) \}\}"/);
   const phx = planFor(mk('phx', { 'mix.exs': '', 'lib/app_web/components/layouts/root.html.heex': '<html>\n  <head>\n  </head>\n</html>' }), 'p');
@@ -158,6 +158,208 @@ t('CLI: dry run writes nothing; --yes edits, writes config with port, connector 
   const nodb = mk('cli-nodb', { 'index.html': '<html><head></head></html>', '.env': 'DATABASE_URL=postgres://x/y' });
   spawnSync(process.execPath, [CLI, 'init', '--yes', '--no-db'], { cwd: nodb, encoding: 'utf8' });
   assert.equal(JSON.parse(fs.readFileSync(path.join(nodb, 'liquid.config.json'), 'utf8')).connectors, undefined);
+});
+
+t('Windows checkouts: CRLF files stay CRLF (LF files stay LF), and config paths use forward slashes', () => {
+  const crlf = (s) => s.replace(/\n/g, '\r\n');
+  const d = mk('crlf-next', { 'package.json': { dependencies: { next: '16' } }, 'app/layout.tsx': crlf('import "./globals.css"\n\nexport default function RootLayout({ children }) {\n  return (\n    <html>\n      <body>\n        {children}\n      </body>\n    </html>\n  )\n}\n') });
+  const out = applyAndRead(planFor(d, 'web'), 'app/layout.tsx');
+  assert.ok(!/(?<!\r)\n/.test(out), `every line ends in CRLF:\n${JSON.stringify(out)}`);
+  assert.match(out, /import Script from "next\/script"\r\n/); assert.match(out, /<Script [^\r\n]+\/>\r\n {6}<\/body>/);
+  const h = mk('crlf-html', { 'index.html': crlf('<html>\n  <head>\n    <title>x</title>\n  </head>\n</html>\n') });
+  assert.equal(applyAndRead(planFor(h, 'h'), 'index.html'), crlf('<html>\n  <head>\n    <title>x</title>\n    <script src="http://localhost:4400/liquid.js" data-project="h" async></script>\n  </head>\n</html>\n'));
+  const lf = mk('lf-html', { 'index.html': '<html>\n<head>\n</head>\n</html>\n' });
+  assert.ok(!applyAndRead(planFor(lf, 'l'), 'index.html').includes('\r'), 'LF files get no CR');
+  assert.equal(eolOf('a\r\nb\r\n'), '\r\n'); assert.equal(eolOf('a\r\nb\n'), '\n', 'mixed: LF'); assert.equal(eolOf(''), '\n');
+  assert.equal(configPath('C:\\code\\shop', 'C:\\code\\shop\\apps\\web', path.win32), 'apps/web');
+  assert.equal(configPath('C:\\code\\shop', 'C:\\code\\shop\\prisma\\dev.db', path.win32), 'prisma/dev.db');
+  assert.equal(configPath('C:\\code\\shop', 'C:\\code\\shop', path.win32), '.');
+  // the CLI appends to a CRLF .gitignore with CRLF
+  const g = mk('crlf-gitignore', { 'index.html': '<html><head></head></html>', '.gitignore': 'node_modules\r\ndist\r\n' });
+  const r = spawnSync(process.execPath, [CLI, 'init', '--yes', '--no-db'], { cwd: g, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.readFileSync(path.join(g, '.gitignore'), 'utf8'), 'node_modules\r\ndist\r\n.liquid/\r\n');
+});
+
+// ---------- round 5: getting Liquid into real projects ----------
+const run = (dir, ...a) => spawnSync(process.execPath, [CLI, 'init', ...a], { cwd: dir, encoding: 'utf8', env: { ...process.env, NO_COLOR: '1', LIQUID_CONFIG: '', LIQUID_CONFIG_JSON: '' } });
+const html = (extra = '') => `<!doctype html>\n<html>\n  <head>\n    <title>x</title>${extra}\n  </head>\n  <body></body>\n</html>\n`;
+
+t('server-rendered backends win over their asset package.json: Laravel (+ Inertia), Rails with vite_ruby, Django with Vite', () => {
+  const lara = mk('r5-laravel', { artisan: '', 'composer.json': { require: { 'laravel/framework': '^11.0' } }, 'package.json': { devDependencies: { 'laravel-vite-plugin': '^1.0', vite: '^5.0' } }, 'vite.config.js': '', 'resources/views/layouts/app.blade.php': html('\n    @vite([])') });
+  const lp = planFor(lara, 'shop');
+  assert.equal(lp.app.stack, 'laravel'); assert.match(applyAndRead(lp, 'resources/views/layouts/app.blade.php'), /data-project="shop" @auth data-user-id/);
+  const inertia = mk('r5-inertia', { artisan: '', 'package.json': { devDependencies: { '@inertiajs/react': '^2.0', react: '^19', vite: '^6', 'laravel-vite-plugin': '^1' } }, 'resources/views/app.blade.php': html('\n    @inertiaHead'), 'resources/views/layouts/guest.blade.php': html(), 'resources/js/app.tsx': '' });
+  const ip = planFor(inertia, 'in');
+  assert.equal(ip.app.label, 'Laravel + Inertia'); assert.equal(ip.edits[0].file, path.join(inertia, 'resources/views/app.blade.php'));
+  const rails = mk('r5-rails-vite', { Gemfile: 'source "https://rubygems.org"\ngem "rails", "~> 8.0.1"\n', 'package.json': { devDependencies: { vite: '^5.4', 'vite-plugin-ruby': '^5.1' } }, 'app/views/layouts/application.html.erb': html() });
+  assert.equal(detectApp(rails).stack, 'rails');
+  const dj = mk('r5-django-vite', { 'manage.py': '', 'requirements.txt': 'Django==5.2\ndjango-vite\n', 'package.json': { devDependencies: { vite: '^5' } }, 'templates/base.html': html() });
+  assert.equal(detectApp(dj).stack, 'django');
+  // a backend that renders no pages, beside a SPA of its own: the SPA's index.html
+  assert.equal(detectApp(mk('r5-rails-api', { Gemfile: "gem 'rails'", 'package.json': { dependencies: { react: '19', vite: '6' } }, 'index.html': html() })).stack, 'vite');
+});
+
+t('Next.js App Router: a multi-line last import, an existing next/script import under another name, a taken name, nonces', () => {
+  const multi = mk('r5-next-multi', { 'package.json': { dependencies: { next: '15' } }, 'app/layout.tsx': 'import type { Metadata } from "next";\nimport {\n  ClerkProvider,\n  SignedIn, // the button\n} from "@clerk/nextjs";\n\nexport const metadata: Metadata = { title: "x" };\n\nexport default function RootLayout({ children }) {\n  return (\n    <html lang="en">\n      <body>\n        {children}\n      </body>\n    </html>\n  );\n}\n' });
+  const out = applyAndRead(planFor(multi, 'm'), 'app/layout.tsx');
+  assert.match(out, /\} from "@clerk\/nextjs";\nimport Script from "next\/script";\n\nexport const metadata/);
+  assert.match(out, /\{children\}\n        <Script src="http:\/\/localhost:4400\/liquid\.js" data-project="m" strategy="afterInteractive" \/>/);
+  const alias = mk('r5-next-alias', { 'package.json': { dependencies: { next: '15' } }, 'app/layout.tsx': 'import NextScript from "next/script";\nexport default function L({ children }) {\n  return (\n    <html>\n      <body>\n        {children}\n      </body>\n    </html>\n  );\n}\n' });
+  const ao = applyAndRead(planFor(alias, 'a'), 'app/layout.tsx');
+  assert.equal((ao.match(/from "next\/script"/g) || []).length, 1, 'no second import'); assert.match(ao, /<NextScript src="http:\/\/localhost:4400\/liquid\.js"/);
+  const taken = mk('r5-next-taken', { 'package.json': { dependencies: { next: '15' } }, 'app/layout.jsx': 'import Script from "./Script"\nexport default function L({ children }) { return <html><body>{children}<Script /></body></html> }\n' });
+  const to = applyAndRead(planFor(taken, 't'), 'app/layout.jsx');
+  assert.match(to, /^import Script from "\.\/Script"\nimport LiquidNextScript from "next\/script"\n/); assert.match(to, /<LiquidNextScript src=/);
+  const csp = mk('r5-next-csp', { 'package.json': { dependencies: { next: '15' } }, 'middleware.ts': 'requestHeaders.set("x-nonce", nonce); response.headers.set("Content-Security-Policy", csp);', 'app/layout.tsx': 'import { headers } from "next/headers";\nexport default async function L({ children }) {\n  const nonce = (await headers()).get("x-nonce") ?? undefined;\n  return <html><body>{children}</body></html>;\n}\n' });
+  const cp = planFor(csp, 'c');
+  assert.match(applyAndRead(cp, 'app/layout.tsx'), /<Script src="http:\/\/localhost:4400\/liquid\.js" data-project="c" nonce=\{nonce\} strategy="afterInteractive" \/>/);
+  assert.ok(cp.manual.some((m) => /Content-Security-Policy: allow http:\/\/localhost:4400 in script-src, connect-src and font-src/.test(m)));
+  const unread = mk('r5-next-csp2', { 'package.json': { dependencies: { next: '15' } }, 'middleware.ts': 'h.set("x-nonce", n)', 'app/layout.tsx': 'export default function L({ children }) { return <html><body>{children}</body></html> }\n' });
+  assert.ok(planFor(unread, 'u').manual.some((m) => /pass nonce=\{\(await headers\(\)\)\.get\("x-nonce"\)/.test(m)));
+  const intl = mk('r5-next-intl', { 'package.json': { dependencies: { next: '15', 'next-intl': '4' } }, 'src/app/[locale]/layout.tsx': 'export default function L({ children }) {\n  return (\n    <html>\n      <body>\n        {children}\n      </body>\n    </html>\n  );\n}\n' });
+  assert.match(applyAndRead(planFor(intl, 'i'), 'src/app/[locale]/layout.tsx'), /^import Script from "next\/script";\n[\s\S]*<Script src=/);
+  assert.equal(importsEnd('"use client";\nimport a from "a"\nimport "./x.css";\n// c\nconst y = <div>Don\'t</div>'), '"use client";\nimport a from "a"\nimport "./x.css";'.length);
+  assert.equal(importsEnd('const x = 1;\nimport("y")'), 0);
+});
+
+t('init keeps an existing liquid.config.mjs/.js/.json and uses its project ids', () => {
+  const mjs = mk('r5-cfg-mjs', { 'index.html': html(), 'liquid.config.mjs': 'export default { project: "shop-prod", identity: { mode: "signed", secret: "env:LIQUID_SECRET" } };\n' });
+  const r = run(mjs, '--yes', '--no-db');
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!fs.existsSync(path.join(mjs, 'liquid.config.json')), 'no JSON config next to the .mjs (it would be loaded first)');
+  assert.match(fs.readFileSync(path.join(mjs, 'index.html'), 'utf8'), /data-project="shop-prod"/);
+  assert.match(r.stdout, /Kept your liquid\.config\.mjs/);
+  const js = mk('r5-cfg-json', { 'index.html': html(), 'liquid.config.json': JSON.stringify({ project: 'shop-prod' }) });
+  run(js, '--yes', '--no-db');
+  assert.match(fs.readFileSync(path.join(js, 'index.html'), 'utf8'), /data-project="shop-prod"/);
+  const mono = mk('r5-cfg-mono', { 'package.json': { private: true, workspaces: ['apps/*'] }, 'apps/web/package.json': { name: 'web', dependencies: { vue: '3' } }, 'apps/web/index.html': html(), 'apps/admin/package.json': { name: 'admin', dependencies: { vue: '3' } }, 'apps/admin/index.html': html(), 'liquid.config.json': JSON.stringify({ projects: { storefront: { source: { root: 'apps/web' } }, backoffice: { source: { root: './apps/admin' } } } }) });
+  run(mono, '--yes', '--no-db');
+  assert.match(fs.readFileSync(path.join(mono, 'apps/web/index.html'), 'utf8'), /data-project="storefront"/);
+  assert.match(fs.readFileSync(path.join(mono, 'apps/admin/index.html'), 'utf8'), /data-project="backoffice"/);
+});
+
+t('--server as typed: localhost:5000 and 5000 become http://localhost:5000, and the port goes in the config', () => {
+  assert.equal(normaliseServer('localhost:5000'), 'http://localhost:5000'); assert.equal(normaliseServer('5000'), 'http://localhost:5000');
+  assert.equal(normaliseServer('https://liquid.example.com/'), 'https://liquid.example.com'); assert.equal(normaliseServer('https://app.example.com/liquid/'), 'https://app.example.com/liquid');
+  assert.throws(() => normaliseServer('ftp://x'), /http\(s\) URL/);
+  const d = mk('r5-server', { 'index.html': html() });
+  assert.equal(run(d, '--yes', '--no-db', '--server', 'localhost:5000').status, 0);
+  assert.match(fs.readFileSync(path.join(d, 'index.html'), 'utf8'), /src="http:\/\/localhost:5000\/liquid\.js"/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(d, 'liquid.config.json'), 'utf8')).port, 5000);
+});
+
+t('static site generators: Hugo and Jekyll templates, a Hexo injector; never generated or gitignored output', () => {
+  const hugo = mk('r5-hugo', { 'hugo.toml': "theme = 'ananke'\n", '.gitignore': '/public/\n', 'public/index.html': html(), 'content/a.md': '', 'layouts/_default/baseof.html': html('\n    {{ partial "head.html" . }}'), 'layouts/partials/head.html': '<meta charset="utf-8">\n' });
+  const hp = planFor(hugo, 'h');
+  assert.equal(hp.app.stack, 'hugo'); assert.deepEqual(hp.edits.map((e) => path.relative(hugo, e.file)), [path.join('layouts', '_default', 'baseof.html')]);
+  const themeOnly = mk('r5-hugo-theme', { 'hugo.toml': 'theme = "ananke"\n', 'content/a.md': '' });
+  const tp = planFor(themeOnly, 'h');
+  assert.equal(path.relative(themeOnly, tp.edits[0].file), path.join('layouts', 'partials', 'head-additions.html')); assert.ok(tp.edits[0].create);
+  applyEdits(tp.edits); assert.match(fs.readFileSync(tp.edits[0].file, 'utf8'), /liquid\.js/);
+  const unknownTheme = planFor(mk('r5-hugo-other', { 'hugo.toml': 'theme = "zen"\n', 'content/a.md': '', archetypes: '' }), 'h');
+  assert.match(unknownTheme.edits[0].file, /liquid\.html$/); assert.match(unknownTheme.manual[0], /partial "liquid\.html"/);
+  const hexo = mk('r5-hexo', { 'package.json': { dependencies: { hexo: '^7' } }, '_config.yml': 'theme: landscape\n', 'public/index.html': html() });
+  const xp = planFor(hexo, 'x');
+  assert.equal(xp.app.stack, 'hexo'); assert.match(xp.edits[0].next, /hexo\.extend\.injector\.register\('head_end', '<script src="http:\/\/localhost:4400\/liquid\.js" data-project="x" async><\/script>', 'default'\)/);
+  const jek = mk('r5-jekyll', { '_config.yml': 'theme: minima\n', Gemfile: 'gem "jekyll"\n', '_site/index.html': html(), '_layouts/default.html': html(), 'index.html': '---\nlayout: default\n---\n' });
+  const jp = planFor(jek, 'j');
+  assert.equal(jp.app.stack, 'jekyll'); assert.deepEqual(jp.edits.map((e) => path.relative(jek, e.file)), [path.join('_layouts', 'default.html')]);
+  assert.match(planFor(mk('r5-jekyll-minima', { '_config.yml': 'theme: minima\n', '_posts/a.md': '' }), 'j').edits[0].file, /_includes[\\/]custom-head\.html$/);
+  // plain HTML whose public/ is build output (gitignored)
+  const st = planFor(mk('r5-static-ignored', { '.gitignore': 'public\n', 'public/index.html': html() }), 's');
+  assert.equal(st.edits.length, 0);
+});
+
+t('WordPress (classic, block, a whole install), Shopify, ASP.NET, Spring, Eleventy, Ember, TanStack Start, SolidStart', () => {
+  const wp = mk('r5-wp', { 'style.css': '/*\nTheme Name: Acme\n*/\n', 'functions.php': "<?php\nadd_action('init', 'x');\n?>\n", 'header.php': html(), 'package.json': { devDependencies: { '@wordpress/scripts': '30' } } });
+  const wpp = planFor(wp, 'acme');
+  assert.equal(wpp.app.stack, 'wordpress');
+  const fn = applyAndRead(wpp, 'functions.php');
+  assert.match(fn, /add_action\('init', 'x'\);\n\n\/\/ Liquid[\s\S]*wp_enqueue_script\('liquid', 'http:\/\/localhost:4400\/liquid\.js', \[\], null, \['strategy' => 'async'\]\);[\s\S]*data-project="acme"[\s\S]*\}, 10, 2\);\n\?>\n$/);
+  assert.equal(planFor(wp, 'acme').edits[0].skip, 'already loads Liquid');
+  const block = mk('r5-wp-block', { 'style.css': '/*\nTheme Name: Blocks\n*/', 'theme.json': '{}', 'templates/index.html': '' });
+  const bp = planFor(block, 'b');
+  assert.equal(bp.app.label, 'WordPress (block theme)'); assert.ok(bp.edits[0].create); assert.match(bp.edits[0].next, /^<\?php\n\n\/\/ Liquid/);
+  const site = planFor(mk('r5-wp-site', { 'wp-config.php': '<?php', 'wp-content/themes/x/style.css': '' }), 's');
+  assert.match(site.edits[0].file, /wp-content[\\/]mu-plugins[\\/]liquid\.php$/); assert.match(site.edits[0].next, /Plugin Name: Liquid/);
+  const shop = mk('r5-shopify', { 'layout/theme.liquid': html('\n    {{ content_for_header }}'), 'config/settings_schema.json': '[]', 'sections/header.liquid': '' });
+  const sp = planFor(shop, 'store');
+  assert.match(applyAndRead(sp, 'layout/theme.liquid'), /data-project="store"\{% if customer %\} data-user-id="\{\{ customer\.id \}\}" data-user-email="\{\{ customer\.email \}\}"\{% endif %\} async><\/script>/);
+  const asp = mk('r5-aspnet', { 'Acme.Web.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web"></Project>', 'Views/Shared/_Layout.cshtml': html(), 'Components/App.razor': html('\n    <HeadOutlet />') });
+  const ap = planFor(asp, 'acme');
+  assert.equal(ap.edits.length, 2);
+  assert.match(applyAndRead(ap, 'Views/Shared/_Layout.cshtml'), /data-user-id="@\(User\.FindFirst\(System\.Security\.Claims\.ClaimTypes\.NameIdentifier\)\?\.Value\)"/);
+  assert.match(fs.readFileSync(path.join(asp, 'Components/App.razor'), 'utf8'), /<HeadOutlet \/>\n    <script src="http:\/\/localhost:4400\/liquid\.js" data-project="acme" async><\/script>/);
+  const spring = mk('r5-spring', { 'pom.xml': '<artifactId>spring-boot-starter-thymeleaf</artifactId>', 'src/main/resources/templates/layout.html': html(), 'src/main/resources/templates/index.html': '<html layout:decorate="~{layout}"><head><title>Home</title></head><body></body></html>', 'target/classes/templates/layout.html': html() });
+  assert.deepEqual(planFor(spring, 'sp').edits.map((e) => path.relative(spring, e.file)), [path.join('src', 'main', 'resources', 'templates', 'layout.html')]);
+  const ele = mk('r5-eleventy', { 'package.json': { devDependencies: { '@11ty/eleventy': '3' } }, '_includes/layouts/base.njk': html(), '_site/index.html': html() });
+  assert.deepEqual(planFor(ele, 'e').edits.map((e) => path.relative(ele, e.file)), [path.join('_includes', 'layouts', 'base.njk')]);
+  assert.equal(planFor(mk('r5-ember', { 'package.json': { devDependencies: { 'ember-cli': '6', 'ember-source': '6' } }, 'app/index.html': html('\n    {{content-for "head"}}') }), 'em').edits.length, 1);
+  const tss = mk('r5-tanstack', { 'package.json': { dependencies: { '@tanstack/react-start': '1', react: '19' }, devDependencies: { vite: '7' } }, 'src/routes/__root.tsx': 'function D() {\n  return (\n    <html>\n      <head>\n        <HeadContent />\n      </head>\n    </html>\n  )\n}\n' });
+  assert.match(applyAndRead(planFor(tss, 'ts'), 'src/routes/__root.tsx'), /<HeadContent \/>\n        <script src="http:\/\/localhost:4400\/liquid\.js" data-project="ts" async \/>/);
+  const solid = mk('r5-solidstart', { 'package.json': { dependencies: { '@solidjs/start': '1', 'solid-js': '1' } }, 'src/entry-server.tsx': 'x(<html>\n  <head>\n    {assets}\n  </head>\n</html>)\n' });
+  assert.equal(planFor(solid, 'so').app.stack, 'solidstart'); assert.equal(planFor(solid, 'so').edits.length, 1);
+});
+
+t('an unrecognised top level with frontend/ and backend/ folders: each is looked at', () => {
+  const d = mk('r5-polyglot', { 'README.md': '', 'docker-compose.yml': '', 'frontend/package.json': { name: 'frontend', dependencies: { react: '19' }, devDependencies: { vite: '6' } }, 'frontend/index.html': html(), 'backend/manage.py': '', 'backend/requirements.txt': 'Django\n' });
+  const r = detectApps(d);
+  assert.equal(r.monorepo, true); assert.deepEqual(r.apps.map((a) => `${path.basename(a.dir)}:${a.stack}`).sort(), ['backend:django', 'frontend:vite']);
+});
+
+t('Next.js Pages Router: <Head /> is opened up; without a _document, Next\'s standard one is created', () => {
+  const p = mk('r5-pages', { 'package.json': { dependencies: { next: '15' } }, 'pages/_document.tsx': 'export default function D() {\n  return (\n    <Html>\n      <Head />\n      <body />\n    </Html>\n  );\n}\n' });
+  assert.match(applyAndRead(planFor(p, 'pg'), 'pages/_document.tsx'), /\n      <Head>\n        <script src="http:\/\/localhost:4400\/liquid\.js" data-project="pg" async \/>\n      <\/Head>\n      <body \/>/);
+  const none = mk('r5-pages-nodoc', { 'package.json': { dependencies: { next: '15' } }, 'pages/_app.tsx': 'export default function App() {}', 'pages/index.tsx': '' });
+  const np = planFor(none, 'nd');
+  assert.ok(np.edits[0].create); assert.equal(np.edits[0].file, path.join(none, 'pages/_document.tsx'));
+  assert.match(applyAndRead(np, 'pages/_document.tsx'), /import \{ Html, Head, Main, NextScript \} from "next\/document";[\s\S]*<Head>\n        <script src="http:\/\/localhost:4400\/liquid\.js" data-project="nd" async \/>\n      <\/Head>[\s\S]*<NextScript \/>/);
+  assert.equal(planFor(none, 'nd').edits[0].skip, 'already loads Liquid');
+  assert.match(planFor(mk('r5-pages-js', { 'package.json': { dependencies: { next: '15' } }, 'src/pages/index.js': '' }), 'j').edits[0].file, /src[\\/]pages[\\/]_document\.js$/);
+});
+
+t('Phoenix: deps/ and _build/ are never searched; the app\'s root layout is used', () => {
+  const d = mk('r5-phx', { 'mix.exs': 'defp deps, do: [{:phoenix, "~> 1.7"}]', 'deps/ash_admin/lib/ash_admin/components/layouts/root.html.heex': html(), '_build/dev/root.html.heex': html(), 'lib/shop_web/components/layouts/root.html.heex': html() });
+  assert.deepEqual(planFor(d, 'p').edits.map((e) => path.relative(d, e.file)), [path.join('lib', 'shop_web', 'components', 'layouts', 'root.html.heex')]);
+});
+
+t('monorepos and pages: pnpm packages/** at any depth, Nx APIs left alone, Vite multi-page, Django/Flask base templates', () => {
+  const pn = mk('r5-pnpm', { 'package.json': { private: true }, 'pnpm-workspace.yaml': "packages:\n  - 'apps/*'\n  - 'packages/**'\n", 'apps/api/package.json': { name: 'api', scripts: { dev: 'tsx watch src/index.ts' }, dependencies: { express: '5' } }, 'packages/frontends/storefront/package.json': { name: '@acme/storefront', scripts: { dev: 'next dev' }, dependencies: { next: '15' } }, 'packages/frontends/storefront/app/layout.tsx': '<html><body></body></html>', 'packages/shared/utils/package.json': { name: 'utils', main: 'index.js' } });
+  assert.deepEqual(detectApps(pn).apps.map((a) => `${a.name}:${a.stack}`), ['storefront:next']);
+  const nx = mk('r5-nx', { 'nx.json': {}, 'package.json': { dependencies: { '@angular/core': '19', '@nestjs/core': '11', next: '15' } }, 'apps/api/project.json': { projectType: 'application', targets: { build: { executor: '@nx/webpack:webpack', options: { target: 'node' } }, serve: { executor: '@nx/js:node' } } }, 'apps/api/src/main.ts': '', 'apps/admin/project.json': { projectType: 'application', targets: { build: { executor: '@angular-devkit/build-angular:application' } } }, 'apps/admin/src/index.html': html(), 'apps/admin/src/main.ts': '' });
+  assert.deepEqual(detectApps(nx).apps.map((a) => `${path.basename(a.dir)}:${a.stack}`), ['admin:angular']);
+  assert.equal(detectApp(path.join(nx, 'apps/api'), { '@angular/core': '19', '@nestjs/core': '11' }).label, 'NestJS API');
+  const mpa = mk('r5-mpa', { 'package.json': { devDependencies: { vite: '6' } }, 'index.html': html(), 'about.html': html(), 'admin/index.html': html(), 'vite.config.js': "export default defineConfig({ build: { rollupOptions: { input: { main: resolve(__dirname, 'index.html'), admin: resolve(__dirname, 'admin/index.html'), about: resolve(__dirname, 'about.html') } } } });" });
+  assert.deepEqual(planFor(mpa, 'm').edits.map((e) => path.relative(mpa, e.file)).sort(), ['about.html', path.join('admin', 'index.html'), 'index.html']);
+  const pages = mk('r5-mpa2', { 'package.json': { devDependencies: { vite: '6' } }, 'index.html': html(), 'pricing.html': html() });
+  assert.equal(planFor(pages, 'p').edits.length, 2);
+  const dj = mk('r5-dj-generic', { 'manage.py': '', 'catalog/templates/base_generic.html': html(), 'catalog/templates/catalog/book_list.html': '{% extends "base_generic.html" %}', 'catalog/templates/catalog/print.html': html() });
+  assert.deepEqual(planFor(dj, 'd').edits.map((e) => path.basename(e.file)), ['base_generic.html']);
+  assert.match(planFor(mk('r5-dj-admin', { 'manage.py': '', 'requirements.txt': 'django\n', 'site/settings.py': '' }), 'd').manual[0], /admin\/base_site\.html/);
+  const fl = mk('r5-flask', { 'requirements.txt': 'flask\n', 'templates/base.html': html(), 'templates/email/receipt.html': html(), 'templates/index.html': '{% extends "base.html" %}' });
+  assert.deepEqual(planFor(fl, 'f').edits.map((e) => path.basename(e.file)), ['base.html']);
+});
+
+t('CSP nonces: SvelteKit %sveltekit.nonce%, the Rails nonce helper, and a reminder to allow Liquid\'s server', () => {
+  const kit = mk('r5-kit-csp', { 'package.json': { devDependencies: { '@sveltejs/kit': '2' } }, 'svelte.config.js': "export default { kit: { csp: { mode: 'nonce', directives: { 'script-src': ['self'] } } } };", 'src/app.html': html('\n    %sveltekit.head%') });
+  const kp = planFor(kit, 'k');
+  assert.match(applyAndRead(kp, 'src/app.html'), /data-project="k" nonce="%sveltekit\.nonce%" async/); assert.ok(kp.manual.some((m) => /script-src, connect-src and font-src/.test(m)));
+  assert.doesNotMatch(applyAndRead(planFor(mk('r5-kit', { 'package.json': { devDependencies: { '@sveltejs/kit': '2' } }, 'src/app.html': html() }), 'k'), 'src/app.html'), /nonce/);
+  const rails = mk('r5-rails-csp', { Gemfile: "gem 'rails'", 'app/views/layouts/application.html.erb': html(), 'config/initializers/content_security_policy.rb': 'Rails.application.configure do\n  config.content_security_policy do |policy|\n    policy.script_src :self\n  end\n  config.content_security_policy_nonce_generator = ->(request) { request.session.id.to_s }\nend\n' });
+  const rp = planFor(rails, 'r');
+  assert.match(applyAndRead(rp, 'app/views/layouts/application.html.erb'), /data-project="r" nonce="<%= content_security_policy_nonce %>"/); assert.ok(rp.manual.some((m) => /Content-Security-Policy/.test(m)));
+  const plain = mk('r5-rails-nocsp', { Gemfile: "gem 'rails'", 'app/views/layouts/application.html.erb': html(), 'config/initializers/content_security_policy.rb': '# Rails.application.configure do\n#   config.content_security_policy_nonce_generator = ->(request) { 1 }\n# end\n' });
+  const pp = planFor(plain, 'r');
+  assert.doesNotMatch(applyAndRead(pp, 'app/views/layouts/application.html.erb'), /nonce/); assert.equal(pp.manual.length, 0);
+});
+
+t('"already loads Liquid" means a script for it (or the adapters), not a mention in a comment', () => {
+  assert.equal(loadsLiquid('<!-- TODO: evaluate /liquid.js later -->'), false);
+  assert.equal(loadsLiquid('<script src="https://l.example.com/liquid.js?v=1" async></script>'), true);
+  assert.equal(loadsLiquid('import { LiquidScript } from "useliquid/next"'), true);
+  const d = mk('r5-comment', { 'package.json': { dependencies: { react: '19', vite: '6' } }, 'index.html': html('\n    <!-- TODO: evaluate /liquid.js later -->') });
+  assert.equal(planFor(d, 'c').edits[0].added.length, 1);
 });
 
 console.log(`install: ${n} groups passed${process.exitCode ? ' (with failures)' : ''}`);

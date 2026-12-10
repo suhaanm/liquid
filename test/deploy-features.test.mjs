@@ -59,8 +59,12 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'liquid-deploy-'));
 const mkApp = async (raw, env = {}) => {
   const cfg = resolveConfig({ project: 'dep', origins: ['http://localhost:*'], ai: { provider: 'mock', mock: async () => 'done' }, ...raw }, { cwd: dir, env });
   const app = await createLiquidServer(cfg, { log: quiet });
+  opened.add(app);
   return { app, url: await app.listen(0, '127.0.0.1'), cfg };
 };
+// every server a group opened is closed at the end, so a failed group (which skips its own close) can't keep the
+// process alive
+const opened = new Set();
 
 await t('served under a base path (/liquid) behind the app\'s proxy, and still at the root', async () => {
   const { app, url } = await mkApp({ basePath: '/liquid' });
@@ -79,13 +83,27 @@ await t('served under a base path (/liquid) behind the app\'s proxy, and still a
   await app.close();
 });
 
+// What every visitor downloads (liquid.js, brotli) and what opening the panel adds (liquid.panel.js).
+const BUDGET = 75000; const PANEL_BUDGET = 23000;
 await t('liquid.js: ETag revalidation (304), brotli and gzip, immutable when versioned', async () => {
   const { app, url } = await mkApp({});
   const rawGet = (p, headers) => new Promise((resolve) => http.get(`${url}${p}`, { headers }, (res) => { const chunks = []; res.on('data', (c) => chunks.push(c)); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) })); }));
-  const first = await rawGet('/liquid.js', { 'Accept-Encoding': 'br' });
+  let first = await rawGet('/liquid.js', { 'Accept-Encoding': 'br' });
+  // the smallest brotli copy is made in the background right after the first request: it replaces the quick one
+  for (let i = 0; i < 30 && first.body.length >= BUDGET; i++) { await new Promise((r) => setTimeout(r, 100)); first = await rawGet('/liquid.js', { 'Accept-Encoding': 'br' }); }
   const etag = first.headers.etag;
   assert.ok(etag); assert.equal(first.headers['content-encoding'], 'br');
-  assert.ok(first.body.length < 60000, `brotli body ${first.body.length} bytes`);
+  // (keyboard and screen-reader support, translation, leak-free undo and host-page handling; the widget's own
+  // code is only built when it is first opened, so what grew is mostly bytes, not start-up work)
+  // (round 7 added morphing-framework handling, network resilience, the off switch for tests and crawlers, lazy stores and
+  // the typed owner API; its evaluation at 4x CPU went from 61 to 22 ms at the same time, so bytes grew while start-up cost fell)
+  // (round 8 added the layered change-safety rules shared with the server lint, sanitising of inserted markup, the owner
+  // confirmation sheet, the debug gate and legacy-page fixes (Prototype/MooTools, <base href>, top-layer popovers):
+  // plus the review round's hardening (null-prototype requests, deep copies for page code, captured built-ins for the
+  // confirmation): ~90 KB; evaluation at 4x CPU ~35 ms)
+  // (the widget's panel became a second file, dist/liquid.panel.js, loaded on first open: liquid.js ~73 KB, the panel
+  // ~21 KB more for those who open it. Everything but the widget's orb is ~61 KB of it now: see CHANGELOG 0.5)
+  assert.ok(first.body.length < BUDGET, `brotli body ${first.body.length} bytes (budget ${BUDGET})`);
   assert.ok(zlib.brotliDecompressSync(first.body).length > 100000);
   const again = await fetch(`${url}/liquid.js`, { headers: { 'If-None-Match': etag } });
   assert.equal(again.status, 304);
@@ -95,6 +113,25 @@ await t('liquid.js: ETag revalidation (304), brotli and gzip, immutable when ver
   const { VERSION } = await import('../src/version.js');
   assert.match((await fetch(`${url}/liquid.js?v=${VERSION}`)).headers.get('cache-control'), /immutable/);
   assert.match((await fetch(`${url}/liquid.js`)).headers.get('cache-control'), /no-cache/);
+  await app.close();
+});
+
+await t('the widget’s panel (liquid.panel.js): immutable at the address liquid.js carries, revalidated at any other; its hash in /liquid.js.json; within its budget', async () => {
+  const { app, url } = await mkApp({});
+  const sri = JSON.parse(fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'dist', 'liquid.integrity.json'), 'utf8'));
+  const meta = await (await fetch(`${url}/liquid.js.json`)).json();
+  assert.deepEqual(meta.panel, { integrity: sri.panel.integrity, url: `/liquid.panel.js?v=${sri.panel.tag}` });
+  const pinned = await fetch(`${url}${meta.panel.url}`);
+  assert.equal(pinned.status, 200); assert.match(pinned.headers.get('cache-control'), /immutable/);
+  assert.equal(pinned.headers.get('access-control-allow-origin'), '*');
+  const body = Buffer.from(await pinned.arrayBuffer());
+  const { createHash } = await import('node:crypto');
+  assert.equal(`sha384-${createHash('sha384').update(body).digest('base64')}`, sri.panel.integrity);
+  for (const other of ['/liquid.panel.js', '/liquid.panel.js?v=0.4.1']) assert.equal((await fetch(`${url}${other}`)).headers.get('cache-control'), 'no-cache', other);
+  const small = () => new Promise((resolve) => http.get(`${url}${meta.panel.url}`, { headers: { 'Accept-Encoding': 'br' } }, (res) => { const chunks = []; res.on('data', (c) => chunks.push(c)); res.on('end', () => resolve(Buffer.concat(chunks))); }));
+  let br = await small();
+  for (let i = 0; i < 30 && br.length >= PANEL_BUDGET; i++) { await new Promise((r) => setTimeout(r, 100)); br = await small(); }
+  assert.ok(br.length < PANEL_BUDGET, `the panel's brotli body is ${br.length} bytes (budget ${PANEL_BUDGET})`);
   await app.close();
 });
 
@@ -198,7 +235,7 @@ await t('owner alerts go to a Slack/Teams-style webhook, once per event', async 
   await app.close();
 });
 
-await t('calls to the app\'s own API are signed; the stronger v2 signature covers method, URL, email and tenant', async () => {
+await t('calls to the app\'s own API are signed; the stronger v3 signature covers method, URL, email, tenant, name and request id (v2 still checks)', async () => {
   const { app } = await mkApp({ identity: { mode: 'open', secret: SECRET }, capabilities: [{ name: 'orders', url: `${APP}/cap/orders`, method: 'GET', description: 'orders' }] });
   await app.db.run("INSERT INTO users (project, id, name, email, tenant, first_seen, last_seen) VALUES ('dep', 'kim', 'Kim', 'kim@example.test', 'acme', 1, 1)");
   const { id } = await app.changes.saveProposal({ project: 'dep', userId: 'kim', change: { title: 'Cap', summary: '', routes: ['**'], css: '', js: '', anchors: [], checks: [], server: [{ name: 'go', code: "return await ctx.app.get('orders', { status: 'open' });" }] }, reason: 'created', runId: null });
@@ -207,14 +244,42 @@ await t('calls to the app\'s own API are signed; the stronger v2 signature cover
   assert.equal(r.ok, true, r.error);
   const c = seen.cap.pop();
   const who = verifyLiquidRequest(c.headers, c.body, SECRET, { method: c.method, path: c.url });
-  assert.deepEqual({ ...who, name: undefined, v2: undefined }, { userId: 'kim', email: 'kim@example.test', tenant: 'acme', name: undefined, v2: undefined });
+  assert.match(who.requestId, /^lq_/);
+  assert.deepEqual({ ...who, requestId: undefined }, { userId: 'kim', email: 'kim@example.test', tenant: 'acme', name: 'Kim', requestId: undefined, v2: true, v3: true });
+  const v2Only = { ...c.headers }; delete v2Only['x-liquid-signature-v3'];
+  assert.equal(verifyLiquidRequest(v2Only, c.body, SECRET, { method: c.method, path: c.url }), null, 'v3 stripped from a v3 request is refused');
+  const oldServer = { ...v2Only }; delete oldServer['x-liquid-request-id'];
+  assert.deepEqual({ ...verifyLiquidRequest(oldServer, c.body, SECRET, { method: c.method, path: c.url, minVersion: 2 }), name: undefined }, { userId: 'kim', email: 'kim@example.test', tenant: 'acme', name: undefined, v2: true }, 'minVersion 2 accepts an older Liquid server');
   assert.equal(verifyLiquidRequest(c.headers, c.body, SECRET, { method: c.method, path: c.url.replace('open', 'closed') }), null, 'a changed query string is refused');
   assert.equal(verifyLiquidRequest(c.headers, c.body, SECRET).userId, 'kim', 'v1 still verifies for older apps');
   const py = spawnSync('python3', ['-c', `import sys, json; sys.path.insert(0, ${JSON.stringify(path.join(here, '../python'))}); import liquid_software as l; h = json.loads(sys.argv[1]); print(json.dumps(l.verify_request(h, '', ${JSON.stringify(SECRET)}, method='GET', path=sys.argv[2])))`, JSON.stringify(c.headers), c.url], { encoding: 'utf8' });
-  if (py.status === 0) assert.deepEqual(JSON.parse(py.stdout), { user_id: 'kim', email: 'kim@example.test', tenant: 'acme' });
+  if (py.status === 0) assert.deepEqual(JSON.parse(py.stdout), { user_id: 'kim', email: 'kim@example.test', tenant: 'acme', name: 'Kim', request_id: who.requestId });
   else console.log('  (python3 not available; skipped the Python helper)');
   await app.close();
 });
 
+await t('a body over the limit is answered 413 (too-large), the rest read and dropped, so the client gets the answer: with Content-Length and chunked', async () => {
+  const { app, url } = await mkApp({});
+  const big = JSON.stringify({ project: 'dep', user: { id: 'x', name: 'y'.repeat(5 * 1024 * 1024) } });
+  // Content-Length
+  const r = await fetch(`${url}/v1/session`, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:3000' }, body: big });
+  assert.equal(r.status, 413);
+  const j = await r.json(); assert.equal(j.code, 'too-large'); assert.match(j.error, /Request body too large/);
+  // chunked, written in pieces while the server has already answered
+  const u = new URL(url);
+  const got = await new Promise((resolve, reject) => {
+    const q = http.request({ host: u.hostname, port: u.port, method: 'POST', path: '/v1/session', headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:3000', 'Transfer-Encoding': 'chunked' } }, (res) => { let b = ''; res.on('data', (c) => { b += c; }); res.on('end', () => resolve({ status: res.statusCode, body: b })); });
+    q.on('error', reject);
+    const piece = Buffer.alloc(256 * 1024, 'a');
+    let sent = 0; const pump = () => { while (sent < 20) { sent++; if (!q.write(piece)) { q.once('drain', pump); return; } } q.end(); };
+    q.write('{"project":"dep","user":{"id":"x","name":"'); pump();
+  });
+  assert.equal(got.status, 413); assert.equal(JSON.parse(got.body).code, 'too-large');
+  // the server is fine afterwards
+  assert.equal((await fetch(`${url}/health`)).status, 200);
+  await app.close();
+});
+
 appSrv.close(); smtp.close();
+for (const app of opened) await app.close().catch(() => {});
 console.log(`deploy features: ${n} groups passed${process.exitCode ? ' (with failures)' : ''}`);
