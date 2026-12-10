@@ -208,9 +208,10 @@ await t('one run stream per person: the tab that started it follows it until the
   const a = await ctx.newPage(); await a.goto(`${APP}/app?as=tabs_${RUN}`); await ready(a);
   const id = await a.evaluate(() => { window.__r = window.Liquid.ask('tint slowly'); return new Promise((res) => window.__r.on('started', (d) => res(d.id))); });
   const b = await ctx.newPage();
-  const bStreams = []; b.on('request', (r) => { if (r.url().includes(`/v1/runs/${id}/events`)) bStreams.push(r.url()); });
+  // (following means its event stream, or polling where this browser holds streams back)
+  const bFollows = []; b.on('request', (r) => { if (/\/v1\/runs\/[^/]+\/(events|poll)/.test(r.url()) && r.url().includes(id)) bFollows.push(r.url()); });
   await b.goto(`${APP}/app?as=tabs_${RUN}`); await ready(b); await b.waitForTimeout(1500);
-  assert.equal(bStreams.length, 0, 'the other tab leaves the run to the tab that started it');
+  assert.equal(bFollows.length, 0, 'the other tab leaves the run to the tab that started it');
   const aDone = []; a.on('requestfailed', (r) => { if (r.url().includes(`/v1/runs/${id}/events`)) aDone.push('closed'); }); a.on('requestfinished', (r) => { if (r.url().includes(`/v1/runs/${id}/events`)) aDone.push('closed'); });
   assert.equal(await a.evaluate(() => window.__r.done.then((o) => o.status)), 'proposal');
   await a.waitForTimeout(800);
@@ -219,7 +220,8 @@ await t('one run stream per person: the tab that started it follows it until the
   // the starter is gone: the other tab follows the open proposal once it is in view
   await b.evaluate(() => { window.__setVis('hidden'); window.__setVis('visible'); });
   await b.waitForFunction((id) => window.Liquid.core.state.runs.has(id), id, { timeout: 10000 });
-  assert.ok(bStreams.length >= 1);
+  for (let i = 0; i < 30 && !bFollows.length; i++) await b.waitForTimeout(100);
+  assert.ok(bFollows.length >= 1, 'the other tab follows the run');
   await b.evaluate((id) => window.Liquid.core.state.runs.get(id).discard(), id);
   await ctx.close();
 });
